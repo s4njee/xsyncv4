@@ -82,13 +82,14 @@ fn secret_key() -> Result<SecretKey> {
     Ok(key)
 }
 
-async fn endpoint(alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
-    Endpoint::builder(presets::N0)
-        .secret_key(secret_key()?)
-        .alpns(alpns)
-        .bind()
-        .await
-        .map_err(|e| anyhow!("binding the endpoint: {e}"))
+/// The endpoint; with `port`, its IPv4 socket on that port, so a peer can be told where to find it
+/// (XS_HELPER_PEER_ADDR) and reach it directly from the first packet, not after hole punching.
+async fn endpoint(alpns: Vec<Vec<u8>>, port: Option<u16>) -> Result<Endpoint> {
+    let mut builder = Endpoint::builder(presets::N0).secret_key(secret_key()?).alpns(alpns);
+    if let Some(port) = port {
+        builder = builder.bind_addr(format!("0.0.0.0:{port}").as_str()).map_err(|e| anyhow!("binding port {port}: {e}"))?;
+    }
+    builder.bind().await.map_err(|e| anyhow!("binding the endpoint: {e}"))
 }
 
 async fn write_command(send: &mut SendStream, streams: u32, words: &[String]) -> Result<()> {
@@ -283,8 +284,8 @@ async fn serve(conn: Connection, program: PathBuf) -> Result<()> {
     Ok(())
 }
 
-async fn listen(allowed: HashSet<EndpointId>, any: bool, program: PathBuf) -> Result<()> {
-    let endpoint = endpoint(vec![ALPN.to_vec()]).await?;
+async fn listen(allowed: HashSet<EndpointId>, any: bool, program: PathBuf, port: Option<u16>) -> Result<()> {
+    let endpoint = endpoint(vec![ALPN.to_vec()], port).await?;
     endpoint.online().await;
     eprintln!("xs-helper listening as {}", endpoint.id());
     while let Some(incoming) = endpoint.accept().await {
@@ -335,8 +336,13 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
     let send_fds = inherited_fds("XS_HELPER_SEND_FDS");
     let recv_fds = inherited_fds("XS_HELPER_RECV_FDS");
     let streams = if !send_fds.is_empty() && send_fds.len() == recv_fds.len() { send_fds.len() as u32 } else { 0 };
-    let endpoint = endpoint(vec![]).await?;
-    let conn = endpoint.connect(EndpointAddr::from(peer), ALPN).await.map_err(|e| anyhow!("connecting to {peer}: {e}"))?;
+    let endpoint = endpoint(vec![], None).await?;
+    // XS_HELPER_PEER_ADDR: addresses the peer is known to listen on (its `listen --port`), tried at once.
+    let mut addr = EndpointAddr::from(peer);
+    for known in std::env::var("XS_HELPER_PEER_ADDR").unwrap_or_default().split(',').filter(|a| !a.is_empty()) {
+        addr = addr.with_ip_addr(known.trim().parse().context("XS_HELPER_PEER_ADDR takes IP:PORT")?);
+    }
+    let conn = endpoint.connect(addr, ALPN).await.map_err(|e| anyhow!("connecting to {peer}: {e}"))?;
     if std::env::var_os("XS_HELPER_VERBOSE").is_some() {
         tokio::spawn(report_paths(conn.clone()));
     }
@@ -377,7 +383,7 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH]\n       \
+        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH] [--port N]\n       \
          xs-helper connect ID PROGRAM --server   (as xs's -e 'xs-helper connect')"
     );
     std::process::exit(2);
@@ -389,7 +395,7 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("id") => println!("{}", secret_key()?.public()),
         Some("listen") => {
-            let (mut allowed, mut any, mut program) = (HashSet::new(), false, PathBuf::from("xs"));
+            let (mut allowed, mut any, mut program, mut port) = (HashSet::new(), false, PathBuf::from("xs"), None);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 match arg.as_str() {
@@ -399,13 +405,14 @@ async fn main() -> Result<()> {
                     }
                     "--allow-any" => any = true,
                     "--program" => program = PathBuf::from(rest.next().unwrap_or_else(|| usage())),
+                    "--port" => port = Some(rest.next().unwrap_or_else(|| usage()).parse().context("--port takes a number")?),
                     _ => usage(),
                 }
             }
             if allowed.is_empty() && !any {
                 usage();
             }
-            listen(allowed, any, program).await?;
+            listen(allowed, any, program, port).await?;
         }
         Some("connect") if args.len() >= 3 => {
             let peer: EndpointId = args[1].parse().context("the host must be the peer's xs-helper ID")?;
