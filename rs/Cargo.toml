@@ -20,3 +20,7 @@ resolver = "2"
 edition = "2021"
 license = "MIT"
 publish = false
+
+# xs-helper's experiment with Apple's batched UDP path (vendor/netwatch-0.19.3/src/udp.rs).
+[patch.crates-io]
+netwatch = { path = "vendor/netwatch-0.19.3" }
