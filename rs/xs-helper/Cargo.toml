@@ -1,0 +1,16 @@
+[package]
+name = "xs-helper"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Carries an xs transfer over iroh (QUIC, dialed by public key, with hole punching and relays) in place of ssh"
+
+[dependencies]
+iroh = "=1.4.1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "signal"] }
+anyhow = "1"
+
+[[bin]]
+name = "xs-helper"
+path = "src/main.rs"
