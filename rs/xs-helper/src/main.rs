@@ -2,7 +2,7 @@
 //!
 //! iroh dials peers by public key: it finds a path through NATs by UDP hole punching, falls back to a
 //! relay when it cannot, and runs QUIC (TLS 1.3) over whichever it gets. To xs this is just another
-//! remote shell, so neither xs-rs nor the C++ xs changes:
+//! remote shell, so xs-rs and the C++ xs work with it unchanged:
 //!
 //!     xs-helper id                                 print this machine's ID (its public key)
 //!     xs-helper listen --allow ID [--allow ID ...] [--program PATH]
@@ -15,26 +15,39 @@
 //! The listener never runs what the client names: it runs its own `--program`, and only with the
 //! arguments in ALLOWED_ARGUMENTS. The key lives in $XS_HELPER_KEY or ~/.config/xs-helper/secret.key.
 //!
-//! On the wire (ALPN `xs-helper/1`): the client opens one bidirectional stream and writes the command
-//! (a u32 count, then each word as a u32 length and its bytes, little-endian), then the protocol bytes
-//! of its stdin; the stream's other half carries the server's stdout. The listener opens one
-//! unidirectional stream of messages for the server's stderr and, last, its exit status. The client
-//! closes the connection once it has both, so nothing in flight is lost to the close.
+//! Data streams: an xs-rs client run with XS_DATA_STREAMS=N hands the helper N pipes it writes DATA
+//! to (XS_HELPER_SEND_FDS) and N it reads DATA from (XS_HELPER_RECV_FDS). The helper carries each on a
+//! QUIC stream of its own, and gives the server on the far side the same through XS_DATA_OUT_FDS and
+//! XS_DATA_IN_FDS. xs-rs then sends each worker's file data on its own stream (`DATA_STREAMS`), so the
+//! streams' reading, encryption and writing run in parallel over one connection.
+//!
+//! On the wire (ALPN `xs-helper/2`): the client opens one bidirectional stream and writes a u32 count of
+//! data streams, then the command (a u32 count, then each word as a u32 length and its bytes, all
+//! little-endian), then the protocol bytes of its stdin; the other half carries the server's stdout.
+//! Every unidirectional stream starts with a tag byte: SIDE (the listener's stream of stderr messages
+//! and, last, the exit status) or DATA followed by a stream index. The client closes the connection
+//! once it has the server's stdout to its end and the exit status, so nothing in flight is lost.
 use std::collections::HashSet;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{anyhow, bail, Context, Result};
 use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::unix::pipe;
 use tokio::process::Command;
 
-const ALPN: &[u8] = b"xs-helper/1";
+const ALPN: &[u8] = b"xs-helper/2";
 /// Copy buffers: large, so a gigabit stream is a few thousand reads a second, not a hundred thousand.
 const BUFFER: usize = 1 << 20;
 /// What `xs --server` may be given besides the program: xs passes `--server` and, with --chown, that.
 const ALLOWED_ARGUMENTS: &[&str] = &["--server", "--chown="];
+const MAX_STREAMS: u32 = 64;
+// Unidirectional stream tags, and the side stream's messages.
+const SIDE: u8 = 0;
+const DATA: u8 = 1;
 const STDERR: u8 = 1;
 const EXIT: u8 = 2;
 
@@ -78,8 +91,9 @@ async fn endpoint(alpns: Vec<Vec<u8>>) -> Result<Endpoint> {
         .map_err(|e| anyhow!("binding the endpoint: {e}"))
 }
 
-async fn write_command(send: &mut SendStream, words: &[String]) -> Result<()> {
-    let mut header = (words.len() as u32).to_le_bytes().to_vec();
+async fn write_command(send: &mut SendStream, streams: u32, words: &[String]) -> Result<()> {
+    let mut header = streams.to_le_bytes().to_vec();
+    header.extend_from_slice(&(words.len() as u32).to_le_bytes());
     for word in words {
         header.extend_from_slice(&(word.len() as u32).to_le_bytes());
         header.extend_from_slice(word.as_bytes());
@@ -88,7 +102,11 @@ async fn write_command(send: &mut SendStream, words: &[String]) -> Result<()> {
     Ok(())
 }
 
-async fn read_command(recv: &mut RecvStream) -> Result<Vec<String>> {
+async fn read_command(recv: &mut RecvStream) -> Result<(u32, Vec<String>)> {
+    let streams = recv.read_u32_le().await?;
+    if streams > MAX_STREAMS {
+        bail!("{streams} data streams");
+    }
     let count = recv.read_u32_le().await? as usize;
     if count > 64 {
         bail!("command of {count} words");
@@ -103,7 +121,7 @@ async fn read_command(recv: &mut RecvStream) -> Result<Vec<String>> {
         recv.read_exact(&mut word).await?;
         words.push(String::from_utf8(word).context("command word is not UTF-8")?);
     }
-    Ok(words)
+    Ok((streams, words))
 }
 
 async fn message(send: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
@@ -118,36 +136,131 @@ fn allowed(argument: &str) -> bool {
     ALLOWED_ARGUMENTS.iter().any(|ok| argument == *ok || (ok.ends_with('=') && argument.starts_with(ok)))
 }
 
-/// One accepted connection: check the command, run our own program with it, pump its stdio.
+/// Copy until the end of `from`, then finish `to`. Large buffers: one read per megabyte.
+async fn pump(from: impl AsyncRead + Unpin, to: &mut (impl AsyncWrite + Unpin)) -> std::io::Result<u64> {
+    let mut reader = BufReader::with_capacity(BUFFER, from);
+    let copied = tokio::io::copy_buf(&mut reader, to).await?;
+    to.flush().await?;
+    Ok(copied)
+}
+
+/// Send one local pipe's bytes on a new unidirectional stream tagged DATA and `index`.
+async fn send_data(conn: Connection, index: u32, fd: OwnedFd) -> Result<()> {
+    let from = pipe::Receiver::from_owned_fd(fd)?;
+    let mut send = conn.open_uni().await?;
+    send.write_all(&[DATA, index as u8]).await?;
+    let copied = pump(from, &mut send).await?;
+    send.finish()?;
+    if std::env::var_os("XS_HELPER_VERBOSE").is_some() {
+        eprintln!("xs-helper: data stream {index} sent {copied} bytes");
+    }
+    Ok(())
+}
+
+/// Route the peer's unidirectional streams: DATA to the local pipe of its index, the SIDE stream to
+/// `side` (the client only). A data stream's pipe closes at the stream's end, which xs-rs reads as
+/// that stream ending.
+async fn accept_streams(
+    conn: Connection,
+    mut sinks: Vec<Option<OwnedFd>>,
+    side: Option<tokio::sync::oneshot::Sender<RecvStream>>,
+) {
+    let mut side = side;
+    while let Ok(mut recv) = conn.accept_uni().await {
+        let Ok(tag) = recv.read_u8().await else { continue };
+        match tag {
+            SIDE => {
+                if let Some(side) = side.take() {
+                    let _ = side.send(recv);
+                }
+            }
+            DATA => {
+                let Ok(index) = recv.read_u8().await else { continue };
+                let Some(fd) = sinks.get_mut(index as usize).and_then(Option::take) else { continue };
+                tokio::spawn(async move {
+                    // A peer that never reads its inputs (the receiving end's own data outputs) is no error.
+                    if let Ok(mut to) = pipe::Sender::from_owned_fd(fd) {
+                        let _ = pump(recv, &mut to).await;
+                    }
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Descriptors from a comma-separated list in the environment, owned by this process from now on.
+fn inherited_fds(name: &str) -> Vec<OwnedFd> {
+    std::env::var(name)
+        .ok()
+        .map(|value| {
+            value
+                .split(',')
+                .filter_map(|fd| fd.trim().parse::<RawFd>().ok())
+                // SAFETY: the xs-rs that started this helper opened these for it alone.
+                .map(|fd| unsafe { OwnedFd::from_raw_fd(fd) })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// One accepted connection: check the command, run our own program with it and its data streams,
+/// pump its stdio.
 async fn serve(conn: Connection, program: PathBuf) -> Result<()> {
     let (mut send, mut recv) = conn.accept_bi().await?;
-    let words = read_command(&mut recv).await?;
+    let (streams, words) = read_command(&mut recv).await?;
     // words[0] is the program the client named; we run ours.
     let arguments = words.get(1..).unwrap_or_default();
     if !arguments.iter().any(|a| a == "--server") || !arguments.iter().all(|a| allowed(a)) {
         bail!("refused command {words:?}");
     }
-    let mut child = Command::new(&program)
-        .args(arguments)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("starting {}", program.display()))?;
+    // The server's data streams: it writes to `out` and reads from `input`; we hold the other ends.
+    let (mut out_child, mut out_ours, mut in_child, mut in_ours) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for _ in 0..streams {
+        let (read, write) = std::io::pipe()?;
+        out_child.push(OwnedFd::from(write));
+        out_ours.push(OwnedFd::from(read));
+        let (read, write) = std::io::pipe()?;
+        in_child.push(OwnedFd::from(read));
+        in_ours.push(OwnedFd::from(write));
+    }
+    let list = |fds: &[OwnedFd]| fds.iter().map(|fd| fd.as_raw_fd().to_string()).collect::<Vec<_>>().join(",");
+    let mut command = Command::new(&program);
+    command.args(arguments).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    if streams > 0 {
+        command.env("XS_DATA_OUT_FDS", list(&out_child)).env("XS_DATA_IN_FDS", list(&in_child));
+        let keep: Vec<RawFd> = out_child.iter().chain(&in_child).map(AsRawFd::as_raw_fd).collect();
+        // SAFETY: between fork and exec only fcntl runs, on descriptors this process owns.
+        unsafe {
+            command.pre_exec(move || {
+                for &fd in &keep {
+                    if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = command.spawn().with_context(|| format!("starting {}", program.display()))?;
+    drop(out_child);
+    drop(in_child);
     let mut stdin = child.stdin.take().unwrap();
     let stdout = child.stdout.take().unwrap();
     let mut stderr = child.stderr.take().unwrap();
     let mut side = conn.open_uni().await?;
+    side.write_all(&[SIDE]).await?;
+    tokio::spawn(accept_streams(conn.clone(), in_ours.into_iter().map(Some).collect(), None));
+    for (index, fd) in out_ours.into_iter().enumerate() {
+        tokio::spawn(send_data(conn.clone(), index as u32, fd));
+    }
 
     let input = tokio::spawn(async move {
-        let mut reader = BufReader::with_capacity(BUFFER, recv);
-        let _ = tokio::io::copy_buf(&mut reader, &mut stdin).await;
+        let _ = pump(recv, &mut stdin).await;
         let _ = stdin.shutdown().await;
     });
     let output = tokio::spawn(async move {
-        let mut reader = BufReader::with_capacity(BUFFER, stdout);
-        let copied = tokio::io::copy_buf(&mut reader, &mut send).await;
+        let copied = pump(stdout, &mut send).await;
         let _ = send.finish();
         copied
     });
@@ -216,28 +329,33 @@ async fn report_paths(conn: Connection) {
     }
 }
 
-/// The remote-shell side: dial the peer, send xs's command, and be its stdin and stdout.
+/// The remote-shell side: dial the peer, send xs's command, be its stdin and stdout, and carry its
+/// data streams if it handed us any.
 async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
+    let send_fds = inherited_fds("XS_HELPER_SEND_FDS");
+    let recv_fds = inherited_fds("XS_HELPER_RECV_FDS");
+    let streams = if !send_fds.is_empty() && send_fds.len() == recv_fds.len() { send_fds.len() as u32 } else { 0 };
     let endpoint = endpoint(vec![]).await?;
     let conn = endpoint.connect(EndpointAddr::from(peer), ALPN).await.map_err(|e| anyhow!("connecting to {peer}: {e}"))?;
     if std::env::var_os("XS_HELPER_VERBOSE").is_some() {
         tokio::spawn(report_paths(conn.clone()));
     }
     let (mut send, recv) = conn.open_bi().await?;
-    write_command(&mut send, &command).await?;
+    write_command(&mut send, streams, &command).await?;
+    let (side_tx, side_rx) = tokio::sync::oneshot::channel();
+    let sinks = if streams > 0 { recv_fds.into_iter().map(Some).collect() } else { Vec::new() };
+    tokio::spawn(accept_streams(conn.clone(), sinks, Some(side_tx)));
+    if streams > 0 {
+        for (index, fd) in send_fds.into_iter().enumerate() {
+            tokio::spawn(send_data(conn.clone(), index as u32, fd));
+        }
+    }
     let input = tokio::spawn(async move {
-        let mut reader = BufReader::with_capacity(BUFFER, tokio::io::stdin());
-        let _ = tokio::io::copy_buf(&mut reader, &mut send).await;
+        let _ = pump(tokio::io::stdin(), &mut send).await;
         let _ = send.finish();
     });
-    let output = tokio::spawn(async move {
-        let mut reader = BufReader::with_capacity(BUFFER, recv);
-        let mut stdout = tokio::io::stdout();
-        let copied = tokio::io::copy_buf(&mut reader, &mut stdout).await;
-        let _ = stdout.flush().await;
-        copied
-    });
-    let mut side = conn.accept_uni().await?;
+    let output = tokio::spawn(async move { pump(recv, &mut tokio::io::stdout()).await });
+    let mut side = side_rx.await.map_err(|_| anyhow!("the connection ended before the server's status"))?;
     let mut code = 255;
     let mut stderr = tokio::io::stderr();
     while let Ok(kind) = side.read_u8().await {

@@ -8,7 +8,8 @@ description = "Carries an xs transfer over iroh (QUIC, dialed by public key, wit
 
 [dependencies]
 iroh = "=1.4.1"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-util", "io-std", "process", "signal", "net", "sync"] }
+libc = "0.2"
 anyhow = "1"
 
 [[bin]]

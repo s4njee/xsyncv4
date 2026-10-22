@@ -106,6 +106,8 @@ extern "C" {
     fn lchown(path: *const c_char, owner: u32, group: u32) -> c_int;
     fn fchown(fd: c_int, owner: u32, group: u32) -> c_int;
     fn dup2(oldfd: c_int, newfd: c_int) -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn fcntl(fd: c_int, cmd: c_int, ...) -> c_int;
     fn poll(fds: *mut PollFd, count: NfdsT, timeout: c_int) -> c_int;
     fn openat(dirfd: c_int, pathname: *const c_char, flags: c_int, ...) -> c_int;
     fn renameat(olddirfd: c_int, oldpath: *const c_char, newdirfd: c_int, newpath: *const c_char) -> c_int;
@@ -389,6 +391,33 @@ pub fn readable_within(fd: c_int, milliseconds: c_int) -> io::Result<bool> {
 pub fn redirect(from: c_int, to: c_int) -> io::Result<()> {
     // SAFETY: dup2 only manipulates the descriptor table.
     if unsafe { dup2(from, to) } < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// A pipe, (read end, write end), both closed on exec until `inheritable` says otherwise.
+pub fn make_pipe() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::unix::io::FromRawFd;
+    let mut fds = [0 as c_int; 2];
+    // SAFETY: pipe writes two descriptors into the array it is given.
+    if unsafe { pipe(fds.as_mut_ptr()) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors are new and owned by nothing else.
+    let ends = unsafe { (std::fs::File::from_raw_fd(fds[0]), std::fs::File::from_raw_fd(fds[1])) };
+    inheritable(fds[0], false)?;
+    inheritable(fds[1], false)?;
+    Ok(ends)
+}
+
+/// Whether a child started by exec keeps this descriptor (FD_CLOEXEC cleared) or not.
+pub fn inheritable(fd: c_int, keep: bool) -> io::Result<()> {
+    const F_SETFD: c_int = 2;
+    const FD_CLOEXEC: c_int = 1;
+    // SAFETY: fcntl(F_SETFD) only changes the descriptor's flags.
+    if unsafe { fcntl(fd, F_SETFD, if keep { 0 } else { FD_CLOEXEC }) } < 0 {
         Err(io::Error::last_os_error())
     } else {
         Ok(())

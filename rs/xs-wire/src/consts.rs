@@ -125,6 +125,10 @@ pub mod feature {
     pub const APP_CONTROLS: u64 = 1 << 37;
     pub const APP_LEASE: u64 = 1 << 38;
     pub const APP_PARTIALS: u64 = 1 << 39;
+    /// DATA travels on extra one-way streams beside the control stream, one per sending worker,
+    /// when the transport offers them (xs-helper over iroh). Never advertised over ssh; the C++
+    /// xs does not have it, so negotiation leaves it off against a C++ peer.
+    pub const DATA_STREAMS: u64 = 1 << 40;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

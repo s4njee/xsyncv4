@@ -3,6 +3,7 @@
 //! differences, and publishes files. One reader and one writer per side; the stream
 //! stays pipelined because listings go first.
 
+use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs::File;
@@ -441,6 +442,8 @@ impl SharedStreams {
         let mut streams = self.0.lock().unwrap();
         streams.put_xattrs(out, attrs, features);
         for value in streams.drain() {
+            // The block that uses this value must follow it, so it goes on the control stream too.
+            XATTR_SENT.with(|sent| sent.set(true));
             tx.send_bounded(value.kind, value.payload)?;
         }
         Ok(())
@@ -518,6 +521,21 @@ struct Sending<'a> {
     next_dir: AtomicU32,
     /// Names already described in an F_IDMAP.
     ids: Mutex<idmap::Sender>,
+    /// With `DATA_STREAMS`: one data stream per worker (`data_tx`), and their writers, which the
+    /// last worker finishes before DATA_END so the receiver sees every stream end.
+    data: Vec<FrameTx>,
+    data_outs: Mutex<Vec<FrameOut<File>>>,
+}
+
+impl Sending<'_> {
+    /// Write out and close every data stream: what is queued goes first, then the end of each stream.
+    fn finish_data(&self) -> io::Result<()> {
+        let outs = std::mem::take(&mut *self.data_outs.lock().unwrap());
+        for out in outs {
+            out.finish()?;
+        }
+        Ok(())
+    }
 }
 
 /// One directory for a walker to list and send (`K_WALK`).
@@ -776,6 +794,26 @@ fn encode_into(block: &mut Vec<u8>, write: impl FnOnce(&mut Encoder) -> io::Resu
     result
 }
 
+thread_local! {
+    /// The sending worker this thread runs, which picks its data stream.
+    static WORKER: Cell<usize> = const { Cell::new(0) };
+    /// An xattr value went out on the control stream since this thread's last DATA block.
+    static XATTR_SENT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Where a DATA block goes: the worker's own data stream when the transport has them, except a
+/// block whose records use an xattr value stream, which follows that stream on the control stream.
+/// The receiver needs no order between data streams: a file is asked for (NEED) only after its
+/// listing arrived, and its blocks may be applied in any order.
+fn data_tx<'s>(s: &'s Sending) -> &'s FrameTx {
+    let xattr = XATTR_SENT.with(|sent| sent.replace(false));
+    if s.data.is_empty() || xattr {
+        &s.tx
+    } else {
+        &s.data[WORKER.with(Cell::get) % s.data.len()]
+    }
+}
+
 fn flush_data(s: &Sending, block: &mut Vec<u8>, compress: bool) -> io::Result<()> {
     if block.len() <= DATA_HEADER {
         return Ok(());
@@ -792,12 +830,12 @@ fn flush_data(s: &Sending, block: &mut Vec<u8>, compress: bool) -> io::Result<()
             s.link.count(level, records.len() as u64);
         }
         block.clear();
-        return s.tx.send_bounded(frame_type::DATA, payload.bytes);
+        return data_tx(s).send_bounded(frame_type::DATA, payload.bytes);
     }
     block[0] = 0;
     block[1..DATA_HEADER].copy_from_slice(&digest.to_le_bytes());
     let payload = std::mem::replace(block, Vec::with_capacity(protocol::BLOCK_TARGET + (64 << 10)));
-    s.tx.send_bounded(frame_type::DATA, payload)
+    data_tx(s).send_bounded(frame_type::DATA, payload)
 }
 
 /// The attributes, xattrs and ACLs that close a WHOLE, END or DELTA_END record.
@@ -1072,7 +1110,8 @@ enum SendJob {
 /// A sending worker, as the C++ pool's: walks directories and reads what NEEDs ask for until
 /// DATA_END is out or the transfer stops. Half prefer walking (`scan_workers`), but reads come
 /// first for everyone once 64 are queued (`q1_soft_limit`).
-fn send_worker(s: &Sending, prefers_walk: bool) {
+fn send_worker(s: &Sending, prefers_walk: bool, worker: usize) {
+    WORKER.with(|cell| cell.set(worker));
     let mut block = Vec::new();
     let mut contents = Vec::new();
     loop {
@@ -1129,7 +1168,7 @@ fn send_worker(s: &Sending, prefers_walk: bool) {
             if last {
                 let mut end = Encoder::new();
                 end.var(0);
-                if let Err(error) = s.tx.send_bounded(frame_type::DATA_END, end.bytes) {
+                if let Err(error) = s.finish_data().and_then(|()| s.tx.send_bounded(frame_type::DATA_END, end.bytes)) {
                     s.fail(&error);
                 }
             }
@@ -1240,6 +1279,7 @@ fn queue_need(s: &Sending, payload: &[u8]) -> io::Result<()> {
 /// Sender: wait for the receiver's F_DEST, then walk and send listings on one thread while
 /// `-j` workers read what each NEED asks for and this thread reads the receiver's frames.
 /// DATA_END follows the last read; the receiver's DONE ends it.
+#[allow(clippy::too_many_arguments)]
 pub fn run_sender<R: Read, W: Write + Send + 'static>(
     input: &mut R,
     output: W,
@@ -1248,9 +1288,17 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
     sources: &[OsString],
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
+    data_out: Vec<File>,
 ) -> io::Result<i32> {
     let link = Arc::new(CompressionLink::new());
     let output = FrameOut::new(output, Some(link.clone()), control.clone());
+    // Each data stream has its own writer thread, and its own I/O control: keep-alives and the
+    // writer-active flag belong to the control stream.
+    let data_outs: Vec<FrameOut<File>> = if features & feature::DATA_STREAMS != 0 {
+        data_out.into_iter().map(|file| FrameOut::new(file, Some(link.clone()), Arc::new(IoControl::new()))).collect()
+    } else {
+        Vec::new()
+    };
     let keepalive = features & feature::IO_CONTROL != 0;
     loop {
         let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
@@ -1302,6 +1350,8 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         selection: root.selection.as_ref(),
         next_dir: AtomicU32::new(0),
         ids: Mutex::new(idmap::Sender::default()),
+        data: data_outs.iter().map(FrameOut::tx).collect(),
+        data_outs: Mutex::new(data_outs),
     };
     let jobs = crate::parallel::effective_jobs(opts.jobs);
     s.work.lock().unwrap().workers = jobs;
@@ -1320,12 +1370,15 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         for worker in 0..jobs {
             // Half of them, at least one, prefer walking (`scan_workers`).
             let prefers_walk = worker < (jobs / 2).max(1);
-            scope.spawn(move || send_worker(s, prefers_walk));
+            scope.spawn(move || send_worker(s, prefers_walk, worker));
         }
         let code = read_replies(s, input, keepalive, local_output);
         // Whatever ended it, the walk and the workers stop now; frames already queued still go out.
         s.abort();
         s.tx.close();
+        for data in &s.data {
+            data.close();
+        }
         code
     });
     output.finish()?;
