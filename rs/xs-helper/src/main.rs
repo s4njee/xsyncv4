@@ -39,7 +39,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe;
 use tokio::process::Command;
 
-const ALPN: &[u8] = b"xs-helper/3";
+const ALPN: &[u8] = b"xs-helper/4";
 /// Copy buffers: large, so a gigabit stream is a few thousand reads a second, not a hundred thousand.
 const BUFFER: usize = 1 << 20;
 /// What `xs --server` may be given besides the program: xs passes `--server` and, with --chown, that.
@@ -59,6 +59,15 @@ const MAX_CONNECTIONS: u32 = 16;
 type Sessions = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 16], Vec<Connection>>>>;
 /// The local pipes that receive data streams, by index, shared by every connection's stream acceptor.
 type Sinks = std::sync::Arc<std::sync::Mutex<Vec<Option<OwnedFd>>>>;
+/// A transfer's TCP data sockets (XS_HELPER_TCP), by token and stream index, as they connect.
+type TcpSessions = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<[u8; 16], Vec<Option<tokio::net::TcpStream>>>>>;
+/// How the data streams travel: QUIC streams, or one TCP connection each, plain or sealed with
+/// AES-256-GCM in records of RECORD bytes (each stream on a thread of its own, so sealing runs on as
+/// many cores as there are streams, where ssh seals on one).
+const VIA_QUIC: u8 = 0;
+const VIA_TCP: u8 = 1;
+const VIA_TCP_AES: u8 = 2;
+const RECORD: usize = 256 << 10;
 const STDERR: u8 = 1;
 const EXIT: u8 = 2;
 
@@ -103,11 +112,22 @@ async fn make_endpoint(alpns: Vec<Vec<u8>>, port: Option<u16>) -> Result<Endpoin
     builder.bind().await.map_err(|e| anyhow!("binding the endpoint: {e}"))
 }
 
-async fn write_command(send: &mut SendStream, token: &[u8; 16], streams: u32, connections: u32, words: &[String]) -> Result<()> {
+async fn write_command(
+    send: &mut SendStream,
+    token: &[u8; 16],
+    streams: u32,
+    connections: u32,
+    via: u8,
+    key: &[u8; 32],
+    words: &[String],
+) -> Result<()> {
     let mut header = vec![CONTROL_CONN];
     header.extend_from_slice(token);
     header.extend_from_slice(&streams.to_le_bytes());
     header.extend_from_slice(&connections.to_le_bytes());
+    // The data streams' transport and, for sealed TCP, the transfer's key: it travels inside QUIC's TLS.
+    header.push(via);
+    header.extend_from_slice(key);
     header.extend_from_slice(&(words.len() as u32).to_le_bytes());
     for word in words {
         header.extend_from_slice(&(word.len() as u32).to_le_bytes());
@@ -119,7 +139,8 @@ async fn write_command(send: &mut SendStream, token: &[u8; 16], streams: u32, co
 
 /// The rest of a control connection's header, after its kind byte: token, data streams, extra
 /// connections, and the command.
-async fn read_command(recv: &mut RecvStream) -> Result<([u8; 16], u32, u32, Vec<String>)> {
+#[allow(clippy::type_complexity)]
+async fn read_command(recv: &mut RecvStream) -> Result<([u8; 16], u32, u32, u8, [u8; 32], Vec<String>)> {
     let mut token = [0u8; 16];
     recv.read_exact(&mut token).await?;
     let streams = recv.read_u32_le().await?;
@@ -130,6 +151,9 @@ async fn read_command(recv: &mut RecvStream) -> Result<([u8; 16], u32, u32, Vec<
     if connections > MAX_CONNECTIONS {
         bail!("{connections} data connections");
     }
+    let via = recv.read_u8().await?;
+    let mut key = [0u8; 32];
+    recv.read_exact(&mut key).await?;
     let count = recv.read_u32_le().await? as usize;
     if count > 64 {
         bail!("command of {count} words");
@@ -144,7 +168,7 @@ async fn read_command(recv: &mut RecvStream) -> Result<([u8; 16], u32, u32, Vec<
         recv.read_exact(&mut word).await?;
         words.push(String::from_utf8(word).context("command word is not UTF-8")?);
     }
-    Ok((token, streams, connections, words))
+    Ok((token, streams, connections, via, key, words))
 }
 
 async fn message(send: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
@@ -153,6 +177,89 @@ async fn message(send: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
     frame.extend_from_slice(data);
     send.write_all(&frame).await?;
     Ok(())
+}
+
+fn aead_key(key: &[u8; 32]) -> ring::aead::LessSafeKey {
+    ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).expect("a 32-byte key"))
+}
+
+/// One data stream on a TCP connection, both ways: `outgoing` (a pipe this side's xs writes DATA to) to
+/// the socket, and the socket to `incoming` (a pipe it reads DATA from). Sealed, each direction is
+/// records of a u32 length and AES-256-GCM ciphertext, the nonce the sending side, the stream and a
+/// counter, so no two records anywhere in the transfer share one.
+fn tcp_streams(
+    socket: tokio::net::TcpStream,
+    outgoing: OwnedFd,
+    incoming: OwnedFd,
+    key: Option<std::sync::Arc<ring::aead::LessSafeKey>>,
+    side: u8,
+    index: u8,
+) {
+    let (mut from_socket, mut to_socket) = socket.into_split();
+    let nonce = move |side: u8, counter: u64| {
+        let mut n = [0u8; 12];
+        n[0] = side;
+        n[1] = index;
+        n[4..].copy_from_slice(&counter.to_le_bytes());
+        ring::aead::Nonce::assume_unique_for_key(n)
+    };
+    let send_key = key.clone();
+    tokio::spawn(async move {
+        let Ok(mut from) = pipe::Receiver::from_owned_fd(outgoing) else { return };
+        match send_key {
+            None => {
+                let _ = pump(&mut from, &mut to_socket).await;
+            }
+            Some(key) => {
+                let mut counter = 0u64;
+                let mut buffer = vec![0u8; RECORD];
+                loop {
+                    let n = match from.read(&mut buffer).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let mut record = buffer[..n].to_vec();
+                    if key.seal_in_place_append_tag(nonce(side, counter), ring::aead::Aad::empty(), &mut record).is_err() {
+                        break;
+                    }
+                    counter += 1;
+                    if to_socket.write_all(&(record.len() as u32).to_le_bytes()).await.is_err()
+                        || to_socket.write_all(&record).await.is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        let _ = to_socket.shutdown().await;
+    });
+    tokio::spawn(async move {
+        let Ok(mut to) = pipe::Sender::from_owned_fd(incoming) else { return };
+        match key {
+            None => {
+                let _ = pump(&mut from_socket, &mut to).await;
+            }
+            Some(key) => {
+                let mut counter = 0u64;
+                while let Ok(length) = from_socket.read_u32_le().await {
+                    if length as usize > RECORD + 16 {
+                        break;
+                    }
+                    let mut record = vec![0u8; length as usize];
+                    if from_socket.read_exact(&mut record).await.is_err() {
+                        break;
+                    }
+                    let Ok(plain) = key.open_in_place(nonce(1 - side, counter), ring::aead::Aad::empty(), &mut record) else {
+                        break;
+                    };
+                    counter += 1;
+                    if to.write_all(plain).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
 }
 
 fn allowed(argument: &str) -> bool {
@@ -225,15 +332,23 @@ fn inherited_fds(name: &str) -> Vec<OwnedFd> {
 
 /// One accepted connection: check the command, run our own program with it and its data streams,
 /// pump its stdio.
-async fn serve(conn: Connection, program: PathBuf, mut send: SendStream, mut recv: RecvStream, sessions: Sessions) -> Result<()> {
-    let (token, streams, connections, words) = read_command(&mut recv).await?;
+async fn serve(
+    conn: Connection,
+    program: PathBuf,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    sessions: Sessions,
+    tcp: TcpSessions,
+) -> Result<()> {
+    let (token, streams, connections, via, key, words) = read_command(&mut recv).await?;
     // words[0] is the program the client named; we run ours.
     let arguments = words.get(1..).unwrap_or_default();
     if !arguments.iter().any(|a| a == "--server") || !arguments.iter().all(|a| allowed(a)) {
         bail!("refused command {words:?}");
     }
     // The server's data streams: it writes to `out` and reads from `input`; we hold the other ends.
-    let (mut out_child, mut out_ours, mut in_child, mut in_ours) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut out_child, mut out_ours, mut in_child, mut in_ours): (Vec<OwnedFd>, Vec<OwnedFd>, Vec<OwnedFd>, Vec<OwnedFd>) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for _ in 0..streams {
         let (read, write) = std::io::pipe()?;
         out_child.push(OwnedFd::from(write));
@@ -270,6 +385,24 @@ async fn serve(conn: Connection, program: PathBuf, mut send: SendStream, mut rec
     side.write_all(&[SIDE]).await?;
     // The data connections the client opened for this transfer, once they have all arrived; without
     // any, the data streams share this connection.
+    if via != VIA_QUIC && streams > 0 {
+        // One TCP connection per data stream: the client connects them with the transfer's token.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+        let sockets = loop {
+            let ready = tcp.lock().unwrap().get(&token).is_some_and(|v| v.len() >= streams as usize && v.iter().all(Option::is_some));
+            if ready {
+                break tcp.lock().unwrap().remove(&token).unwrap();
+            }
+            if tokio::time::Instant::now() > deadline {
+                bail!("only some of the {streams} TCP data connections arrived");
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        };
+        let key = (via == VIA_TCP_AES).then(|| std::sync::Arc::new(aead_key(&key)));
+        for (index, ((socket, out), input)) in sockets.into_iter().zip(out_ours.drain(..)).zip(in_ours.drain(..)).enumerate() {
+            tcp_streams(socket.unwrap(), out, input, key.clone(), 1, index as u8);
+        }
+    }
     let mut data_conns = vec![conn.clone()];
     if connections > 0 {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
@@ -320,15 +453,46 @@ async fn serve(conn: Connection, program: PathBuf, mut send: SendStream, mut rec
     Ok(())
 }
 
-async fn listen(allowed: HashSet<EndpointId>, any: bool, program: PathBuf, port: Option<u16>) -> Result<()> {
+async fn listen(allowed: HashSet<EndpointId>, any: bool, program: PathBuf, port: Option<u16>, tcp_port: Option<u16>) -> Result<()> {
     let endpoint = make_endpoint(vec![ALPN.to_vec()], port).await?;
     let sessions: Sessions = Default::default();
+    let tcp: TcpSessions = Default::default();
+    if let Some(tcp_port) = tcp_port {
+        // TCP data connections: each opens with a transfer's token and its stream index. A token is
+        // 128 random bits the client sent only inside the QUIC connection, so nobody else holds one.
+        let listener = tokio::net::TcpListener::bind(("0.0.0.0", tcp_port)).await.context("binding the TCP data port")?;
+        let tcp = tcp.clone();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let tcp = tcp.clone();
+                tokio::spawn(async move {
+                    let mut hello = [0u8; 17];
+                    let read = tokio::time::timeout(std::time::Duration::from_secs(10), socket.read_exact(&mut hello)).await;
+                    if !matches!(read, Ok(Ok(_))) {
+                        return;
+                    }
+                    let token: [u8; 16] = hello[..16].try_into().unwrap();
+                    let index = hello[16] as usize;
+                    if index >= MAX_STREAMS as usize {
+                        return;
+                    }
+                    let mut map = tcp.lock().unwrap();
+                    let slots = map.entry(token).or_default();
+                    if slots.len() <= index {
+                        slots.resize_with(index + 1, || None);
+                    }
+                    slots[index] = Some(socket);
+                });
+            }
+        });
+    }
     endpoint.online().await;
     eprintln!("xs-helper listening as {}", endpoint.id());
     while let Some(incoming) = endpoint.accept().await {
         let allowed = allowed.clone();
         let program = program.clone();
         let sessions = sessions.clone();
+        let tcp = tcp.clone();
         tokio::spawn(async move {
             let conn = match incoming.await {
                 Ok(conn) => conn,
@@ -357,7 +521,7 @@ async fn listen(allowed: HashSet<EndpointId>, any: bool, program: PathBuf, port:
                 return;
             }
             eprintln!("transfer from {}", peer.fmt_short());
-            if let Err(error) = serve(conn, program, send, recv, sessions).await {
+            if let Err(error) = serve(conn, program, send, recv, sessions, tcp).await {
                 eprintln!("transfer from {} failed: {error:#}", peer.fmt_short());
             }
         });
@@ -426,6 +590,16 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
     };
     let mut token = [0u8; 16];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut token)?;
+    // XS_HELPER_TCP=plain|aes with XS_HELPER_TCP_ADDR=IP:PORT (the listener's --tcp-port): the data
+    // streams on TCP connections of their own, the kernel's and the card's packet work instead of QUIC's.
+    let via = match std::env::var("XS_HELPER_TCP").as_deref() {
+        _ if streams == 0 => VIA_QUIC,
+        Ok("plain") => VIA_TCP,
+        Ok("aes") => VIA_TCP_AES,
+        _ => VIA_QUIC,
+    };
+    let mut key = [0u8; 32];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut key)?;
     let mut extra = Vec::new();
     for _ in 0..connections {
         let data_endpoint = make_endpoint(vec![], None).await?;
@@ -438,7 +612,19 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
     let data_conns: Vec<Connection> =
         if extra.is_empty() { vec![conn.clone()] } else { extra.iter().map(|(_, c)| c.clone()).collect() };
     let (mut send, recv) = conn.open_bi().await?;
-    write_command(&mut send, &token, streams, connections, &command).await?;
+    write_command(&mut send, &token, streams, connections, via, &key, &command).await?;
+    let mut send_fds = send_fds;
+    let mut recv_fds = recv_fds;
+    if via != VIA_QUIC {
+        let tcp_addr = std::env::var("XS_HELPER_TCP_ADDR").context("XS_HELPER_TCP needs XS_HELPER_TCP_ADDR=IP:PORT")?;
+        let sealing = (via == VIA_TCP_AES).then(|| std::sync::Arc::new(aead_key(&key)));
+        for (index, (out, input)) in send_fds.drain(..).zip(recv_fds.drain(..)).enumerate() {
+            let mut socket = tokio::net::TcpStream::connect(&tcp_addr).await.with_context(|| format!("connecting to {tcp_addr}"))?;
+            socket.write_all(&token).await?;
+            socket.write_all(&[index as u8]).await?;
+            tcp_streams(socket, out, input, sealing.clone(), 0, index as u8);
+        }
+    }
     let (side_tx, side_rx) = tokio::sync::oneshot::channel();
     let sinks: Sinks =
         std::sync::Arc::new(std::sync::Mutex::new(if streams > 0 { recv_fds.into_iter().map(Some).collect() } else { Vec::new() }));
@@ -488,7 +674,7 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH] [--port N]\n       \
+        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH] [--port N] [--tcp-port N]\n       \
          xs-helper connect ID PROGRAM --server   (as xs's -e 'xs-helper connect')"
     );
     std::process::exit(2);
@@ -500,7 +686,8 @@ async fn main() -> Result<()> {
     match args.first().map(String::as_str) {
         Some("id") => println!("{}", secret_key()?.public()),
         Some("listen") => {
-            let (mut allowed, mut any, mut program, mut port) = (HashSet::new(), false, PathBuf::from("xs"), None);
+            let (mut allowed, mut any, mut program, mut port, mut tcp_port) =
+                (HashSet::new(), false, PathBuf::from("xs"), None, None);
             let mut rest = args[1..].iter();
             while let Some(arg) = rest.next() {
                 match arg.as_str() {
@@ -511,13 +698,16 @@ async fn main() -> Result<()> {
                     "--allow-any" => any = true,
                     "--program" => program = PathBuf::from(rest.next().unwrap_or_else(|| usage())),
                     "--port" => port = Some(rest.next().unwrap_or_else(|| usage()).parse().context("--port takes a number")?),
+                    "--tcp-port" => {
+                        tcp_port = Some(rest.next().unwrap_or_else(|| usage()).parse().context("--tcp-port takes a number")?)
+                    }
                     _ => usage(),
                 }
             }
             if allowed.is_empty() && !any {
                 usage();
             }
-            listen(allowed, any, program, port).await?;
+            listen(allowed, any, program, port, tcp_port).await?;
         }
         Some("connect") if args.len() >= 3 => {
             let peer: EndpointId = args[1].parse().context("the host must be the peer's xs-helper ID")?;
