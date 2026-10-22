@@ -11,7 +11,7 @@ publish = false
 path = "src/lib.rs"
 
 [workspace]
-members = ["xs-wire", "xs-rs", "xs-helper"]
+members = ["xs-wire", "xs-rs", "xs-helper", "xs-blast"]
 # xs-helper pulls in iroh: built only when asked for (-p xs-helper), so the lab's gate stays small.
 default-members = ["xs-wire", "xs-rs"]
 resolver = "2"
