@@ -55,10 +55,11 @@ run() {  # tree direction arm rep
   fi
   end=$(date +%s.%N)
   b1=$(busy) p1=$(remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8)/100}' /proc/stat")
-  local got bytes files
-  if [ "$direction" = push ]; then got=$(remote "du -sb $WORK/dst | cut -f1"); else got=$(du -sb "$WORK/dst" | cut -f1); fi
-  bytes=$(find "$tree" -type f -printf '%s\n' | awk '{s+=$1} END {print s}')
-  files=$(find "$tree" -type f | wc -l)
+  # Complete means the same number of files and the same file bytes (du would add directories' sizes, which vary).
+  local tally='find DIR -type f -printf "%s\n" | awk "{n++; s+=\$1} END {printf \"%d %.0f\", n, s}"' got bytes files
+  if [ "$direction" = push ]; then got=$(remote "${tally/DIR/$WORK/dst}"); else got=$(eval "${tally/DIR/$WORK/dst}"); fi
+  read -r files bytes <<< "$(eval "${tally/DIR/$tree}")"
+  read -r got_files got <<< "$got"
   python3 - <<EOF | tee -a "$OUT"
 import json
 s = $end - $start
@@ -66,7 +67,7 @@ sender, receiver = ('$HOST', '$TO') if '$direction' == 'push' else ('$TO', '$HOS
 client, peer = $b1 - $b0, $p1 - $p0
 print(json.dumps({'corpus': '$(basename "$tree")', 'direction': '$direction', 'from': sender, 'to': receiver, 'arm': '$arm',
   'rep': $rep, 'seconds': round(s, 3), 'bytes': $bytes, 'files': $files, 'mb_s': round($bytes / s / 1e6, 1), 'rc': $rc,
-  'ok': $rc == 0 and $got >= $bytes, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
+  'files_received': $got_files, 'ok': $rc == 0 and $got == $bytes and $got_files == $files, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
   'receiver_cpu_s': round(peer if sender == '$HOST' else client, 2), 'at': $start}))
 EOF
   [ "$rc" = 0 ] || head -c 600 /tmp/linux-bench.err

@@ -3666,6 +3666,7 @@ dependencies = [
  "anyhow",
  "iroh",
  "libc",
+ "ring",
  "tokio",
 ]
 
