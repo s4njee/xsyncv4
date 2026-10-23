@@ -11,7 +11,7 @@
 # Each TREE is a folder here, with the same folder at the same path on the peer (for pulls).
 # Environment: BIN (xs-rs and xs-helper here and on the peer), XS_HELPER_KEY, XS_HELPER_PEER_ADDR and
 # XS_HELPER_TCP_ADDR (the peer's `listen --port` and `--tcp-port`), WORK (scratch folder, both ends),
-# ARMS, OUT (JSON lines, default ~/xsc/results/quic.jsonl).
+# ARMS, DIRECTIONS (default: push pull), OUT (JSON lines, default ~/xsc/results/quic.jsonl).
 # The peer runs: xs-helper listen --allow THIS_ID --program $BIN/xs-rs --port P --tcp-port P+1
 set -u
 PEER=$1 ID=$2 REPS=$3
@@ -76,7 +76,7 @@ EOF
 read -r -a arms <<< "$ARMS"
 for rep in $(seq 1 "$REPS"); do
   for tree in "${TREES[@]}"; do
-    for direction in push pull; do
+    for direction in ${DIRECTIONS:-push pull}; do
       # Rotate the arms' order each rep, so drift falls on all of them alike.
       for i in $(seq 0 $((${#arms[@]} - 1))); do run "$tree" "$direction" "${arms[$(( (i + rep - 1) % ${#arms[@]} ))]}" "$rep"; done
     done
