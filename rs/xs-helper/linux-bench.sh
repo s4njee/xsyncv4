@@ -6,6 +6,10 @@
 # peer's copy of it here. Warm caches, as the Mac ↔ mars runs had; a run ends when the receiver has
 # synced. Busy CPU seconds on both ends come from /proc/stat.
 #
+# A run counts only if what arrived is what was sent: the same files, the same file bytes, and the same
+# contents for a sample (every Nth file by path, about 256, and the 4 largest). A run during which either
+# end's kernel logged filesystem errors, failed I/O or a USB disk reset is void and stops the script.
+#
 #   linux-bench.sh PEER_SSH PEER_ID REPS TREE...
 #
 # Each TREE is a folder here, with the same folder at the same path on the peer (for pulls).
@@ -26,6 +30,18 @@ TO=${PEER#*@}
 TO=${TO%%.*}
 remote() { ssh -o BatchMode=yes "$PEER" "$@"; }
 busy() { awk '/^cpu /{print ($2+$3+$4+$7+$8)/100}' /proc/stat; }
+TROUBLE='EXT4-fs (error|warning)|Delayed block allocation failed|I/O error|uas_eh|reset SuperSpeed USB|blk_update_request'
+trouble() { echo $(( $(journalctl -k -b -q --no-pager | grep -cE "$TROUBLE") + $(remote "journalctl -k -b -q --no-pager | grep -cE '$TROUBLE'") )); }
+# The sample's checksums on the sending side, once per tree and direction.
+SUMS=$(mktemp -d)
+PICK='cd DIR && { find . -type f -printf "%P\n" | sort | awk -v n=$(( $(find . -type f | wc -l) / 256 + 1 )) "NR % n == 0"; find . -type f -printf "%s %P\n" | sort -rn | head -4 | cut -d" " -f2-; } | sort -u | tr "\n" "\0" | xargs -0 sha1sum'
+sums() {  # tree direction: prints the path of the sample's checksums
+  local file=$SUMS/$(basename "$1")-$2
+  if [ ! -s "$file" ]; then
+    if [ "$2" = push ]; then eval "${PICK/DIR/$1}" > "$file"; else remote "${PICK/DIR/$1}" > "$file"; fi
+  fi
+  echo "$file"
+}
 
 run() {  # tree direction arm rep
   local tree=$1 direction=$2 arm=$3 rep=$4 rsh=(ssh -o BatchMode=yes) host=$PEER streams=0 conns=0 tcp=""
@@ -39,7 +55,9 @@ run() {  # tree direction arm rep
   mine=$(cat /sys/class/net/eth0/speed) theirs=$(remote cat /sys/class/net/eth0/speed)
   if [ "${mine:-0}" -lt 1000 ] || [ "${theirs:-0}" -lt 1000 ]; then echo "link at $mine / $theirs Mb/s: stopping" >&2; exit 3; fi
   if [ "$direction" = push ]; then remote "rm -rf $WORK/dst && mkdir -p $WORK/dst"; else rm -rf "$WORK/dst" && mkdir -p "$WORK/dst"; fi
-  local b0 p0 start end rc=0 b1 p1
+  local b0 p0 start end rc=0 b1 p1 sums before after bad
+  sums=$(sums "$tree" "$direction")
+  before=$(trouble)
   b0=$(busy) p0=$(remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8)/100}' /proc/stat")
   start=$(date +%s.%N)
   if [ "$arm" = rsync ] && [ "$direction" = push ]; then
@@ -60,17 +78,25 @@ run() {  # tree direction arm rep
   if [ "$direction" = push ]; then got=$(remote "${tally/DIR/$WORK/dst}"); else got=$(eval "${tally/DIR/$WORK/dst}"); fi
   read -r files bytes <<< "$(eval "${tally/DIR/$tree}")"
   read -r got_files got <<< "$got"
+  if [ "$direction" = push ]; then bad=$(remote "cd $WORK/dst && sha1sum -c --quiet 2>/dev/null" < "$sums" | grep -c .)
+  else bad=$(cd "$WORK/dst" && sha1sum -c --quiet 2>/dev/null < "$sums" | grep -c .); fi
+  after=$(trouble)
   python3 - <<EOF | tee -a "$OUT"
 import json
 s = $end - $start
 sender, receiver = ('$HOST', '$TO') if '$direction' == 'push' else ('$TO', '$HOST')
 client, peer = $b1 - $b0, $p1 - $p0
+void = ('$(( after - before )) kernel lines of disk or filesystem trouble during the run' if $(( after - before )) else
+        '$got_files of $files files arrived' if $got_files != $files else '$got of $bytes file bytes arrived' if $got != $bytes else
+        '$bad sampled files differ' if $bad else 'exit $rc' if $rc else None)
 print(json.dumps({'corpus': '$(basename "$tree")', 'direction': '$direction', 'from': sender, 'to': receiver, 'arm': '$arm',
   'rep': $rep, 'seconds': round(s, 3), 'bytes': $bytes, 'files': $files, 'mb_s': round($bytes / s / 1e6, 1), 'rc': $rc,
-  'files_received': $got_files, 'ok': $rc == 0 and $got == $bytes and $got_files == $files, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
+  'files_received': $got_files, 'bytes_received': $got, 'sample_mismatches': $bad, 'kernel_trouble': $(( after - before )),
+  'ok': void is None, 'void': void, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
   'receiver_cpu_s': round(peer if sender == '$HOST' else client, 2), 'at': $start}))
 EOF
   [ "$rc" = 0 ] || head -c 600 /tmp/linux-bench.err
+  if [ $(( after - before )) -gt 0 ]; then echo "kernel reported disk or filesystem trouble: stopping" >&2; exit 4; fi
 }
 
 read -r -a arms <<< "$ARMS"
@@ -82,4 +108,4 @@ for rep in $(seq 1 "$REPS"); do
     done
   done
 done
-rm -rf "$WORK/dst"; remote "rm -rf $WORK/dst"
+rm -rf "$WORK/dst" "$SUMS"; remote "rm -rf $WORK/dst"
