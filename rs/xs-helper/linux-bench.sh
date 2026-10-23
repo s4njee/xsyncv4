@@ -15,7 +15,9 @@
 # Each TREE is a folder here, with the same folder at the same path on the peer (for pulls).
 # Environment: BIN (xs-rs and xs-helper here and on the peer), XS_HELPER_KEY, XS_HELPER_PEER_ADDR and
 # XS_HELPER_TCP_ADDR (the peer's `listen --port` and `--tcp-port`), WORK (scratch folder, both ends),
-# ARMS, DIRECTIONS (default: push pull), OUT (JSON lines, default ~/xsc/results/quic.jsonl).
+# ARMS, DIRECTIONS (default: push pull), OUT (JSON lines, default ~/xsc/results/quic.jsonl), EXTRA (a JSON object merged
+# into every record, e.g. the netem delay and loss a wrapper set). Two pull-only arms send a tar stream instead of xs:
+# tar-ssh (tar over ssh) and tar-blast (the same stream over xs-blast, rate-based UDP; XS_BLAST_KEY shared).
 # The peer runs: xs-helper listen --allow THIS_ID --program $BIN/xs-rs --port P --tcp-port P+1
 set -u
 PEER=$1 ID=$2 REPS=$3
@@ -51,6 +53,7 @@ run() {  # tree direction arm rep
     tcp-*) streams=8 tcp=${arm#tcp-} ;;
   esac
   [ "$arm" != ssh ] && { rsh=("$BIN/xs-helper" connect); host=$ID; }
+  if [ -n "${UNTIL:-}" ] && [ "$(date +%s)" -ge "$UNTIL" ]; then echo "past the deadline: stopping" >&2; exit 0; fi
   local mine theirs
   mine=$(cat /sys/class/net/eth0/speed) theirs=$(remote cat /sys/class/net/eth0/speed)
   if [ "${mine:-0}" -lt 1000 ] || [ "${theirs:-0}" -lt 1000 ]; then echo "link at $mine / $theirs Mb/s: stopping" >&2; exit 3; fi
@@ -60,7 +63,18 @@ run() {  # tree direction arm rep
   before=$(trouble)
   b0=$(busy) p0=$(remote "awk '/^cpu /{print (\$2+\$3+\$4+\$7+\$8)/100}' /proc/stat")
   start=$(date +%s.%N)
-  if [ "$arm" = rsync ] && [ "$direction" = push ]; then
+  if [ "$arm" = tar-ssh ]; then
+    { remote "tar -C $tree -cf - ." | tar -C "$WORK/dst" -xf -; } 2> /tmp/linux-bench.err && sync || rc=$?
+  elif [ "$arm" = tar-blast ]; then
+    local key me
+    key=$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n') me=$(ip -4 -o addr show eth0 | awk '{print $4}' | cut -d/ -f1)
+    ( XS_BLAST_KEY=$key "$BIN/xs-blast" recv --bind 0.0.0.0:47100 --quiet | tar -C "$WORK/dst" -xf - ) 2> /tmp/linux-bench.err &
+    local receiver=$!
+    sleep 0.5
+    remote "tar -C $tree -cf - . | XS_BLAST_KEY=$key $BIN/xs-blast send --to $me:47100 --rate 900 2>/dev/null" || rc=$?
+    wait $receiver || rc=$?
+    sync
+  elif [ "$arm" = rsync ] && [ "$direction" = push ]; then
     rsync -a "$tree/" "$PEER:$WORK/dst/" > /dev/null 2> /tmp/linux-bench.err && remote sync || rc=$?
   elif [ "$arm" = rsync ]; then
     rsync -a "$PEER:$tree/" "$WORK/dst/" > /dev/null 2> /tmp/linux-bench.err && sync || rc=$?
@@ -81,6 +95,8 @@ run() {  # tree direction arm rep
   if [ "$direction" = push ]; then bad=$(remote "cd $WORK/dst && sha1sum -c --quiet 2>/dev/null" < "$sums" | grep -c .)
   else bad=$(cd "$WORK/dst" && sha1sum -c --quiet 2>/dev/null < "$sums" | grep -c .); fi
   after=$(trouble)
+  local extra=${EXTRA:-}
+  [ -n "$extra" ] || extra='{}'
   python3 - <<EOF | tee -a "$OUT"
 import json
 s = $end - $start
@@ -92,7 +108,7 @@ void = ('$(( after - before )) kernel lines of disk or filesystem trouble during
 print(json.dumps({'corpus': '$(basename "$tree")', 'direction': '$direction', 'from': sender, 'to': receiver, 'arm': '$arm',
   'rep': $rep, 'seconds': round(s, 3), 'bytes': $bytes, 'files': $files, 'mb_s': round($bytes / s / 1e6, 1), 'rc': $rc,
   'files_received': $got_files, 'bytes_received': $got, 'sample_mismatches': $bad, 'kernel_trouble': $(( after - before )),
-  'ok': void is None, 'void': void, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
+  **json.loads('$extra'), 'ok': void is None, 'void': void, 'sender_cpu_s': round(client if sender == '$HOST' else peer, 2),
   'receiver_cpu_s': round(peer if sender == '$HOST' else client, 2), 'at': $start}))
 EOF
   [ "$rc" = 0 ] || head -c 600 /tmp/linux-bench.err
