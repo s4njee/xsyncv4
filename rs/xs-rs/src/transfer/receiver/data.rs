@@ -27,7 +27,7 @@ use crate::xattr;
 use crate::parallel::{WriteDone, WritePool};
 
 use crate::transfer::file::{
-    add_range, contiguous, covered_from, create_temp, finish_infile, reserve_chunk, write_whole, DestDir, InFile,
+    add_range, contiguous, covered_from, create_temp, file_mode, finish_infile, reserve_chunk, write_whole, DestDir, InFile,
     Stat, TempGuard,
 };
 use crate::transfer::hardlink::HardLinks;
@@ -260,6 +260,7 @@ pub(super) fn process_data(
                     }
                 }
                 ids.apply(&mut attrs, opts);
+                attrs.mode = file_mode(opts, attrs.mode, before.as_ref());
                 let bytes = d.str().map_err(decode_err)?;
                 let start = bytes.as_ptr() as usize - records.as_ptr() as usize;
                 let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
@@ -446,6 +447,7 @@ pub(super) fn process_data(
                     }
                 }
                 infile.total = Some(total);
+                attrs.mode = file_mode(opts, attrs.mode, infile.before.as_ref());
                 infile.attrs = Some(attrs);
                 infile.status = Some(status);
                 infile.delta_sum = delta_sum;

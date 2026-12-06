@@ -190,6 +190,19 @@ pub(super) fn contiguous(ranges: &[(i64, i64)], total: i64) -> i64 {
     position.min(total)
 }
 
+/// The permissions a received regular file ends with (`fs.cpp`, rsync's `dest_mode`): the
+/// source's with -p. Without it, a file replacing a regular file keeps that file's mode, and
+/// a new one gets the source's permission bits less the umask, with no set-id or sticky bits.
+pub(super) fn file_mode(opts: &Options, source_mode: u32, before: Option<&Stat>) -> u32 {
+    if opts.perms {
+        return source_mode & 0o7777;
+    }
+    match before {
+        Some(existing) if existing.is_file() => existing.mode() & 0o7777,
+        _ => source_mode & 0o777 & !ffi::current_umask(),
+    }
+}
+
 /// The bytes a `--partial` file can keep: the contiguous run from its resumed prefix.
 pub(super) fn kept_prefix(ranges: &[(i64, i64)], prefix: i64, total: i64) -> i64 {
     let mut position = prefix.max(0);
@@ -393,9 +406,8 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
     infile.file.set_len(total as u64)?;
     let attrs = infile.attrs.clone().unwrap_or_default();
     idmap::chown_file(&infile.file, opts, &attrs);
-    if opts.perms {
-        let _ = infile.file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
-    }
+    // `attrs.mode` is already `file_mode`'s answer.
+    let _ = infile.file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
     if opts.times {
         let _ = ffi::set_mtime(&infile.temp, attrs.mtime, attrs.mtime_ns as i64, false);
     }
@@ -421,7 +433,8 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
     let Some(fd) = &dir.fd else {
         return write_whole_by_path(&dir.path, name, final_path, attrs, bytes, opts);
     };
-    let created = if opts.perms { (attrs.mode & 0o7777) | 0o600 } else { 0o600 };
+    // `attrs.mode` is already `file_mode`'s answer, with or without -p.
+    let created = (attrs.mode & 0o7777) | 0o600;
     let mut made = None;
     for attempt in 0..100u64 {
         let temp = temp_name(name, attempt);
@@ -445,12 +458,10 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
         if uid.is_some() || gid.is_some() {
             let _ = ffi::fchown_fd(file.as_raw_fd(), uid, gid);
         }
-        if opts.perms {
-            // Set-id and sticky bits are always set explicitly: create may drop them, and so does fchown.
-            let mode = attrs.mode & 0o7777;
-            if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
-                file.set_permissions(fs::Permissions::from_mode(mode))?;
-            }
+        // Set-id and sticky bits are always set explicitly: create may drop them, and so does fchown.
+        let mode = attrs.mode & 0o7777;
+        if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
         if opts.times {
             let _ = ffi::set_file_mtime(&file, attrs.mtime, attrs.mtime_ns as i64);
@@ -480,9 +491,7 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
         file.write_all(bytes)?;
         file.set_len(bytes.len() as u64)?;
         idmap::chown_file(&file, opts, attrs);
-        if opts.perms {
-            file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777))?;
-        }
+        file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777))?;
         if opts.times {
             let _ = ffi::set_mtime(&temp, attrs.mtime, attrs.mtime_ns as i64, false);
         }
@@ -502,7 +511,8 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
 }
 
 pub(super) fn make_dir(path: &Path, mode: u32) -> io::Result<bool> {
-    let working = (mode & 0o7777) | 0o700;
+    // Permission bits only: set-id and sticky bits are the final pass's to set, with -p.
+    let working = (mode & 0o777) | 0o700;
     match fs::DirBuilder::new().mode(working).create(path) {
         Ok(()) => {
             // The final pass sets the real mode; until then only our own rwx matters, which

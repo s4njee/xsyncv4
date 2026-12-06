@@ -519,7 +519,8 @@ fn receive<R: Read, W: Write + Send + 'static>(
             idmap::chown_path(&final_dir.path, opts, &final_dir.attrs, false);
         }
         let mode = final_dir.attrs.mode & 0o7777;
-        if opts.perms && (!final_dir.mode_ok || (!final_dir.owner_ok && mode & 0o6000 != 0)) {
+        // `attrs.mode` is the directory's final mode, with or without -p.
+        if !final_dir.mode_ok || (!final_dir.owner_ok && mode & 0o6000 != 0) {
             let _ = fs::set_permissions(&final_dir.path, fs::Permissions::from_mode(mode));
         }
         if opts.times && !final_dir.time_ok {

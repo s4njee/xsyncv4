@@ -612,7 +612,16 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 None => true,
             });
     if apply_attrs {
-        let mode = attrs.mode & 0o7777;
+        // fs.cpp's `final_mode`: the source's with -p. Without it, an existing directory keeps
+        // its own mode (put back if it was opened up to work in), and a new one gets the
+        // source's permission bits less the umask, with no set-id or sticky bits.
+        let mode = match (&before, opts.perms) {
+            (_, true) => attrs.mode & 0o7777,
+            (Some(metadata), false) => metadata.mode() & 0o7777,
+            (None, false) => attrs.mode & 0o777 & !ffi::current_umask(),
+        };
+        let mut attrs = attrs.clone();
+        attrs.mode = mode;
         let (uid, gid) = idmap::targets(opts, &attrs);
         let (mode_ok, time_ok, owner_ok) = match &before {
             Some(metadata) => (
