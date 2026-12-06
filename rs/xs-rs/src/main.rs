@@ -774,7 +774,7 @@ fn main() {
         return;
     }
     if cli.version {
-        println!("xs-rs 0.1.0 (protocol 4)");
+        println!("xs-rs {} (protocol {})", env!("CARGO_PKG_VERSION"), VERSION);
         return;
     }
     let result = if cli.server {

@@ -4,6 +4,16 @@ A Rust implementation of xs that is compatible with the C++ xs on the wire, so a
 to or pull from a Rust server and the other way round. Developed by the VPS lab's engineer
 (backlog-vps-lab.md, P5) against the lab's measurements and the mars lab's results.
 
+## Releases
+
+Version tags such as `0.1.0` trigger the release workflow. It builds and
+smoke-tests Linux amd64, Linux arm64 and a universal macOS binary, then
+publishes all three with `SHA256SUMS` on the
+[GitHub release](https://github.com/s4njee/xsyncv4/releases). After downloading
+the binary for your platform, run `chmod +x` on it before use.
+
+## Source and development
+
 The C++ protocol lives in `src/remote.cpp` and `src/common.h`; there is no separate written
 specification, so the C++ source and its wire tests (`tests/*wire_test.py`) are the reference.
 
