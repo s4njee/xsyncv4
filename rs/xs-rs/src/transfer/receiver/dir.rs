@@ -1,5 +1,10 @@
 //! Directory listings on the receiver: decode a DIR frame, compare its entries
 //! with the destination, create what needs no data and ask for the rest.
+//!
+//! In a dry run (`opts.dry_run`) the comparison and its events are the same, but nothing
+//! is created, removed or changed: a directory that would be made counts as made, so its
+//! entries compare against an empty listing, and needed files are reported and counted
+//! instead of requested (`if (o.dry_run)` in `Receiver::gen`, `remote.cpp`).
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
@@ -25,9 +30,9 @@ use crate::resume;
 use crate::scan;
 use crate::xattr;
 
-use crate::transfer::file::{destination_listing, make_dir, remove_any, set_dir_working_mode_with, DestDir, Stat};
+use crate::transfer::file::{destination_listing, make_dir, removal_count, remove_any, set_dir_working_mode_with, DestDir, Stat};
 use crate::transfer::hardlink::{hardlink_member, HardLinks};
-use crate::transfer::event::{directory_event, metadata_code, taken_event};
+use crate::transfer::event::{directory_event, metadata_code, taken_event, transferred_code};
 use super::Receiving;
 
 /// A DIR frame as the reader decodes it, in wire order, so xattr values and id maps apply
@@ -122,6 +127,26 @@ impl FileRequests {
             }
         }
         false
+    }
+}
+
+/// Clear `target`, which holds `existing`, for an entry of another type; nothing is
+/// removed in a dry run. Deletions are counted as the C++ receiver counts them (DONE's
+/// deleted count, and `delete N`): a non-directory in the way of a directory is one, a
+/// non-directory overwritten by a file, symlink or special is none, and a directory in
+/// the way counts what it holds (none when empty, which is all C++ replaces without
+/// --force).
+fn make_way(r: &Receiving, target: &Path, existing: &Stat, for_dir: bool) -> io::Result<()> {
+    let deleted = if existing.is_dir() {
+        removal_count(target).saturating_sub(1)
+    } else {
+        u64::from(for_dir)
+    };
+    r.deleted.fetch_add(deleted, Ordering::Relaxed);
+    if r.opts.dry_run {
+        Ok(())
+    } else {
+        remove_any(target)
     }
 }
 
@@ -298,7 +323,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 false
             } else {
-                fs::create_dir_all(dest_arg)?;
+                if !opts.dry_run {
+                    fs::create_dir_all(dest_arg)?;
+                }
                 r.created_dirs.fetch_add(1, Ordering::Relaxed);
                 true
             };
@@ -334,8 +361,14 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             };
             (path, created, before, entry.attrs.mode)
         };
+        let mut created = created;
         if let Some(metadata) = &before {
-            working_changed = set_dir_working_mode_with(&path, metadata);
+            if !opts.dry_run {
+                working_changed = set_dir_working_mode_with(&path, metadata);
+            }
+        } else if opts.dry_run {
+            // Not a directory at the destination yet: it would be made, empty.
+            created = true;
         } else if !created {
             remove_any(&path)?;
             if make_dir(&path, mode)? {
@@ -373,17 +406,22 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             T_DIR => {
                 let keep = existing.map(|m| m.is_dir()).unwrap_or(false);
                 let made = if !keep {
-                    if existing.is_some() {
-                        remove_any(&target)?;
-                    }
                     dir_modified = true;
-                    let made = make_dir(&target, entry.attrs.mode)?;
-                    if made {
-                        r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                    if let Some(m) = existing {
+                        make_way(r, &target, m, true)?;
                     }
-                    made
+                    if opts.dry_run {
+                        r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else {
+                        let made = make_dir(&target, entry.attrs.mode)?;
+                        if made {
+                            r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                        }
+                        made
+                    }
                 } else {
-                    if let Some(metadata) = existing {
+                    if let (Some(metadata), false) = (existing, opts.dry_run) {
                         set_dir_working_mode_with(&target, metadata);
                     }
                     false
@@ -396,7 +434,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     .map(|m| !opts.ignore_times && m.len() as i64 == entry.size && m.mtime() == entry.attrs.mtime)
                     .unwrap_or(false);
                 if same {
-                    if let Some(metadata) = existing {
+                    if let (Some(metadata), false) = (existing, opts.dry_run) {
                         if opts.perms && metadata.mode() & 0o7777 != entry.attrs.mode & 0o7777 {
                             let _ = fs::set_permissions(&target, fs::Permissions::from_mode(entry.attrs.mode & 0o7777));
                         }
@@ -405,10 +443,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         }
                         chown_changed(&target, opts, &entry.attrs, false, Some(metadata));
                     }
-                    if opts.xattrs != 0 {
+                    if opts.xattrs != 0 && !opts.dry_run {
                         xattr::apply(&entry.attrs.xattrs, &target, T_REG, &opts.filters, opts)?;
                     }
-                    if opts.acls {
+                    if opts.acls && !opts.dry_run {
                         acls::apply(&entry.attrs.acls, &target, T_REG, entry.attrs.mode, opts)?;
                     }
                     if let Some(key) = link_key.clone() {
@@ -422,15 +460,14 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     }
                 } else {
                     dir_modified = true;
-                    if let Some(m) = existing {
-                        if !m.is_file() {
-                            remove_any(&target)?;
-                        }
+                    if let Some(m) = existing.filter(|m| !m.is_file()) {
+                        make_way(r, &target, m, false)?;
                     }
                     let follow = match link_key.clone() {
                         Some(key) => {
                             let member = hardlink_member(entry, &event_path, &target, existing);
-                            r.hardlinks.lock().unwrap().register_transfer(key, member, existing.is_none())
+                            // A dry run follows nothing: each new name counts as a transfer.
+                            r.hardlinks.lock().unwrap().register_transfer(key, member, existing.is_none() && !opts.dry_run)
                         }
                         None => false,
                     };
@@ -449,10 +486,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 if !same {
                     dir_modified = true;
-                    if existing.is_some() {
-                        remove_any(&target)?;
+                    if let Some(m) = existing {
+                        make_way(r, &target, m, false)?;
                     }
-                    std::os::unix::fs::symlink(OsStr::from_bytes(&entry.link), &target)?;
+                    if !opts.dry_run {
+                        std::os::unix::fs::symlink(OsStr::from_bytes(&entry.link), &target)?;
+                    }
                     r.created_links.fetch_add(1, Ordering::Relaxed);
                     let mut event =
                         taken_event(b"cL+++++++++", &event_path, &entry.output_source, T_LNK, entry.size, 0);
@@ -464,6 +503,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         event.target = entry.link.clone();
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                     }
+                }
+                if opts.dry_run {
+                    existing_entries.push(before);
+                    continue;
                 }
                 if opts.times {
                     let need = match (same, existing) {
@@ -486,8 +529,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 if !same {
                     dir_modified = true;
-                    remove_any(&target)?;
-                    ffi::make_fifo(&target, entry.attrs.mode)?;
+                    if let Some(m) = existing {
+                        make_way(r, &target, m, false)?;
+                    }
+                    if !opts.dry_run {
+                        ffi::make_fifo(&target, entry.attrs.mode)?;
+                    }
                     let event = taken_event(b"cS+++++++++", &event_path, &entry.output_source, T_FIFO, entry.size, 0);
                     r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                 } else if let Some(before) = existing {
@@ -495,6 +542,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         let event = taken_event(&code, &event_path, &entry.output_source, T_FIFO, entry.size, 0);
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                     }
+                }
+                if opts.dry_run {
+                    existing_entries.push(before);
+                    continue;
                 }
                 if opts.times {
                     let need = match (same, existing) {
@@ -523,10 +574,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                     }
                 }
-                if opts.xattrs != 0 {
+                if opts.xattrs != 0 && !opts.dry_run {
                     let _ = xattr::apply(&entry.attrs.xattrs, &target, entry.kind, &opts.filters, opts);
                 }
-                if opts.acls {
+                if opts.acls && !opts.dry_run {
                     let _ = acls::apply(&entry.attrs.acls, &target, entry.kind, entry.attrs.mode, opts);
                 }
             }
@@ -534,7 +585,8 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         }
         existing_entries.push(before);
     }
-    let apply_attrs = apply_attrs
+    let apply_attrs = !opts.dry_run
+        && apply_attrs
         && (opts.xattrs != 0
             || opts.acls
             || dir_modified
@@ -567,6 +619,19 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             time_ok,
             owner_ok,
         });
+    }
+    if opts.dry_run {
+        // Report and count what would be sent; the NEED then asks for nothing.
+        for &index in &need {
+            let entry = &entries[index as usize];
+            let event_path = scan::join_rel(&rel, &entry.name);
+            let code = transferred_code(opts, existing_entries[index as usize].as_ref(), entry);
+            r.progress_bytes.fetch_add(u64::try_from(entry.size).unwrap_or(0), Ordering::Relaxed);
+            r.created_files.fetch_add(1, Ordering::Relaxed);
+            let event = taken_event(&code, &event_path, &entry.output_source, T_REG, entry.size, 0);
+            r.emit_or_defer(HardLinks::key(entry, features).as_ref(), &event_path, event)?;
+        }
+        need.clear();
     }
     let resume_enabled = opts.partial && features & feature::RESUME != 0;
     let delta_enabled = features & feature::DELTA != 0;

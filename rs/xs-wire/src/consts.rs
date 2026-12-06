@@ -125,6 +125,10 @@ pub mod feature {
     pub const APP_CONTROLS: u64 = 1 << 37;
     pub const APP_LEASE: u64 = 1 << 38;
     pub const APP_PARTIALS: u64 = 1 << 39;
+    /// xs-rs only, outside the C++ range (which ignores unknown bits): a receiver that
+    /// honours HELLO's `dry_run` option. xs-rs 0.1.0 ignored that option and wrote, so a
+    /// pushing dry run requires this bit before anything is sent.
+    pub const DRY_RUN: u64 = 1 << 40;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

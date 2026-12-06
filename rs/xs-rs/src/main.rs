@@ -54,11 +54,13 @@ const SUPPORTED: u64 = feature::CORE
     | feature::XATTRS
     | feature::XATTR_STREAM
     | feature::ACL_POSIX
-    | feature::PROGRESS_ACK;
+    | feature::PROGRESS_ACK
+    | feature::DRY_RUN;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
 /// the ownership override only with `--chown`, output only when the caller asked
-/// for file events, and progress acknowledgments only for a pushing `--progress`.
+/// for file events, and progress acknowledgments only for a pushing `--progress` or a
+/// pushing dry run whose summary needs the receiver's totals (`remote.cpp:2987`).
 fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     let mut features = SUPPORTED;
     if !options.compress {
@@ -97,8 +99,11 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.acls {
         features &= !(feature::ACL_POSIX | feature::ACL_DARWIN | feature::ACL_UUID);
     }
-    if role != b'R' || !options.progress {
+    if role != b'R' || !(options.progress || (options.dry_run && verbose >= 0)) {
         features &= !feature::PROGRESS_ACK;
+    }
+    if !options.dry_run {
+        features &= !feature::DRY_RUN;
     }
     features
 }
@@ -122,6 +127,7 @@ fn options_from_flags(flags: &[bool; 32], ints: &[i64; 7]) -> Options {
         devices: flags[8],
         specials: flags[9],
         compress: flags[10],
+        dry_run: flags[11],
         ignore_times: flags[18],
         numeric_ids: flags[25],
         itemize_level: u32::from(flags[26]),
@@ -343,7 +349,7 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
         o.devices,
         o.specials,
         o.compress,
-        false,
+        o.dry_run,
         false,
         false,
         false,
@@ -526,6 +532,20 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let features = d.var().map_err(protocol::decode_err)? & client_advertised(&cli.options, cli.verbose, role);
     if !d.is_empty() {
         return protocol::bad("protocol error: malformed server hello");
+    }
+    if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
+        // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one
+        // that ignores the dry_run option and writes, so nothing is sent.
+        eprintln!("xs-rs: the receiving xs does not confirm dry-run support; refusing -n rather than risk writing (upgrade xs-rs on the receiving side)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(4);
+    }
+    if cli.options.dry_run && push && cli.verbose >= 0 && features & feature::PROGRESS_ACK == 0 {
+        eprintln!("xs-rs: peer does not support dry-run transfer totals (use --quiet to omit the summary)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(4);
     }
     if cli.options.hard_links && features & feature::HLINK == 0 {
         eprintln!("xs-rs: peer does not support hard-link preservation");
@@ -731,6 +751,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     };
     events.flush();
     drop(input);
+    if cli.options.dry_run && cli.verbose >= 0 && matches!(result, Ok(0) | Ok(23)) {
+        let (bytes, files) = transfer::totals();
+        let mut stdout = io::stdout().lock();
+        let deleted = transfer::deleted();
+        let _ = writeln!(stdout, "would transfer {} files ({}), delete {}", output::fmt_num(files), output::fmt_size(bytes), output::fmt_num(deleted));
+        let _ = stdout.flush();
+    }
     if matches!(result, Ok(0)) {
         // DONE settled it: the receiver has published everything, and its code carries the
         // sender's. ssh delivers what is left and closes its channel on its own; waiting for
@@ -763,6 +790,7 @@ fn main() {
             "xs-rs: a Rust xs speaking the version 4 stream\n\n\
              usage: xs-rs [options] SRC... DEST\n       xs-rs --server\n\n\
              -a, --archive         archive mode\n\
+             -n, --dry-run         show what would change and write nothing\n\
              -j, --jobs=N          worker threads (default 4; -jN splits one large file)\n\
              -z, --compress        zstd frames\n\
                  --no-auto-compress  pushing without -z, never compress (by default a pushing\n\
@@ -803,6 +831,44 @@ fn main() {
 #[cfg(test)]
 mod worker_tests {
     use super::*;
+
+    fn hello_flags(bytes: &[u8]) -> (u64, Vec<u8>) {
+        let mut d = Decoder::new(bytes);
+        d.raw(MAGIC.len()).unwrap();
+        d.var().unwrap();
+        d.byte().unwrap();
+        let features = d.var().unwrap();
+        (features, (0..32).map(|_| d.byte().unwrap()).collect())
+    }
+
+    #[test]
+    fn dry_run_is_the_hello_option_in_slot_11_and_asks_for_confirmation() {
+        let cli = cli::parse(["-an", "src", "host:dst"].iter().map(OsString::from).collect()).unwrap();
+        assert!(cli.options.dry_run);
+        let (features, flags) = hello_flags(&client_hello(&cli, b'R', &[OsString::from("dst")]));
+        assert_eq!(flags[11], 1);
+        assert_eq!(xs_wire::BOOL_OPTIONS[11], "dry_run");
+        // The receiver must confirm it honours the option, and a pushing summary
+        // needs its totals.
+        assert_ne!(features & feature::DRY_RUN, 0);
+        assert_ne!(features & feature::PROGRESS_ACK, 0);
+        let flags: [bool; 32] = std::array::from_fn(|i| flags[i] != 0);
+        assert!(options_from_flags(&flags, &[0; 7]).dry_run);
+
+        let quiet = cli::parse(["-a", "--dry-run", "-q", "src", "host:dst"].iter().map(OsString::from).collect()).unwrap();
+        assert!(quiet.options.dry_run);
+        let advertised = client_advertised(&quiet.options, quiet.verbose, b'R');
+        assert_ne!(advertised & feature::DRY_RUN, 0);
+        assert_eq!(advertised & feature::PROGRESS_ACK, 0, "-q prints no summary, so needs no totals");
+
+        let real = cli::parse(["-a", "src", "host:dst"].iter().map(OsString::from).collect()).unwrap();
+        let (features, flags) = hello_flags(&client_hello(&real, b'R', &[OsString::from("dst")]));
+        assert_eq!(flags[11], 0);
+        assert_eq!(features & (feature::DRY_RUN | feature::PROGRESS_ACK), 0);
+        // A pull's dry run is decided here, the receiver: nothing to confirm.
+        assert_eq!(client_advertised(&cli.options, cli.verbose, b'S') & feature::PROGRESS_ACK, 0);
+        assert_ne!(SUPPORTED & feature::DRY_RUN, 0, "a server confirms it");
+    }
 
     #[test]
     fn the_client_hello_carries_jobs_in_the_cpp_int_slot() {

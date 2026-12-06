@@ -103,6 +103,8 @@ struct Receiving<'a> {
     created_files: AtomicU64,
     created_dirs: AtomicU64,
     created_links: AtomicU64,
+    /// Entries removed to make way for another type (DONE's deleted count).
+    deleted: AtomicU64,
     partial_failure: AtomicBool,
     lanes: Mutex<Lanes>,
     work: Condvar,
@@ -310,6 +312,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         created_files: AtomicU64::new(0),
         created_dirs: AtomicU64::new(0),
         created_links: AtomicU64::new(0),
+        deleted: AtomicU64::new(0),
         partial_failure: AtomicBool::new(false),
         lanes: Mutex::new(Lanes::default()),
         work: Condvar::new(),
@@ -533,6 +536,10 @@ fn receive<R: Read, W: Write + Send + 'static>(
         let bytes = r.progress_bytes.load(Ordering::Relaxed);
         progress_ack(output, features, bytes, created_files, true, &mut progress_last)?;
     }
+    if !opts.am_server {
+        super::record_totals(r.progress_bytes.load(Ordering::Relaxed), created_files);
+        super::record_deleted(r.deleted.load(Ordering::Relaxed));
+    }
     let sender_code = sender_code.unwrap_or(0);
     let partial_failure = r.partial_failure.load(Ordering::Relaxed);
     let code = if sender_code != 0 { sender_code } else if partial_failure { 23 } else { 0 };
@@ -542,7 +549,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
         .var(r.created_dirs.load(Ordering::Relaxed))
         .var(r.created_links.load(Ordering::Relaxed))
         .var(0)
-        .var(0);
+        .var(r.deleted.load(Ordering::Relaxed));
     output.send(frame_type::DONE, &done.bytes)?;
     Ok((code, true))
 }

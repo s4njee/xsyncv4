@@ -86,6 +86,7 @@ impl Cli {
                 }
             }
             "progress" => self.options.progress = on,
+            "dry-run" => self.options.dry_run = on,
             "partial" => self.options.partial = on,
             "whole-file" => self.options.whole_file = on,
             "ignore-times" => self.options.ignore_times = on,
@@ -435,6 +436,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "xattrs"
                 | "X"
                 | "acls"
+                | "dry-run"
                 | "partial"
                 | "8-bit-output"
                 | "local-peer"
@@ -499,7 +501,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     'X' => cli.options.xattrs = (cli.options.xattrs + 1).min(2),
                     'z' => cli.options.compress = true,
                     'H' => cli.options.hard_links = true,
-                    'n' => {}
+                    'n' => cli.options.dry_run = true,
                     'i' => cli.options.itemize_level += 1,
                     '8' => cli.options.raw_names = true,
                     'P' => {

@@ -9,6 +9,39 @@ use xs_wire::OutputEvent;
 
 use crate::protocol::Options;
 
+/// A count with thousands separators: `fmt_num` in `src/util.cpp`.
+pub fn fmt_num(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// A compact decimal size such as `12.3M`: `fmt_size` in `src/util.cpp`.
+pub fn fmt_size(bytes: u64) -> String {
+    const UNITS: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1000.0 && unit < 5 {
+        value /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{value:.0}B")
+    } else if value >= 100.0 {
+        format!("{value:.0}{}", UNITS[unit])
+    } else if value >= 10.0 {
+        format!("{value:.1}{}", UNITS[unit])
+    } else {
+        format!("{value:.2}{}", UNITS[unit])
+    }
+}
+
 pub struct Output {
     itemize: bool,
     format: Vec<u8>,
@@ -227,4 +260,23 @@ fn escape_name(name: &[u8], raw_names: bool) -> Vec<u8> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_num, fmt_size};
+
+    #[test]
+    fn counts_and_sizes_read_as_the_cpp_summary_prints_them() {
+        assert_eq!(fmt_num(0), "0");
+        assert_eq!(fmt_num(999), "999");
+        assert_eq!(fmt_num(1000), "1,000");
+        assert_eq!(fmt_num(1_234_567), "1,234,567");
+        assert_eq!(fmt_size(0), "0B");
+        assert_eq!(fmt_size(999), "999B");
+        assert_eq!(fmt_size(1000), "1.00K");
+        assert_eq!(fmt_size(12_345), "12.3K");
+        assert_eq!(fmt_size(123_456_789), "123M");
+        assert_eq!(fmt_size(1_900_000_000), "1.90G");
+    }
 }

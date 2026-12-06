@@ -412,6 +412,8 @@ pub struct Options {
     pub mkpath: bool,
     pub delete_before: bool,
     pub progress: bool,
+    /// `-n/--dry-run`: the receiver compares and reports, but writes nothing and asks for no data.
+    pub dry_run: bool,
     pub partial: bool,
     pub whole_file: bool,
     pub ignore_times: bool,
@@ -466,6 +468,7 @@ impl Default for Options {
             mkpath: false,
             delete_before: false,
             progress: false,
+            dry_run: false,
             partial: false,
             whole_file: false,
             ignore_times: false,

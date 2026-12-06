@@ -145,6 +145,23 @@ pub(super) fn linked_event(member: &HLinkMember, anchor: &HLinkMember, already: 
     event
 }
 
+/// A dry run's already linked alias, with its own planned changes (`linked_event`'s
+/// `already && dry_run` case).
+fn preview_event(member: &HLinkMember) -> OutputEvent {
+    let mut event = member.event.clone().unwrap_or_default();
+    event.path = member.rel.clone();
+    event.source = member.source.clone();
+    event.kind = member.kind;
+    event.size = member.attrs.size;
+    event.target = Vec::new();
+    event.hardlink_target = false;
+    if event.code.len() >= 2 {
+        event.code[0] = b'h';
+        event.code[1] = kind_letter(member.kind);
+    }
+    event
+}
+
 pub(super) fn same_inode(left: &Path, right: &Path) -> bool {
     match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
         (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
@@ -207,13 +224,18 @@ pub(super) fn finalize_hardlinks<W: Write + Send + 'static>(
                 break;
             }
         }
-        if fs::symlink_metadata(&group.members[anchor_index].path).is_err() {
+        // A dry run follows no member (`hardlink_follow`), so every name would exist: it
+        // existed or was counted as transferred. Only the reporting below remains, and it
+        // counts nothing, since the generator already counted every transfer.
+        let would_exist =
+            |group: &HLinkGroup, index: usize| opts.dry_run || fs::symlink_metadata(&group.members[index].path).is_ok();
+        if !would_exist(&group, anchor_index) {
             // The name reported as transferred may be an alias. Link the name
             // that holds the data into it first, as hardlink_finalize does.
             let holder_index = group
                 .leader
-                .filter(|&i| fs::symlink_metadata(&group.members[i].path).is_ok())
-                .or_else(|| order.iter().copied().find(|&i| fs::symlink_metadata(&group.members[i].path).is_ok()));
+                .filter(|&i| would_exist(&group, i))
+                .or_else(|| order.iter().copied().find(|&i| would_exist(&group, i)));
             let Some(holder_index) = holder_index else {
                 if group.members.len() > 1 {
                     eprintln!(
@@ -245,8 +267,15 @@ pub(super) fn finalize_hardlinks<W: Write + Send + 'static>(
             if index == anchor_index {
                 continue;
             }
-            let already = same_inode(&anchor.path, &member.path);
-            if !already {
+            // A dry run writes no anchor, so an original alias counts as already linked
+            // unless it was itself to be transferred (`hardlink_finalize`).
+            let transferred = member.event.as_ref().is_some_and(|event| matches!(event.code.first(), Some(b'>' | b'<')));
+            let already = if opts.dry_run {
+                member.existed && anchor.existed && member.before_inode == anchor.before_inode && !transferred
+            } else {
+                same_inode(&anchor.path, &member.path)
+            };
+            if !already && !opts.dry_run {
                 publish_hardlink(&anchor.path, &member.path)?;
                 if !member.existed {
                     *created_files += 1;
@@ -256,8 +285,12 @@ pub(super) fn finalize_hardlinks<W: Write + Send + 'static>(
                 && anchor.existed
                 && member.before_inode == anchor.before_inode;
             let already_output = original && already;
-            if !already_output || opts.output_unchanged {
-                let event = linked_event(member, &anchor, already_output);
+            // An already linked alias's planned attribute changes are still previewed.
+            let preview = opts.dry_run
+                && already_output
+                && member.event.as_ref().is_some_and(|event| event.code.iter().skip(2).any(|&c| c != b'.' && c != b' '));
+            if !already_output || preview || opts.output_unchanged {
+                let event = if preview { preview_event(member) } else { linked_event(member, &anchor, already_output) };
                 report_event(output, local_output.as_deref_mut(), features, opts, event)?;
             }
         }

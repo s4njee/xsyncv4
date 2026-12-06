@@ -164,6 +164,7 @@ xs-rs -a src/ dst/                           # local copy, preserving metadata
 xs-rs -az src/ user@host:/backup/src/        # push over SSH, compressed
 xs-rs -az user@host:/data/ data/             # pull
 xs-rs -ai src/ dst/                          # itemize what changed (rsync's %i format)
+xs-rs -ani src/ host:/dst/                   # dry run: show what would change, write nothing
 xs-rs -av src/ dst/                          # list transferred files
 xs-rs -aP big.iso host:/isos/                # resumable: keeps a verified partial if interrupted
 xs-rs -aHAX src/ host:/dst/                  # also hard links, POSIX ACLs and xattrs
@@ -187,19 +188,24 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
 | `--chown`, `--numeric-ids` | ownership mapping |
 | `--bwlimit`, `--timeout` | pacing and idle timeouts |
+| `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
 | `-v`, `-i`, `-q`, `--out-format`, `-8` | output |
 | `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
 
 Options xs-rs doesn't implement are refused with an error before anything is written. They aren't
 silently ignored, with the exceptions listed below.
 
+A dry run is carried out by whichever side receives, so a pulling or local `-n` works with any peer,
+and a C++ client can push a dry run to xs-rs. **Pushing** a dry run needs a receiving xs-rs that
+confirms it honours `-n` (xs-rs 0.1.0 ignored it and wrote). xs-rs refuses to push a dry run to a
+receiver that doesn't confirm, the C++ `xs --server` included, and exits with code 4 before sending
+anything.
+
 ## Current limitations
 
 xs-rs 0.1.0 covers the core transfer path. Compared with rsync and the C++ engine, it does **not**
 yet have:
 
-- **Dry runs.** ⚠️ `-n` is currently *accepted and ignored*: the transfer really happens. Don't use
-  `-n` with xs-rs to preview changes.
 - **Deletion.** `--delete` and its variants are refused.
 - **Checksum comparison.** `-c` is accepted but ignored: files are compared by size and modification
   time. `-u`, `-x`, `-S` and `-m` are likewise accepted without effect.

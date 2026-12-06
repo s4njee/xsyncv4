@@ -4,6 +4,7 @@
 //! `transfer::event`.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use xs_wire::Frame;
 
@@ -21,6 +22,33 @@ fn msg_code(frame: &Frame) -> io::Result<Option<i32>> {
         eprintln!("xs-rs: {}", message.text);
     }
     Ok(None)
+}
+
+static DRY_RUN_BYTES: AtomicU64 = AtomicU64::new(0);
+static DRY_RUN_FILES: AtomicU64 = AtomicU64::new(0);
+static DELETED: AtomicU64 = AtomicU64::new(0);
+
+/// What the receiver counted as transferred: a pulling client's receiver records its own
+/// totals, and a pushing client the receiver's latest progress acknowledgment (as the C++
+/// client sets `xfer` from the acknowledged counts after a dry run's DONE).
+pub(crate) fn record_totals(bytes: u64, files: u64) {
+    DRY_RUN_BYTES.store(bytes, Ordering::Relaxed);
+    DRY_RUN_FILES.store(files, Ordering::Relaxed);
+}
+
+/// Entries the receiver deleted (or would delete): its own count, or DONE's.
+pub(crate) fn record_deleted(deleted: u64) {
+    DELETED.store(deleted, Ordering::Relaxed);
+}
+
+/// What `record_deleted` last saw.
+pub fn deleted() -> u64 {
+    DELETED.load(Ordering::Relaxed)
+}
+
+/// The totals `record_totals` last saw: (bytes, files).
+pub fn totals() -> (u64, u64) {
+    (DRY_RUN_BYTES.load(Ordering::Relaxed), DRY_RUN_FILES.load(Ordering::Relaxed))
 }
 
 mod event;

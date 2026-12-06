@@ -972,7 +972,10 @@ fn read_replies<R: Read>(s: &Sending, input: &mut R, keepalive: bool, mut local_
                 }
             }
             frame_type::PROGRESS => ProgressAck::decode(&frame.payload, features)
-                .map(|_| None)
+                .map(|ack| {
+                    super::record_totals(ack.bytes, ack.files);
+                    None
+                })
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "protocol error: malformed progress acknowledgment")),
             frame_type::NEED => queue_need(s, &frame.payload).map(|()| None),
             frame_type::DELTA_SIGNATURE => crate::delta::decode_signature(&frame.payload, features).and_then(|(id, idx, signature)| {
@@ -985,8 +988,15 @@ fn read_replies<R: Read>(s: &Sending, input: &mut R, keepalive: bool, mut local_
                 }
             }),
             frame_type::DONE => {
+                // code, then files, directories, links and specials created, then deleted.
                 let mut d = Decoder::new(&frame.payload);
-                d.var().map_err(decode_err).map(|code| Some(i32::try_from(code).unwrap_or(0)))
+                d.var().map_err(decode_err).map(|code| {
+                    let counts: Vec<u64> = (0..5).map_while(|_| d.var().ok()).collect();
+                    if let Some(&deleted) = counts.get(4) {
+                        super::record_deleted(deleted);
+                    }
+                    Some(i32::try_from(code).unwrap_or(0))
+                })
             }
             frame_type::MSG => msg_code(&frame),
             frame_type::IDMAP => Ok(None),
