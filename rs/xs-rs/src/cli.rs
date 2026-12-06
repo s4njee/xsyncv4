@@ -24,13 +24,13 @@ pub struct Cli {
     pub version: bool,
     /// `--install HOST`: put this version on HOST instead of transferring.
     pub install: Option<OsString>,
-    /// `--force`, which only `--install` accepts so far.
-    pub force: bool,
     /// `--fallback` / `--no-fallback`; unset leaves it to `$XSYNC_FALLBACK`.
     pub fallback: Option<bool>,
     recursive_setting: i8,
     relative_explicit: bool,
     dirs_explicit: bool,
+    /// Which `--delete-WHEN` options were given: rsync allows one.
+    delete_modes: u8,
 }
 
 impl Cli {
@@ -101,6 +101,32 @@ impl Cli {
             // Accepted no-ops that C++ also accepts: their behaviour is intrinsic
             // to this engine, so there is nothing to switch off.
             "fallback" => self.fallback = Some(on),
+            "update" => self.options.update = on,
+            "checksum" => self.options.checksum = on,
+            "size-only" => self.options.size_only = on,
+            "ignore-existing" => self.options.ignore_existing = on,
+            "existing" | "ignore-non-existing" => self.options.existing = on,
+            "one-file-system" => self.options.one_fs = if on { self.options.one_fs.saturating_add(1) } else { 0 },
+            "force" => self.options.force = on,
+            "ignore-errors" => self.options.ignore_errors = on,
+            "delete" => self.options.del = on,
+            "delete-excluded" => {
+                self.options.delete_excluded = on;
+                self.options.del |= on;
+            }
+            "del" | "delete-during" | "delete-before" | "delete-delay" | "delete-after" => {
+                self.options.del = on;
+                if on {
+                    self.delete_modes |= match name {
+                        "delete-before" => 1,
+                        "delete-delay" => 4,
+                        "delete-after" => 8,
+                        _ => 2,
+                    };
+                    self.options.delete_before = name == "delete-before";
+                    self.options.delete_after = name == "delete-after";
+                }
+            }
             "protect-args" | "secluded-args" | "blocking-io" | "open-noatime" | "motd"
             | "clone" | "atomic" | "stats" | "human-readable" => {}
             _ => {}
@@ -376,8 +402,20 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 cli.install = Some(value);
                 continue;
             }
-            if name == "force" {
-                cli.force = true;
+            if name == "max-delete" || name == "modify-window" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| format!("--{name} needs a value"))?,
+                };
+                let number: i64 = text(&value).parse().map_err(|_| format!("--{name} requires an integer"))?;
+                if name == "max-delete" {
+                    if number < 0 {
+                        return Err("--max-delete requires a nonnegative integer".into());
+                    }
+                    cli.options.max_delete = number;
+                } else {
+                    cli.options.modify_window = number;
+                }
                 continue;
             }
             if name == "files-from" {
@@ -393,10 +431,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
             // refused rather than silently doing something else.
             if matches!(
                 name,
-                "max-delete"
-                    | "max-size"
+                "max-size"
                     | "min-size"
-                    | "modify-window"
                     | "info"
                     | "link-dest"
                     | "chmod"
@@ -469,6 +505,22 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "atomic"
                 | "fallback"
                 | "from0"
+                | "update"
+                | "checksum"
+                | "size-only"
+                | "ignore-existing"
+                | "existing"
+                | "ignore-non-existing"
+                | "one-file-system"
+                | "force"
+                | "ignore-errors"
+                | "delete"
+                | "del"
+                | "delete-during"
+                | "delete-before"
+                | "delete-delay"
+                | "delete-after"
+                | "delete-excluded"
                 | "stats"
                 | "human-readable" => cli.set_long(base, on),
                 _ => return Err(format!("--{name}: unknown option")),
@@ -515,9 +567,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     's' => {}
                     // Not implemented yet, and each changes what a transfer does: refused like
                     // their long forms, never silently ignored.
-                    'u' => return Err("-u/--update is not supported by xs-rs yet".into()),
-                    'c' => return Err("-c/--checksum is not supported by xs-rs yet".into()),
-                    'x' => return Err("-x/--one-file-system is not supported by xs-rs yet".into()),
+                    'u' => cli.options.update = true,
+                    'c' => cli.options.checksum = true,
+                    'x' => cli.options.one_fs = cli.options.one_fs.saturating_add(1),
                     'O' => return Err("-O/--omit-dir-times is not supported by xs-rs yet".into()),
                     'J' => return Err("-J/--omit-link-times is not supported by xs-rs yet".into()),
                     'S' => return Err("-S/--sparse is not supported by xs-rs yet".into()),
@@ -595,8 +647,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
             cli.options.dir_requested = true;
         }
     }
-    if cli.force && cli.install.is_none() {
-        return Err("--force is not supported by xs-rs yet, except with --install".into());
+    if cli.delete_modes & cli.delete_modes.wrapping_sub(1) != 0 {
+        return Err("You may not combine multiple --delete-WHEN options.".into());
     }
     if cli.install.is_some() && !cli.paths.is_empty() {
         return Err("--install takes a host and no paths".into());
@@ -731,11 +783,16 @@ mod tests {
 
     #[test]
     fn flags_that_change_a_transfer_are_refused_until_implemented() {
-        for option in ["-u", "-c", "-x", "-O", "-J", "-S", "-m", "-axhP", "-avu"] {
+        for option in ["-O", "-J", "-S", "-m", "-axhPO", "-avuJ"] {
             let error = parse(args(&[option, "src", "dst"])).unwrap_err();
             assert!(error.contains("not supported by xs-rs"), "{option}: {error}");
         }
-        assert!(parse(args(&["-ah", "src", "dst"])).is_ok());
+        for option in ["-ah", "-u", "-c", "-x", "-xx", "-avuc"] {
+            assert!(parse(args(&[option, "src", "dst"])).is_ok(), "{option}");
+        }
+        assert_eq!(parse(args(&["-axx", "src", "dst"])).unwrap().options.one_fs, 2);
+        let error = parse(args(&["--delete-before", "--delete-after", "src", "dst"])).unwrap_err();
+        assert!(error.contains("You may not combine multiple --delete-WHEN options."), "{error}");
     }
 
     #[test]

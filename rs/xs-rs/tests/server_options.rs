@@ -36,18 +36,18 @@ fn a_cpp_client_is_refused_options_the_rust_server_lacks() {
     fs::create_dir_all(&source).unwrap();
     fs::create_dir_all(&dest).unwrap();
     fs::write(source.join("f"), b"old").unwrap();
-    // Newer at the destination, and an extra file: what -u and --delete would protect or remove.
+    // Newer at the destination, and an extra file: left alone by a refused transfer.
     fs::write(dest.join("f"), b"NEWER").unwrap();
     let newer = fs::File::options().write(true).open(dest.join("f")).unwrap();
     newer.set_modified(SystemTime::now() + Duration::from_secs(3600)).unwrap();
     fs::write(dest.join("extra"), b"stale").unwrap();
-    let cases: [(&[&str], &str); 6] = [
-        (&["-u"], "--update"),
-        (&["--delete"], "--delete"),
-        (&["-c"], "--checksum"),
-        (&["-x"], "--one-file-system"),
+    // Each would change what is written: a server that ignored it would write the wrong thing.
+    let cases: [(&[&str], &str); 5] = [
+        (&["--inplace"], "--inplace"),
+        (&["-O"], "--omit-dir-times"),
+        (&["--safe-links"], "--safe-links"),
         (&["--max-size=1M"], "--max-size"),
-        (&["--size-only"], "--size-only"),
+        (&["--min-size=1"], "--min-size"),
     ];
     for (pull, (extra, name)) in [false, true].into_iter().flat_map(|pull| cases.iter().map(move |case| (pull, case))) {
         let mut command = Command::new(&cpp);

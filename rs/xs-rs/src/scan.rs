@@ -25,6 +25,8 @@ pub struct SourceEntry {
 pub struct SelectedDir {
     pub attrs: Option<Attrs>,
     pub entries: Vec<SourceEntry>,
+    /// Listed in full, not only implied by a deeper selected path: --delete may act in it.
+    pub complete: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -41,6 +43,23 @@ pub struct SourceRoot {
     pub base: PathBuf,
     pub single: bool,
     pub selection: Option<Selection>,
+}
+
+/// A file's XXH3-128, as `hash_file` computes it for `-c` (fs.cpp).
+pub fn file_sum(path: &Path) -> io::Result<[u64; 2]> {
+    use std::io::Read;
+    let mut file = fs::File::open(path)?;
+    let mut hash = crate::ffi::Xxh3_128::new()?;
+    let mut buffer = vec![0u8; 256 << 10];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hash.update(&buffer[..count])?,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(hash.digest())
 }
 
 pub fn attrs_from(m: &fs::Metadata) -> Attrs {
@@ -114,6 +133,7 @@ fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata) -> io::Result<Source
         output_source: path.as_os_str().as_bytes().to_vec(),
         filter_source: path.as_os_str().as_bytes().to_vec(),
         selected: false,
+        sum: [0; 2],
     };
     Ok(SourceEntry { meta, path: path.to_path_buf(), also: Vec::new() })
 }
@@ -166,6 +186,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                     output_source: source.clone(),
                     filter_source: source,
                     selected: false,
+                    sum: [0; 2],
                 };
                 SourceEntry { meta, path: child, also: Vec::new() }
             }
@@ -248,13 +269,31 @@ pub fn build_root(sources: &[OsString], opts: &Options) -> io::Result<SourceRoot
         let slash = has_trailing_slash(source);
         all_slash &= slash;
         let path = if source.is_empty() { PathBuf::from(".") } else { PathBuf::from(source) };
-        let m = stat_for(&path, opts)?;
+        // A source that cannot be read is reported and skipped, as rsync does: the rest
+        // still transfers, the exit code is 23, and a root without attributes is sent
+        // with DF_NODELETE, so --delete never acts on a listing that is not the source's.
+        let m = match stat_for(&path, opts) {
+            Ok(m) => m,
+            Err(error) => {
+                crate::errors::report(
+                    crate::errors::PARTIAL,
+                    &format!("link_stat \"{}\" failed: {}", path.display(), crate::errors::describe(&error)),
+                );
+                continue;
+            }
+        };
         if kind_of(&m) == T_DIR && slash {
+            match scan_dir(&path, opts) {
+                Ok(listed) => entries.extend(listed),
+                Err(error) => {
+                    crate::errors::opendir_failed(&path, &error);
+                    continue;
+                }
+            }
             if attrs.is_none() {
                 attrs = Some(attrs_from(&m));
                 base = path.clone();
             }
-            entries.extend(scan_dir(&path, opts)?);
         } else {
             let mut trimmed = path.as_os_str().as_bytes().to_vec();
             while trimmed.len() > 1 && trimmed.ends_with(b"/") {
@@ -422,6 +461,7 @@ fn scan_selected(
     }
     let dir = selection.dirs.entry(logical.to_vec()).or_default();
     dir.attrs = Some(attrs.clone());
+    dir.complete = true;
     dir.entries.extend(entries);
     if recursive {
         let children: Vec<SourceEntry> = selection.dirs[logical]
@@ -463,7 +503,13 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
         let follow = opts.copy_links || path.contents;
         let metadata = match if follow { fs::metadata(&path.physical) } else { fs::symlink_metadata(&path.physical) } {
             Ok(metadata) => metadata,
-            Err(_) => continue,
+            Err(error) => {
+                crate::errors::report(
+                    crate::errors::PARTIAL,
+                    &format!("link_stat \"{}\" failed: {}", path.physical.display(), crate::errors::describe(&error)),
+                );
+                continue;
+            }
         };
         let kind = kind_of(&metadata);
         if kind == T_DIR && !opts.recursive && !opts.dir_requested {
@@ -498,6 +544,7 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
                     output_source: physical.as_os_str().as_bytes().to_vec(),
                     filter_source: physical.as_os_str().as_bytes().to_vec(),
                     selected: true,
+                    sum: [0; 2],
                 },
                 path: physical.clone(),
                 also: Vec::new(),

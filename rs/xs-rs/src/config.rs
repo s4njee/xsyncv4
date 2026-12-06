@@ -243,6 +243,14 @@ pub(crate) fn read_configuration<R: Read, W: Write>(
             let _ = options.filters.add_filter(b"-C");
         }
     }
+    if features & feature::DELETE_AFTER != 0 {
+        let frame = config_frame(reader, control.keepalive_enabled())?;
+        let config = Config::decode(frame.kind, &frame.payload, features).ok();
+        if frame.kind != frame_type::DELETE_CONFIG || config != Some(Config::Delete) || !options.del {
+            return Err((2, "protocol error: malformed delete-after configuration".into()));
+        }
+        options.delete_after = true;
+    }
     if features & feature::DIR_OUTPUT != 0 {
         let frame = config_frame(reader, control.keepalive_enabled())?;
         if frame.kind != frame_type::OUTPUT_CONFIG {

@@ -115,6 +115,10 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
     let mut code = if opts.pushing { *b"<f+++++++++" } else { *b">f+++++++++" };
     if let Some(before) = before.filter(|before| before.is_file()) {
         code[2..].fill(b'.');
+        // -c compared the contents of every file it sends over an existing one.
+        if opts.checksum {
+            code[2] = b'c';
+        }
         if before.len() as i64 != entry.size {
             code[3] = b's';
         }
@@ -132,6 +136,24 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         if opts.group && before.gid() != entry.attrs.gid {
             code[7] = b'g';
         }
+    }
+    code.to_vec()
+}
+
+/// A symlink made or replaced: `cL+++++++++`, or over an older symlink `cLc` and what
+/// else differs (the `link_code` of fs.cpp).
+pub(super) fn link_code(opts: &Options, before: Option<&file::Stat>, entry: &EntryMeta) -> Vec<u8> {
+    let Some(before) = before.filter(|before| before.is_symlink()) else {
+        return b"cL+++++++++".to_vec();
+    };
+    let mut code = *b"cLc........";
+    if !opts.times {
+        code[4] = b'T';
+    } else if before.mtime() != entry.attrs.mtime {
+        code[4] = b't';
+    }
+    if opts.group && before.gid() != entry.attrs.gid {
+        code[7] = b'g';
     }
     code.to_vec()
 }

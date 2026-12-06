@@ -31,6 +31,7 @@ use super::msg_code;
 use super::outbox::{send_fatal, FrameOut, FrameTx};
 
 mod data;
+mod delete;
 mod dir;
 
 use data::{
@@ -103,8 +104,13 @@ struct Receiving<'a> {
     created_files: AtomicU64,
     created_dirs: AtomicU64,
     created_links: AtomicU64,
-    /// Entries removed to make way for another type (DONE's deleted count).
+    /// Entries removed, by --delete or to make way for another type (DONE's deleted count).
     deleted: AtomicU64,
+    /// --delete's extras, removed once every file is in place.
+    deletions: Mutex<Vec<delete::Candidate>>,
+    /// Deletions counted against --max-delete, and whether it stopped them.
+    delete_count: AtomicU64,
+    delete_limited: AtomicBool,
     partial_failure: AtomicBool,
     lanes: Mutex<Lanes>,
     work: Condvar,
@@ -313,6 +319,9 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         created_dirs: AtomicU64::new(0),
         created_links: AtomicU64::new(0),
         deleted: AtomicU64::new(0),
+        deletions: Mutex::new(Vec::new()),
+        delete_count: AtomicU64::new(0),
+        delete_limited: AtomicBool::new(false),
         partial_failure: AtomicBool::new(false),
         lanes: Mutex::new(Lanes::default()),
         work: Condvar::new(),
@@ -507,6 +516,9 @@ fn receive<R: Read, W: Write + Send + 'static>(
         let local = r.local.lock().unwrap().take();
         finalize_hardlinks(&mut hardlinks, output, features, opts, &mut created_files, local)?;
     }
+    if opts.del {
+        delete::run(r, sender_code.is_some_and(|code| code != 0));
+    }
     // Deepest first, so setting a directory's times comes after every change inside it.
     let mut finals = std::mem::take(&mut *r.finals.lock().unwrap());
     finals.sort_by_key(|final_dir| std::cmp::Reverse(final_dir.path.components().count()));
@@ -543,7 +555,15 @@ fn receive<R: Read, W: Write + Send + 'static>(
     }
     let sender_code = sender_code.unwrap_or(0);
     let partial_failure = r.partial_failure.load(Ordering::Relaxed);
-    let code = if sender_code != 0 { sender_code } else if partial_failure { 23 } else { 0 };
+    let code = if sender_code != 0 {
+        sender_code
+    } else if r.delete_limited.load(Ordering::Relaxed) {
+        delete::DELETE_LIMIT
+    } else if partial_failure {
+        23
+    } else {
+        0
+    };
     let mut done = Encoder::new();
     done.var(code as u64);
     done.var(created_files)

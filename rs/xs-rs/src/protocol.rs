@@ -23,6 +23,7 @@ pub const T_BLK: u8 = 7;
 
 pub const DF_ATTRS: u8 = dir_flag::ATTRS;
 pub const DF_SINGLE: u8 = dir_flag::SINGLE;
+pub const DF_NODELETE: u8 = dir_flag::NODELETE;
 pub const DF_ZSTD: u8 = dir_flag::ZSTD;
 
 pub const SMALL_MAX: u64 = 512 << 10;
@@ -152,6 +153,8 @@ pub struct EntryMeta {
     pub filter_source: Vec<u8>,
     /// Whether a selected directory must be descended into (`IF_SELECTED_CHILD`).
     pub selected: bool,
+    /// With `-c`, a regular file's XXH3-128 (low, high), sent after its size.
+    pub sum: [u64; 2],
 }
 
 /// DIR header attributes, in `put_var(mode), put_svar(mtime), put_var(mtime_ns), uid, gid` order.
@@ -186,9 +189,13 @@ pub fn put_entry(e: &mut Encoder, entry: &EntryMeta, opts: &Options, features: u
     match entry.kind {
         T_REG => {
             e.var(entry.size.max(0) as u64);
+            if opts.checksum {
+                e.raw(&entry.sum[0].to_le_bytes()).raw(&entry.sum[1].to_le_bytes());
+            }
         }
         T_DIR => {
-            e.var(0);
+            // 1 marks a mount point that -x does not descend into.
+            e.var(u64::from(entry.rdev == 1));
             if features & (feature::RELATIVE | feature::FILES_FROM) != 0 {
                 e.byte(u8::from(entry.selected));
             }
@@ -240,9 +247,17 @@ pub fn get_entry(d: &mut Decoder<'_>, opts: &Options, features: u64) -> Res<Entr
     let mut link = Vec::new();
     let mut rdev = 0u32;
     let mut selected = false;
+    let mut sum = [0u64; 2];
     match kind {
         T_REG => {
             size = i64::try_from(d.var().map_err(decode_err)?).map_err(|_| io_err("file size"))?;
+            if opts.checksum {
+                let bytes = d.raw(16).map_err(decode_err)?;
+                sum = [
+                    u64::from_le_bytes(bytes[..8].try_into().unwrap()),
+                    u64::from_le_bytes(bytes[8..].try_into().unwrap()),
+                ];
+            }
         }
         T_DIR => {
             rdev = u32::try_from(d.var().map_err(decode_err)?).map_err(|_| io_err("directory rdev"))?;
@@ -283,7 +298,7 @@ pub fn get_entry(d: &mut Decoder<'_>, opts: &Options, features: u64) -> Res<Entr
             return bad("protocol error: NUL in filter source path");
         }
     }
-    Ok(EntryMeta { name, kind, attrs, size, link, rdev, output_source, filter_source, selected })
+    Ok(EntryMeta { name, kind, attrs, size, link, rdev, output_source, filter_source, selected, sum })
 }
 
 /// File attributes inside DATA records: mode, uid, gid, mtime, nanoseconds.
@@ -430,6 +445,30 @@ pub struct Options {
     /// than compression (`--no-auto-compress` turns it off). Local: never on the wire, and
     /// never a server's choice.
     pub auto_compress: bool,
+    /// `-u/--update`: keep a destination file that is newer than the source.
+    pub update: bool,
+    /// `-c/--checksum`: compare regular files by an XXH3-128 of their contents.
+    pub checksum: bool,
+    /// `--size-only`: a file of the same size is up to date.
+    pub size_only: bool,
+    /// `--ignore-existing`: create only what the destination lacks.
+    pub ignore_existing: bool,
+    /// `--existing`: update only what the destination has.
+    pub existing: bool,
+    /// `--modify-window=N`: mtimes this many seconds apart are the same.
+    pub modify_window: i64,
+    /// `-x` once (do not descend into other filesystems) or twice (skip their mount points).
+    pub one_fs: u8,
+    /// `--delete` and its timings: remove what the source does not have.
+    pub del: bool,
+    pub delete_after: bool,
+    pub delete_excluded: bool,
+    /// `--force`: a directory in the way of a non-directory may be removed with its contents.
+    pub force: bool,
+    /// `--max-delete=N`, or -1 for no limit.
+    pub max_delete: i64,
+    /// `--ignore-errors`: delete even after the sender reported an I/O error.
+    pub ignore_errors: bool,
 }
 
 impl Default for Options {
@@ -480,6 +519,19 @@ impl Default for Options {
             pushing: false,
             local_peer: false,
             auto_compress: true,
+            update: false,
+            checksum: false,
+            size_only: false,
+            ignore_existing: false,
+            existing: false,
+            modify_window: 0,
+            one_fs: 0,
+            del: false,
+            delete_after: false,
+            delete_excluded: false,
+            force: false,
+            max_delete: -1,
+            ignore_errors: false,
         }
     }
 }
@@ -595,6 +647,7 @@ mod tests {
             output_source: b"/s/a".to_vec(),
             filter_source: Vec::new(),
             selected: false,
+            sum: [0; 2],
         };
         let opts = Options { owner: true, group: true, ..Options::default() };
         let features = feature::CORE | feature::HLINK | feature::OUTPUT;

@@ -544,21 +544,55 @@ impl FilterList {
         false
     }
 
+    /// Whether the receiver must keep `path` rather than delete it (`protected_from_deletion`):
+    /// excludes apply on its side too, unless `--delete-excluded` makes them the sender's
+    /// alone; `P`/`R` rules apply there only; and while a directory is being emptied, a
+    /// perishable (`p`) rule does not hold.
+    pub fn protected(&self, path: &[u8], is_dir: bool, delete_excluded: bool, deleting_directory: bool) -> bool {
+        self.decide_on(path, is_dir, true, delete_excluded, deleting_directory) == Some(false)
+    }
+
     fn decide(&self, path: &[u8], is_dir: bool) -> Option<bool> {
+        self.decide_on(path, is_dir, false, false, false)
+    }
+
+    /// The first rule that matches `path` on one side, as `FilterList::match` in filter.cpp:
+    /// Some(include), or None when no rule does.
+    fn decide_on(&self, path: &[u8], is_dir: bool, receiver: bool, delete_excluded: bool, deleting_directory: bool) -> Option<bool> {
         if path.is_empty() {
             return None;
         }
+        let side = if receiver { 2 } else { 1 };
         for r in &self.rules {
-            if r.merge || r.cvs {
-                if let Some(merged) = &r.merged {
-                    if let Some(result) = merged.decide(path, is_dir) {
+            let perishable = r.modifiers.contains(&b'p');
+            if r.cvs {
+                if !(receiver && deleting_directory && perishable) {
+                    if let Some(result) = r.merged.as_ref().and_then(|merged| merged.decide_on(path, is_dir, receiver, delete_excluded, deleting_directory)) {
                         return Some(result);
                     }
                 }
                 continue;
             }
-            let sides = if r.sides != 0 { r.sides } else { 3 };
-            if sides & 1 == 0 {
+            if receiver && deleting_directory && perishable {
+                continue;
+            }
+            let sides = if r.sides != 0 {
+                r.sides
+            } else if delete_excluded && !r.merge {
+                1
+            } else {
+                3
+            };
+            if sides & side == 0 {
+                continue;
+            }
+            if r.merge {
+                if let Some(result) = r.merged.as_ref().and_then(|merged| merged.decide_on(path, is_dir, receiver, delete_excluded, deleting_directory)) {
+                    return Some(result);
+                }
+                continue;
+            }
+            if r.modifiers.contains(&b'x') {
                 continue;
             }
             // A directory-only rule matches no file, so a negated one matches every file.

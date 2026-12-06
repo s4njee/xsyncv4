@@ -59,6 +59,7 @@ const SUPPORTED: u64 = feature::CORE
     | feature::XATTR_STREAM
     | feature::ACL_POSIX
     | feature::PROGRESS_ACK
+    | feature::DELETE_AFTER
     | feature::DRY_RUN;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
@@ -109,6 +110,9 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.dry_run {
         features &= !feature::DRY_RUN;
     }
+    if !(options.del && options.delete_after) {
+        features &= !feature::DELETE_AFTER;
+    }
     features
 }
 
@@ -125,25 +129,11 @@ struct Hello {
 /// transfer does, so a server that ignored one would copy, overwrite or keep the wrong
 /// files: the client is refused instead (`clone`, `direct_new` and `dirs` are harmless
 /// here, and `max_delete` means nothing without `del`).
-const UNSUPPORTED_FLAGS: [(usize, &str); 14] = [
-    (12, "--delete"),
-    (13, "--delete-excluded"),
-    (14, "--force"),
-    (15, "--update"),
-    (16, "--checksum"),
-    (17, "--size-only"),
-    (19, "--ignore-existing"),
-    (20, "--existing"),
-    (21, "--one-file-system"),
-    (22, "--inplace"),
-    (23, "--omit-dir-times"),
-    (24, "--omit-link-times"),
-    (30, "--ignore-errors"),
-    (31, "--safe-links"),
-];
+const UNSUPPORTED_FLAGS: [(usize, &str); 4] =
+    [(22, "--inplace"), (23, "--omit-dir-times"), (24, "--omit-link-times"), (31, "--safe-links")];
 
 /// HELLO's integer options this server does not implement, by slot, when not zero.
-const UNSUPPORTED_INTS: [(usize, &str); 3] = [(2, "--max-size"), (3, "--min-size"), (4, "--modify-window")];
+const UNSUPPORTED_INTS: [(usize, &str); 2] = [(2, "--max-size"), (3, "--min-size")];
 
 fn unsupported_options(flags: &[bool; 32], ints: &[i64; 7]) -> Vec<&'static str> {
     let flags = UNSUPPORTED_FLAGS.iter().filter(|(slot, _)| flags[*slot]).map(|(_, name)| *name);
@@ -164,7 +154,19 @@ fn options_from_flags(flags: &[bool; 32], ints: &[i64; 7]) -> Options {
         specials: flags[9],
         compress: flags[10],
         dry_run: flags[11],
+        del: flags[12],
+        delete_excluded: flags[13],
+        force: flags[14],
+        update: flags[15],
+        checksum: flags[16],
+        size_only: flags[17],
         ignore_times: flags[18],
+        ignore_existing: flags[19],
+        existing: flags[20],
+        one_fs: u8::from(flags[21]),
+        ignore_errors: flags[30],
+        modify_window: ints[4],
+        max_delete: ints[6],
         numeric_ids: flags[25],
         itemize_level: u32::from(flags[26]),
         partial: flags[27],
@@ -396,16 +398,16 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
         o.specials,
         o.compress,
         o.dry_run,
-        false,
-        false,
-        false,
-        false,
-        false,
-        false,
+        o.del,
+        o.delete_excluded,
+        o.force,
+        o.update,
+        o.checksum,
+        o.size_only,
         o.ignore_times,
-        false,
-        false,
-        false,
+        o.ignore_existing,
+        o.existing,
+        o.one_fs > 0,
         false,
         false,
         false,
@@ -414,13 +416,13 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
         o.partial,
         false,
         false,
-        false,
+        o.ignore_errors,
         false,
     ];
     for flag in flags {
         e.byte(flag as u8);
     }
-    for value in [cli.verbose, o.compress_level, 0, 0, 0, o.jobs, 0] {
+    for value in [cli.verbose, o.compress_level, 0, 0, o.modify_window, o.jobs, o.max_delete] {
         e.svar(value);
     }
     let rules = if o.filters.needs_extended() { Vec::new() } else { o.filters.to_strings() };
@@ -771,6 +773,12 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         output.flush()?;
         control.note_write(true);
     }
+    if features & feature::DELETE_AFTER != 0 {
+        let config = Config::Delete.encode();
+        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
     if features & feature::DIR_OUTPUT != 0 {
         let config = Config::Output {
             attrs: cli.options.output_attrs,
@@ -867,7 +875,7 @@ fn main() {
         return;
     }
     if let Some(host) = cli.install.clone() {
-        let code = remote::install(&cli, &host, cli.force).unwrap_or_else(|error| {
+        let code = remote::install(&cli, &host, cli.options.force).unwrap_or_else(|error| {
             eprintln!("xs-rs: {error}");
             11
         });
@@ -919,16 +927,24 @@ mod worker_tests {
         }
         ints[6] = -1;
         assert!(unsupported_options(&flags, &ints).is_empty());
+        // Implemented: --delete, -u, -c, --modify-window.
         flags[12] = true;
         flags[15] = true;
+        flags[16] = true;
         ints[4] = 2;
-        assert_eq!(unsupported_options(&flags, &ints), vec!["--delete", "--update", "--modify-window"]);
+        assert!(unsupported_options(&flags, &ints).is_empty());
+        flags[22] = true;
+        ints[2] = 1 << 20;
+        assert_eq!(unsupported_options(&flags, &ints), vec!["--inplace", "--max-size"]);
         // Each slot is the wire option its message names.
-        let wire = ["del", "delete_excluded", "force", "update", "checksum", "size_only", "ignore_existing", "existing", "one_fs", "inplace", "omit_dir_times", "omit_link_times", "ignore_errors", "safe_links"];
+        let wire = ["inplace", "omit_dir_times", "omit_link_times", "safe_links"];
         for ((slot, _), name) in UNSUPPORTED_FLAGS.iter().zip(wire) {
             assert_eq!(xs_wire::BOOL_OPTIONS[*slot], name);
         }
-        assert_eq!(UNSUPPORTED_INTS.map(|(slot, _)| xs_wire::INT_OPTIONS[slot]), ["max_size", "min_size", "modify_window"]);
+        assert_eq!(UNSUPPORTED_INTS.map(|(slot, _)| xs_wire::INT_OPTIONS[slot]), ["max_size", "min_size"]);
+        // And the implemented ones map to the options they name.
+        let options = options_from_flags(&flags, &ints);
+        assert!(options.del && options.update && options.checksum && options.modify_window == 2);
     }
 
     #[test]
@@ -976,7 +992,7 @@ mod worker_tests {
             d.byte().unwrap();
         }
         let ints: Vec<i64> = (0..7).map(|_| d.svar().unwrap()).collect();
-        assert_eq!(ints, vec![cli.verbose, cli.options.compress_level, 0, 0, 0, 3, 0]);
+        assert_eq!(ints, vec![cli.verbose, cli.options.compress_level, 0, 0, 0, 3, -1]);
     }
 
     #[test]

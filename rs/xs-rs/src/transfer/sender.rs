@@ -242,7 +242,14 @@ impl Sending<'_> {
 /// can only go out after it.
 fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     let (opts, features, selection) = (s.opts, s.features, s.selection);
-    let WalkTask { parent_plus1, pidx, rel, path, also, attrs, flags, entries, filters } = task;
+    let WalkTask { parent_plus1, pidx, rel, path, also, attrs, mut flags, entries, filters } = task;
+    // A directory only partly listed (an implied parent of a selection, or one that could
+    // not be read) must not have its other contents deleted.
+    if let Some(selection) = selection {
+        if !selection.dirs.get(&rel).is_some_and(|dir| dir.complete) {
+            flags |= protocol::DF_NODELETE;
+        }
+    }
     let (entries, filters) = match (entries, selection) {
         (Some(entries), _) => (entries, filters),
         (None, Some(selection)) => (
@@ -255,7 +262,10 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
             for dir in std::iter::once(&path).chain(&also) {
                 match scan::scan_dir_filtered(dir, opts, &own, &rel) {
                     Ok(listed) => entries.extend(listed),
-                    Err(error) => crate::errors::opendir_failed(dir, &error),
+                    Err(error) => {
+                        crate::errors::opendir_failed(dir, &error);
+                        flags |= protocol::DF_NODELETE;
+                    }
                 }
             }
             let entries = if also.is_empty() { entries } else { scan::merge_sources(entries) };
@@ -280,10 +290,36 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         entry.meta.attrs.xattrs = xattr::source_xattrs(&entry.path, entry.meta.kind, &filters, opts);
         entry.meta.attrs.acls = acls::source_acls(&entry.path, entry.meta.kind, opts);
     }
+    // -x: a directory on another device is a mount point, sent (marked, and not descended
+    // into) once, and left out twice. The root of a list of named sources has no device.
+    if opts.one_fs > 0 && attrs.hdev != 0 {
+        entries.retain_mut(|entry| {
+            if entry.meta.kind != T_DIR || entry.meta.attrs.hdev == attrs.hdev {
+                return true;
+            }
+            entry.meta.rdev = 1;
+            opts.one_fs < 2
+        });
+    }
+    if opts.checksum {
+        for entry in entries.iter_mut().filter(|entry| entry.meta.kind == T_REG) {
+            match scan::file_sum(&entry.path) {
+                Ok(sum) => entry.meta.sum = sum,
+                Err(error) => crate::errors::report(
+                    crate::errors::PARTIAL,
+                    &format!(
+                        "source checksum read failed on \"{}\": {}",
+                        entry.path.display(),
+                        crate::errors::describe(&error)
+                    ),
+                ),
+            }
+        }
+    }
     let child_specs: Vec<(usize, PathBuf, Vec<PathBuf>, Attrs)> = entries
         .iter()
         .enumerate()
-        .filter(|(_, e)| e.meta.kind == T_DIR)
+        .filter(|(_, e)| e.meta.kind == T_DIR && e.meta.rdev != 1)
         .map(|(index, e)| (index, e.path.clone(), e.also.clone(), e.meta.attrs.clone()))
         .collect();
     let mut body = Encoder::new();
@@ -927,7 +963,8 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         opts.filters.in_directory(&root.base, false)
     };
     let attrs = root.attrs.clone().unwrap_or_default();
-    let mut flags = if root.attrs.is_some() { protocol::DF_ATTRS } else { 0 };
+    // Named sources (no trailing slash) do not own the rest of the destination.
+    let mut flags = if root.attrs.is_some() { protocol::DF_ATTRS } else { protocol::DF_NODELETE };
     if root.single {
         flags |= protocol::DF_SINGLE;
     }
@@ -1031,7 +1068,12 @@ fn read_replies<R: Read>(s: &Sending, input: &mut R, keepalive: bool, mut local_
                     if let Some(&deleted) = counts.get(4) {
                         super::record_deleted(deleted);
                     }
-                    Some(i32::try_from(code).unwrap_or(0))
+                    // A receiver that does not echo DATA_END's code (the C++ xs) leaves
+                    // this side's own read errors to report.
+                    Some(match i32::try_from(code).unwrap_or(0) {
+                        0 => crate::errors::code(),
+                        code => code,
+                    })
                 })
             }
             frame_type::MSG => msg_code(&frame),
