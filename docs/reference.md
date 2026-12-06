@@ -1,6 +1,8 @@
-# xs reference
+# xs (C++) reference
 
-The complete behaviour reference for `xs`. For an overview, installation and quick start, see the [README](../README.md).
+> [!WARNING]
+> **The C++ engine is deprecated.** xs is now developed in Rust as [xs-rs](../rs/README.md); see the [README](../README.md).
+> This page documents the C++ `xs` in `src/`, which remains the wire-protocol reference and the interop test peer.
 
 A fast, parallel rsync work-alike in C++20. Same command line as rsync, a modern live
 progress display, and an engine built for trees of many small files.

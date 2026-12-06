@@ -5,246 +5,210 @@
   <img src="docs/assets/xs-icon-light.png" alt="xs" width="128" height="128">
 </picture>
 
-# xs
+# xs-rs
 
-**A fast, parallel rsync work-alike.**<br>
-Same command line as rsync, with a multi-threaded engine, a pipelined wire protocol and a live progress display.
+**A fast, parallel rsync work-alike, written in Rust.**<br>
+rsync's command line, with a multi-threaded engine and a pipelined wire protocol built for trees of many small files.
 
-[![Nightly build](https://github.com/s4njee/xsyncv4/actions/workflows/nightly.yml/badge.svg)](https://github.com/s4njee/xsyncv4/actions/workflows/nightly.yml)
-[![Performance gate](https://github.com/s4njee/xsyncv4/actions/workflows/performance.yml/badge.svg)](https://github.com/s4njee/xsyncv4/actions/workflows/performance.yml)
-[![Download](https://img.shields.io/badge/download-nightly-2ea44f?logo=github)](https://github.com/s4njee/xsyncv4/releases/tag/nightly)
+[![Release build](https://github.com/s4njee/xsyncv4/actions/workflows/xs-rs-release.yml/badge.svg)](https://github.com/s4njee/xsyncv4/actions/workflows/xs-rs-release.yml)
+[![Latest release](https://img.shields.io/github/v/release/s4njee/xsyncv4?label=release&color=2ea44f)](https://github.com/s4njee/xsyncv4/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](rs/Cargo.toml)
 <br>
-[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)](https://en.cppreference.com/w/cpp/20)
-[![CMake](https://img.shields.io/badge/CMake-3.24%2B-064F8C?logo=cmake&logoColor=white)](CMakeLists.txt)
+[![Rust](https://img.shields.io/badge/Rust-2021-CE422B?logo=rust&logoColor=white)](rs/Cargo.toml)
+[![Crate dependencies](https://img.shields.io/badge/crate%20dependencies-0-success)](rs/xs-rs/Cargo.toml)
 [![Platforms](https://img.shields.io/badge/platform-Linux%20%7C%20macOS-555?logo=linux&logoColor=white)](#installation)
 [![zstd](https://img.shields.io/badge/compression-zstd-8A2BE2)](https://github.com/facebook/zstd)
 [![XXH3](https://img.shields.io/badge/checksums-XXH3-c2185b)](https://github.com/Cyan4973/xxHash)
-[![rsync compatible](https://img.shields.io/badge/CLI-rsync--compatible-e67e22)](#rsync-compatibility)
-[![Parity tests](https://img.shields.io/badge/rsync%20parity-231%2F231%20scenarios-success)](#testing)
+[![Protocol](https://img.shields.io/badge/wire%20protocol-v4-blueviolet)](#how-it-works)
+[![Tests](https://img.shields.io/badge/tests-145%20passing-success)](#testing)
 
 [Quick start](#quick-start) ·
-[Why xs?](#why-xs) ·
+[Why xs-rs?](#why-xs-rs) ·
 [Benchmarks](#benchmarks) ·
 [Usage](#usage) ·
+[Limitations](#current-limitations) ·
 [How it works](#how-it-works) ·
-[Tech stack](#tech-stack) ·
-[Reference](docs/reference.md)
+[Tech stack](#tech-stack)
 
 <br>
 
-<img src="docs/assets/xs-demo.gif" alt="Terminal recording: rsync -az takes 8.2 s to copy 77,423 files, xs -az copies the same tree in 1.1 s with a live progress display, then sends one changed file in 0.14 s" width="900">
+<img src="docs/assets/xs-demo.gif" alt="Terminal recording: rsync -az takes 7.1 s to copy 77,423 files; xs-rs -az copies the same tree in 1.1 s, sends one changed file in 0.08 s, and rsync -anci then finds 0 differences" width="900">
 
-<sub>Real, unedited recording: a 77,423-file, 2 GB tree (Python's stdlib, <code>/usr/include</code> and two large media files) sent through
-<code>tests/fakessh.sh</code>, which runs both tools' real remote protocol over a pipe instead of a network. Ryzen 9 7950X, tmpfs.</sub>
+<sub>Real, unedited recording: a 77,423-file, 1.9 GiB tree (Python's stdlib, <code>/usr/include</code> and two large media files) sent through
+<code>tests/fakessh.sh</code>, which runs both tools' real remote protocol over a pipe instead of a network, with xs-rs on both ends. Ryzen 9 7950X, tmpfs.</sub>
 
 </div>
 
 ---
 
-## Why xs?
+> [!NOTE]
+> **xs is now a Rust project.** `xs-rs` (in [`rs/`](rs/)) is the maintained implementation. The original C++ engine in
+> [`src/`](src/) is **deprecated**: it stays in the tree as the wire-protocol reference and as the peer xs-rs's interop
+> tests run against. Its documentation lives in [docs/reference.md](docs/reference.md).
 
-`rsync` is one of the most dependable tools in Unix, but its design dates from 1996: one
-process walks the tree, one checksums, one writes, and each file is a round trip through a
-single serial pipeline. On today's machines (many cores, fast SSDs, copy-on-write
-filesystems, trees of hundreds of thousands of small files) most of the hardware sits idle.
+## Why xs-rs?
 
-`xs` keeps rsync's command line, semantics and exit codes, and replaces the engine:
+`rsync` is one of the most dependable tools in Unix, but its design dates from 1996: a generator,
+a sender and a receiver, each a single thread, moving one file at a time. On today's machines (many
+cores, fast SSDs, trees of hundreds of thousands of small files) most of the hardware sits idle.
 
-|  | rsync 3.x | **xs** |
+`xs-rs` keeps rsync's command-line style, trailing-slash rules, itemized output and exit codes, and
+replaces the engine:
+
+|  | rsync 3.x | **xs-rs** |
 |---|---|---|
-| Directory scanning | single-threaded, one `stat` per file | **thread pool**, bulk directory reads (`getattrlistbulk` on macOS, `getdents64` + `statx` on Linux) |
-| File transfer | one sender and one receiver process, file by file | **parallel workers** in per-directory batches; large files can split into ranges (`-jN`) |
-| Small files on the wire | per-file messages | **~1 MB blocks that pack many files**, with every stage overlapped |
-| Compression | zlib/zstd at a fixed level, single-threaded | **zstd, multi-threaded, adaptive level** chosen from measured link speed; incompressible data sent raw |
+| Directory scanning | single-threaded | **walks the source on worker threads, one task per directory**; bulk `getattrlistbulk` reads on macOS |
+| File transfer | one sender and one receiver process, file by file | **parallel sender and receiver workers** (`-j`); an explicit `-jN` splits one large file into 4 MiB ranges |
+| Small files on the wire | per-file messages | **DATA blocks that pack many files' records together**, with listing, reading, sending and writing all overlapped |
+| Compression | zlib or zstd at a fixed level | **zstd with a CPU-aware adaptive level**; a push compresses automatically while the link is slower than compression, even without `-z` |
 | Resuming with `--partial` | delta against the partial file | **verified-prefix resume**: both sides hash the prefix with XXH3-128, then only the tail is sent |
-| Local copies | always read + write bytes | **APFS `clonefile`**, Linux `FICLONE` reflinks and `copy_file_range` |
-| Receiver paths | path-based | **anchored to directory descriptors** (`O_PATH`/`openat`); descendant symlinks are never followed |
-| Progress | `--info=progress2` one-liner | **live multi-row display**: per-file bars, small-file rate, wire rate, compression ratio, ETA; or `--progress=json` |
-| Unsupported options | n/a | **transparent fallback** to the real rsync, or `--no-fallback` for strict mode |
-
-You can alias `rsync` to `xs`, keep your scripts, and get the speed.
+| Receiver paths | path-based | **writes relative to open directory descriptors** (`openat`, `renameat`, `futimens`) |
+| No-op runs | re-stats and re-sends the whole file list | **reuses the destination listing and writes only attributes that differ** |
+| Dependencies | many | **zero crates**: only the standard library, plus zstd and xxHash through FFI |
 
 ## Benchmarks
 
-**On the demo machine** (Ryzen 9 7950X, 32 threads, tmpfs; the 77,423-file / 2 GB tree from the
-recording; median of 3 runs; every xs result verified with `rsync -anci --delete`):
+**On the demo machine** (Ryzen 9 7950X, 32 threads, tmpfs; the 77,423-file / 1.9 GiB tree from the
+recording; median of 3 runs; every xs-rs copy verified identical with `rsync -anci --delete`).
+The deprecated C++ `xs` is shown for reference.
 
-| Scenario | rsync 3.5.2 | xs 0.1.0 | Speed-up |
+| Scenario | rsync 3.5.2 | **xs-rs 0.1.0** | xs (C++) |
 |---|---:|---:|---:|
-| Local copy, `-a`, fresh | 3.12 s | **0.36 s** | **8.7×** |
-| Local copy, `-a`, nothing changed | 0.47 s | **0.05 s** | **9.4×** |
-| Remote protocol over a pipe, `-az`, fresh | 6.96 s | **0.90 s** | **7.7×** |
-| Remote protocol over a pipe, `-az`, nothing changed | 0.46 s | **0.12 s** | **3.7×** |
+| Remote protocol over a pipe, `-az`, fresh | 7.08 s | **1.03 s (6.9×)** | 1.04 s |
+| Remote protocol over a pipe, `-az`, nothing changed | 0.49 s | **0.08 s (6.5×)** | 0.13 s |
+| Local copy, `-a`, fresh | 3.41 s | **1.16 s (2.9×)** | 0.39 s |
+| Local copy, `-a`, nothing changed | 0.46 s | **0.07 s (6.2×)** | 0.06 s |
 
-**Over a real 1 Gb/s LAN** (Raspberry Pi 5 ↔ Ryzen 7950X with SSH, 3 alternating samples each).
-When the network is the bottleneck, both tools saturate it. xs wins where compression or
-checksumming can use more cores:
-
-| Dataset / direction | Flags | rsync | xs | Speed-up |
-|---|---|---:|---:|---:|
-| 10,002 files, 578 MB, Pi → Ryzen | `-az` | 3.54 s | **3.15 s** | 1.12× |
-| 10,002 files, 578 MB, Ryzen → Pi | `-az` | 3.55 s | **2.78 s** | 1.28× |
-| 914k files, 10.5 GB, Pi → Ryzen | `-az`, fresh | 153.6 s | **118.0 s** | 1.30× |
-| 914k files, 10.5 GB, Pi → Ryzen | `-ac`, no-op | 121.7 s | **53.5 s** | 2.28× |
-| 914k files, 10.5 GB, Pi → Ryzen | `-a`, fresh | 122.7 s | 125.2 s | 0.98× |
-| 914k files, 10.5 GB, Pi → Ryzen | `-a`, no-op | 19.5 s | 26.4 s | 0.74× |
-
-xs is currently slower than rsync on an uncompressed no-op pass over this very large tree (last
-row). The full tables, raw JSON and methodology are in [benchmarks/](benchmarks/README.md) and
-the [reference](docs/reference.md#benchmark).
+Over the wire, xs-rs matches or beats the C++ engine. Fresh local copies are still slower than C++,
+which uses copy-on-write clones and `copy_file_range`. The [benchmark lab](benchmarks/lab/README.md)
+measures xs-rs, C++ xs and rsync on real links between hosts; see [benchmarks/](benchmarks/README.md).
 
 ## Quick start
 
 ```bash
-git clone https://github.com/s4njee/xsyncv4.git && cd xsyncv4
+curl -LO https://github.com/s4njee/xsyncv4/releases/latest/download/xs-rs-linux-amd64
 ```
 
 ```bash
-cmake -S . -B build -G Ninja && cmake --build build
+chmod +x xs-rs-linux-amd64 && mv xs-rs-linux-amd64 ~/.local/bin/xs-rs
 ```
 
 ```bash
-build/xs -a --progress ~/Projects/ /mnt/backup/Projects/
+xs-rs -a ~/Projects/ /mnt/backup/Projects/
 ```
 
-For remote transfers, the other host needs `xs` too. See
-[Put xs on a remote host](#put-xs-on-a-remote-host). Without it, xs falls back to rsync.
+For transfers to another machine, that machine needs the binary too; see
+[Remote hosts](#remote-hosts).
 
 ## Installation
 
 ### Prebuilt binaries
 
-The [`nightly` release](https://github.com/s4njee/xsyncv4/releases/tag/nightly) has fully static
-binaries with a `SHA256SUMS` manifest:
+Every [release](https://github.com/s4njee/xsyncv4/releases/latest) has static binaries and a
+`SHA256SUMS` manifest:
 
 | File | Platform |
 |---|---|
-| `xs-linux-amd64` | Linux x86-64 (static musl, no runtime dependencies) |
-| `xs-linux-arm64` | Linux ARM64, including Raspberry Pi |
-| `xs-darwin-universal` | macOS, Apple silicon and Intel |
+| `xs-rs-linux-amd64` | Linux x86-64 (static musl, no runtime dependencies) |
+| `xs-rs-linux-arm64` | Linux ARM64, including Raspberry Pi |
+| `xs-rs-darwin-universal` | macOS 11+, Apple silicon and Intel |
 
 ```bash
-sha256sum -c SHA256SUMS --ignore-missing && chmod +x xs-linux-amd64 && mv xs-linux-amd64 ~/.local/bin/xs
+sha256sum -c SHA256SUMS --ignore-missing
 ```
 
 ### Build from source
 
-Requirements: a C++20 compiler (recent clang, or gcc 12+), CMake ≥ 3.24, Ninja, Python 3, and the
-zstd, xxHash and ICU development packages.
+You need a stable Rust toolchain and the zstd and xxHash C libraries.
 
 ```bash
-sudo apt install build-essential cmake ninja-build libzstd-dev libxxhash-dev libicu-dev
+sudo apt install libzstd-dev libxxhash-dev
 ```
 
 ```bash
-brew install cmake ninja zstd xxhash icu4c
+brew install zstd xxhash
 ```
 
 ```bash
-cmake -S . -B build -G Ninja && cmake --build build
+cargo build --release --manifest-path rs/Cargo.toml
+```
+
+The binary is `rs/target/release/xs-rs`. For a fully static release binary linked against the
+project's pinned zstd and xxHash, use `rs/scripts/build-release.sh <target-triple> <output>`
+(for example `x86_64-unknown-linux-musl`).
+
+### Remote hosts
+
+A remote transfer starts the other side as `<ssh> host xs --server`. Put the binary on the remote
+host under the name `xs`, in a directory on the `PATH` that non-interactive SSH sessions see, or
+point at it explicitly:
+
+```bash
+scp xs-rs user@host:.local/bin/xs
 ```
 
 ```bash
-cmake --install build --prefix "$HOME/.local"
+xs-rs -az --rsync-path=/home/user/.local/bin/xs-rs src/ user@host:/backup/
 ```
 
-That installs `xs`, its man page and zsh completion. Archive extraction and folder packing use
-the optional Rust companion [`xc`](https://github.com/s4njee/xc): run
-`git submodule update --init third_party/xc` and configure with `-DXSYNC_BUILD_XC=ON`.
-
-Static release binaries for every platform build with `cmake --preset release-static`
-(Docker for the Linux targets, macOS for the universal binary).
-
-### Put xs on a remote host
-
-Native remote transfers need `xs` on both ends. xs looks for it on the remote `PATH`, then in
-`~/.local/bin/xs`. If it isn't there, xs **falls back to the system rsync** with a one-line notice,
-so transfers never break. To get it there, copy a [nightly binary](#prebuilt-binaries) to
-`~/.local/bin/xs` on the host, or let xs do it:
-
-```bash
-build/xs --deploy user@host
-```
-
-`--deploy` detects the host's OS and CPU, builds the current checkout for it (Docker for Linux
-targets) and installs it atomically at `~/.local/bin/xs`. If you already have release binaries in
-`dist/` (from the nightly release or `cmake --preset release-static`), `xs --install user@host`
-uploads the matching one without building. Both refuse to replace a newer version unless you pass
-`--force`.
+The remote shell comes from `-e`, then `$XSYNC_RSH`, then `$RSYNC_RSH`, then `ssh`. xs-rs speaks
+wire protocol v4 and interoperates with the C++ `xs` in both directions, so either can sit on the
+other end.
 
 ## Usage
-
-If you know rsync, you know xs. Trailing-slash rules, filters, `host:path` syntax and exit codes
-all behave the same way.
 
 ### Everyday sync
 
 ```bash
-xs -a src/ dst/                          # local copy, preserving metadata
-xs -az src/ user@host:/backup/src/       # push over SSH, compressed
-xs -az host:/data/ data/                 # pull
-xs -az --delete host:/data/ data/        # mirror, deleting extras
-xs -an --delete src/ host:/backup/       # dry run: show what would change
-xs -ai src/ dst/                         # itemize changes (rsync's %i format)
-xs -ac src/ dst/                         # compare by checksum instead of size+mtime
-xs -aP big.iso host:/isos/               # resumable: keeps a verified partial on interrupt
-xs -a --exclude='*.tmp' --exclude=.cache/ src/ dst/
-xs -a --bwlimit=20M src/ host:/dst/      # cap bandwidth at 20 MiB/s
-xs -a -j 8 src/ dst/                     # pin the worker count
+xs-rs -a src/ dst/                           # local copy, preserving metadata
+xs-rs -az src/ user@host:/backup/src/        # push over SSH, compressed
+xs-rs -az user@host:/data/ data/             # pull
+xs-rs -ai src/ dst/                          # itemize what changed (rsync's %i format)
+xs-rs -av src/ dst/                          # list transferred files
+xs-rs -aP big.iso host:/isos/                # resumable: keeps a verified partial if interrupted
+xs-rs -aHAX src/ host:/dst/                  # also hard links, POSIX ACLs and xattrs
+xs-rs -a --exclude='*.tmp' --exclude=.cache/ src/ dst/
+xs-rs -aR /data/./project/file host:/dst/    # keep path components after /./
+xs-rs -a --files-from=list.txt ./ host:/dst/ # copy only the listed paths
+xs-rs -a --chown=www:www src/ host:/srv/     # set ownership on the receiver
+xs-rs -a --bwlimit=20M --timeout=60 src/ host:/dst/
+xs-rs -a -j 8 src/ dst/                      # pin the worker count
 ```
 
-### Progress
+### Options
 
-A live display is on by default when stderr is a terminal: up to four per-file rows, a
-`small files` rate row, and a total bar with throughput, compression ratio and ETA.
+| Option | Meaning |
+|---|---|
+| `-a`, `-r`, `-d`, `-l`, `-L`, `-p`, `-t`, `-g`, `-o`, `-D` | rsync's archive, recursion and metadata flags |
+| `-H`, `-A`, `-X` / `-XX` | hard links, POSIX ACLs, extended attributes |
+| `-z`, `--compress-level=N`, `--skip-compress=LIST`, `--compress-choice=zstd\|none` | compression |
+| `--no-auto-compress` | never compress a push unless `-z` is given |
+| `-P`, `--partial`, `-W`, `-I` | resume, whole-file, ignore times |
+| `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
+| `--chown`, `--numeric-ids` | ownership mapping |
+| `--bwlimit`, `--timeout` | pacing and idle timeouts |
+| `-v`, `-i`, `-q`, `--out-format`, `-8` | output |
+| `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
 
-```text
-  media/render-4k.mov                419M ━━━━━━━━━╸─── 74% 669M/s ETA 0:00
-  media/session.raw                  419M ━━━━━━╸────── 46% 417M/s ETA 0:01
-  small files  28,565 · 58.0k files/s
- ━━━━━━━━╸─────  66%  19,918/29,215 files · 985M/1.47G · wire 733M/s · ratio 2.0x
-```
+Options xs-rs doesn't implement are refused with an error before anything is written. They aren't
+silently ignored, with the exceptions listed below.
 
-```bash
-xs -a --progress=json src/ dst/ 2> events.ndjson   # machine-readable progress for GUIs and scripts
-xs -a --info=progress2 src/ dst/ 2> progress.log   # rsync-style progress lines when not a terminal
-```
+## Current limitations
 
-### List files
+xs-rs 0.1.0 covers the core transfer path. Compared with rsync and the C++ engine, it does **not**
+yet have:
 
-With a single source, xs lists instead of copying, locally or remotely:
-
-```bash
-xs -h dataset/          # immediate entries, human-readable sizes
-xs -r host:/data/       # recursive remote listing
-```
-
-### Disk images, archives and downloads
-
-```bash
-sudo xs linux.img.xz /dev/sdX            # decompress and write an image (asks you to confirm the device)
-sudo xs -19 /dev/sdX backup.img.zst      # back up a disk to a zstd image
-sudo xs -9 /dev/sdX user@host:disk.img.xz   # ...or straight to a remote host
-xs -9 project/ project.tar.zst           # pack a folder (needs xc)
-xs https://example.com/file.iso          # parallel-range HTTP download with progress
-```
-
-Device writes refuse mounted targets, check capacity, and report success only after the data is
-synced.
-
-### Defaults
-
-Put your usual flags in `~/.config/xsync/config` (one option per line) or `XSYNC_OPTS`.
-Command-line flags win over the environment, which wins over the config file.
-
-```text
-# ~/.config/xsync/config
---progress
---jobs=8
---exclude 'node_modules/'
-```
-
-See the [reference](docs/reference.md) for every option, environment variable and edge case.
+- **Dry runs.** ⚠️ `-n` is currently *accepted and ignored*: the transfer really happens. Don't use
+  `-n` with xs-rs to preview changes.
+- **Deletion.** `--delete` and its variants are refused.
+- **Checksum comparison.** `-c` is accepted but ignored: files are compared by size and modification
+  time. `-u`, `-x`, `-S` and `-m` are likewise accepted without effect.
+- **A progress display.** xs-rs prints only `-v`/`-i` output; there is no live progress bar and no
+  `--progress=json`.
+- **rsync fallback.** If the remote has no `xs`, the transfer fails instead of handing off to rsync.
+- **Other C++-only features:** `--link-dest`, `--chmod`, `--max-size`/`--min-size`,
+  `--modify-window`, `--log-file`, listing mode, copy-on-write clones, disk-image writing, HTTP
+  downloads and archive packing.
 
 ## How it works
 
@@ -252,125 +216,103 @@ See the [reference](docs/reference.md) for every option, environment variable an
 flowchart LR
     subgraph S["Sender"]
         direction TB
-        A["Parallel scan<br/>bulk dir reads"] --> B["Read workers"]
-        B --> C["Pack ~1 MB blocks<br/>zstd + XXH3"]
+        A["Walk directories<br/>on worker threads"] --> B["Read workers<br/>(ranges with -jN)"]
+        B --> C["Build DATA blocks<br/>zstd + XXH3-64"]
     end
     subgraph R["Receiver"]
         direction TB
-        D["Decompress<br/>+ verify XXH3"] --> E["Write pool<br/>temp file → rename"]
-        F["Destination scan<br/>merge-join"] -.->|"NEED list"| A
+        D["Frame reader<br/>verify XXH3"] --> E["Write workers<br/>temp file → renameat"]
+        F["Compare with<br/>destination listing"] -.->|"NEED"| A
     end
     C ==>|"SSH stdin/stdout<br/>framed protocol v4"| D
 ```
 
-1. **Parallel scan and merge-join.** A thread pool lists source and destination directories with
-   bulk syscalls (no per-file `stat` on macOS). The two listings are merge-joined to decide what
-   to create, update, delete or leave alone. Scanning runs ahead of copying.
-2. **Pipelined wire protocol.** Over SSH, the sender streams directory listings, the receiver
-   answers with the files it needs, and data flows in ~1 MB blocks that pack many small files
-   together. Listing, reading, compressing, sending, decompressing and writing all overlap, so no
-   stage waits on another.
-3. **Adaptive compression.** With `-z`, blocks are sampled first and incompressible data travels
-   raw. The zstd level starts at 3 and moves between 1 and 6 based on measured throughput, and is
-   capped when the CPU, rather than the link, is the limit.
-4. **Delta transfer.** Files over 1 MiB with an existing destination are matched with a rolling
-   weak checksum plus XXH3 verification, so inserted, deleted and moved data is not re-sent. On
-   an edited 64 MiB or 2 GiB file, total bytes on the wire stay within 1.2× of rsync's.
-5. **Safe publication.** New files are written under temporary names, verified, and renamed into
-   place. All receiver operations resolve through directory descriptors, so a hostile or
-   racing symlink in the destination can't redirect a write.
-6. **Negotiated features.** Peers exchange feature bits in their Hello messages. Each release
-   speaks protocol N and N−1, so mixed versions still interoperate. Anything the peer can't do
-   is refused up front or handed to rsync, never silently dropped.
+1. **HELLO and feature negotiation.** Both sides exchange a HELLO with protocol version 4 and a set
+   of feature bits (compression, resume, delta, filters, xattrs, ACLs, hard links and more). Only
+   the intersection is used, and configuration frames follow for each agreed feature.
+2. **Listings stream, parent before child.** The sender emits one `DIR` frame per directory,
+   zstd-packed. The receiver compares each against its destination listing and answers with a
+   `NEED` frame naming exactly the entries it wants. Unchanged files (same size and mtime) are
+   never requested.
+3. **Data in packed blocks.** Small files travel whole inside shared `DATA` blocks, so a tree of
+   tiny files doesn't cost a round trip each. Large files travel as chunks, split across workers
+   with `-jN`. Every block carries an XXH3-64 checksum the receiver checks, and every file ends
+   with an `END` record carrying its status and final attributes.
+4. **Delta and resume.** For a changed large file, the receiver sends block signatures and the
+   sender transmits only what doesn't match. With `--partial`, an existing prefix is hashed on both
+   sides with XXH3-128 and only the remainder is sent.
+5. **Safe publication.** Files are written under temporary names relative to their directory's file
+   descriptor, then renamed into place with their final attributes.
+
+The protocol is byte-for-byte compatible with the C++ `xs`. The [`xs-wire`](rs/xs-wire/) crate holds
+the codec, and the C++ `src/remote.cpp` is the reference it's tested against.
 
 ## Tech stack
 
 | Layer | Technology | Used for |
 |---|---|---|
-| Engine | **C++20**, `std::thread` worker pools, `-O3` + LTO | scanner, generator, sender/receiver, progress renderer |
-| Compression | [**zstd** 1.5.7](https://github.com/facebook/zstd) | wire compression, `.zst` disk images, multi-threaded decode |
-| Hashing | [**xxHash** 0.8.3](https://github.com/Cyan4973/xxHash) (XXH3-64/128) | block and whole-file checksums, delta matching, resume verification |
-| Unicode | [**ICU** 77](https://icu.unicode.org/) | case- and normalization-aware filename comparison (APFS/HFS+ vs ext4) |
-| Linux I/O | `getdents64`, `statx`, `O_PATH`, `FICLONE`, `copy_file_range` | bulk scans, anchored paths, reflinks and in-kernel copies |
-| macOS I/O | `getattrlistbulk`, `clonefile`, `F_NOCACHE` | one-call directory reads, APFS copy-on-write clones, cache bypass for huge files |
+| Language | **Rust** (2021 edition), standard library only | the whole engine: no crates.io dependencies |
+| Concurrency | `std::thread` worker pools and channels | parallel walk, read, compress and write |
+| Compression | [**zstd**](https://github.com/facebook/zstd) via FFI | one-shot frames for listings and DATA blocks, adaptive level |
+| Hashing | [**xxHash**](https://github.com/Cyan4973/xxHash) via FFI (XXH3-64/128) | block checksums, delta matching, resume verification |
+| Filesystem | `openat`, `statx`, `renameat`, `futimens`, `pread`/`pwrite`; `getattrlistbulk` on macOS | descriptor-relative writes, bulk directory reads, range I/O |
 | Transport | SSH (or any `-e` command) over stdin/stdout | framed, feature-negotiated protocol v4 |
-| Build | **CMake** + **Ninja**, Docker + **musl** | dev builds; fully static Linux amd64/arm64 and universal macOS releases with hash-checked vendored deps |
-| Companion | [**xc**](https://github.com/s4njee/xc) (Rust) | archive and compressed-image extraction, folder packing |
-| HTTP | `curl` | parallel byte-range downloads |
-| Testing | **Python 3**, Docker SSH rig | differential tests against real rsync, hostile-peer protocol tests, race injection |
-| Benchmarking | Python lab agents, **TypeScript** + **Vite** dashboard | multi-host performance lab and regression gate in CI |
-| Docs | **VitePress** | [product page and manual](sites/xsync/README.md) |
-
-## rsync compatibility
-
-xs implements the options people use every day with rsync's exact meaning, including
-`-a -r -l -L -p -t -g -o -D -H -X -A -E -U -N -S -R -c -u -n -z -v -i -h -P -e -f -C -F -m -0`,
-the full `--delete*` family, `--exclude/--include/--filter` with merge files, `--files-from`,
-`--link-dest`, `--partial`, `--inplace`, `--chmod`, `--chown`, `--bwlimit`, `--timeout`,
-`--out-format`, `--log-file`, `--stats` and rsync's exit codes.
-
-Things to know:
-
-- **It's not wire-compatible with rsync.** Native transfers need xs on both ends. If the remote
-  has no xs, or you use an option xs doesn't implement, or a daemon URL (`host::module`,
-  `rsync://`), xs re-runs the real `rsync` with your original arguments. Use `--no-fallback`
-  (or `XSYNC_FALLBACK=0`) to make that an error instead.
-- **Atomic writes are the default.** `--no-atomic` trades crash safety for one fewer rename;
-  `--inplace` writes directly.
-- **xs-only options:** `-j N`/`--jobs`, `--no-clone`, `--atomic`/`--no-atomic`,
-  `--progress=json`, `--install`, `--deploy`.
-
-The [reference](docs/reference.md#compatibility-with-rsync) documents every difference.
+| Release | musl static Linux binaries, universal macOS binary, GitHub Actions | `xs-rs-release` workflow on version tags, with `SHA256SUMS` |
+| Testing | `cargo test`, clippy, rustfmt; Python frame recorder | unit tests, and interop tests against a C++ `xs --server` |
+| Benchmarking | Python lab agents, **TypeScript** + **Vite** dashboard | multi-host measurements of xs-rs, C++ xs and rsync |
 
 ## Testing
 
-The core check is a **differential test**. `tests/difftest.py` runs 231 scenarios through both
-rsync and xs, covering local and remote, fresh and incremental, deletions, filters, odd filenames,
-permissions and type changes. It compares the resulting trees (names, types, contents, modes,
-nanosecond mtimes, symlink targets) and the exit codes. All 231 pass with fallback disabled.
-
 ```bash
-XSYNC_FALLBACK=0 python3 tests/difftest.py      # rsync parity
-python3 tests/wire_test.py                      # hostile protocol peers
-python3 tests/p0_test.py                        # trust boundaries and injected I/O races
-./tests/ssh-rig.sh                              # real SSH + SIGINT in Docker
-./tests/ssh-rig.sh root_test.py                 # 96 root / UID / device cases across two hosts
+cargo test --manifest-path rs/Cargo.toml
 ```
 
-Dozens of further suites cover delta transfer, xattrs, ACLs, sparse files, `--link-dest`,
-filters, the GUI protocol and more. See the [reference](docs/reference.md#tests) for the full list.
+```bash
+XS_BIN=build/xs cargo test --manifest-path rs/Cargo.toml
+```
+
+```bash
+cargo clippy --manifest-path rs/Cargo.toml --all-targets -- -D warnings && cargo fmt --manifest-path rs/Cargo.toml --check
+```
+
+The second command also runs the interop suites, which transfer real trees between xs-rs and a C++
+`xs --server` in both directions (build the C++ reference first with
+`cmake -S . -B build -G Ninja && cmake --build build`). There are 145 tests across unit tests and 12
+integration suites: interop, compression, delta, resume, filters, hard links, ownership, xattrs, ACLs,
+I/O control, output and workers. All pass on `main`.
 
 ## Project layout
 
 ```text
-src/            C++ engine: scan, generator, local + remote transfer, progress, filters
-rs/             xs-rs: a Rust implementation that speaks protocol v4 with the C++ xs
-tests/          differential, protocol, race and SSH-rig test suites (Python)
-benchmarks/     performance lab, CI regression gate and results dashboard
-tools/          packaging, release and GUI reference client
-third_party/    vendored zstd, xxHash, ICU archives and the xc submodule
-sites/xsync/    product page and VitePress manual
-docs/           reference manual, GUI subprocess protocol, weekly writeups
+rs/                 xs-rs, the Rust implementation (maintained)
+  xs-wire/          protocol v4 codec: frames, integers, HELLO, configuration frames
+  xs-rs/            the client and --server: walk, transfer, receive, compression, delta, resume
+  scripts/          static release builds
+src/                C++ xs (deprecated): the protocol reference and interop peer
+tests/              C++ differential, protocol and SSH-rig test suites (Python)
+benchmarks/         performance lab, CI regression gate and results dashboard
+docs/               C++ reference manual, GUI protocol, weekly writeups
 ```
 
 | Key file | Role |
 |---|---|
-| [`src/main.cpp`](src/main.cpp) | option parsing, summary output |
-| [`src/fs.cpp`](src/fs.cpp) | directory listing, the generator (compare and decide), file writing |
-| [`src/local.cpp`](src/local.cpp) | local engine: scan, clone, copy |
-| [`src/remote.cpp`](src/remote.cpp) | wire protocol, sender, receiver, SSH glue |
-| [`src/delta.cpp`](src/delta.cpp) | rolling-checksum block matching |
-| [`src/destination.cpp`](src/destination.cpp) | anchored receiver paths and symlink safety |
-| [`src/progress.cpp`](src/progress.cpp) | live progress display |
+| [`rs/xs-rs/src/main.rs`](rs/xs-rs/src/main.rs) | client and server entry points, peer spawning |
+| [`rs/xs-rs/src/cli.rs`](rs/xs-rs/src/cli.rs) | rsync-compatible option parsing |
+| [`rs/xs-rs/src/transfer/sender.rs`](rs/xs-rs/src/transfer/sender.rs) | source walk, reads, DATA blocks |
+| [`rs/xs-rs/src/transfer/receiver.rs`](rs/xs-rs/src/transfer/receiver.rs) | listing comparison, NEED, file publication |
+| [`rs/xs-rs/src/delta.rs`](rs/xs-rs/src/delta.rs) | block signatures and matching |
+| [`rs/xs-wire/src/hello.rs`](rs/xs-wire/src/hello.rs) | HELLO and feature negotiation |
 
 ## Documentation
 
-- **[Reference manual](docs/reference.md)**: every option, protocol detail, platform edge case and test suite
-- **[Online manual](https://xsync-transfer.s4njee.chatgpt.site/docs/)**: command examples with captured output
-- **[GUI subprocess protocol](docs/app-protocol.md)**: the `xs --app` machine interface
+- **[rs/README.md](rs/README.md)**: xs-rs development notes and the order the port was built in
+- **[Changelog](docs/reference.md#changelog)**: recent xs-rs and engine changes
+- **[C++ reference](docs/reference.md)**: the deprecated C++ engine's full behaviour reference
 - **[Benchmarks](benchmarks/README.md)**: methodology, harness and raw results
-- **[Changelog](docs/reference.md#changelog)**: recent engine and xs-rs changes
-- `man xs` after `cmake --install`
+
+## License
+
+xs-rs is released under the MIT license, as declared in [`rs/Cargo.toml`](rs/Cargo.toml).
 
 <div align="center">
 <sub>Built for trees of a million small files.</sub>
