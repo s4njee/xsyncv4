@@ -72,7 +72,8 @@ jobs:
           output="release-assets/$ASSET"
           if [[ "$RUNNER_OS" == macOS ]]; then
             lipo -create "${parts[@]}" -output "$output"
-            lipo -verify_arch x86_64 arm64 "$output"
+            lipo "$output" -verify_arch x86_64 arm64
+            chmod 755 "$output"
             codesign --force --sign - "$output"
             if otool -L "$output" | grep -E 'lib(zstd|xxhash)|/opt/homebrew/|/usr/local/'; then
               echo 'Unexpected macOS runtime dependency' >&2
