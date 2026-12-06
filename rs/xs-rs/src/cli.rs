@@ -493,7 +493,17 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         let _ = cli.options.filters.add_filter(b"-C");
                     }
                     '0' => cli.options.from0 = true,
-                    'u' | 'c' | 'x' | 'O' | 'J' | 's' | 'S' | 'm' => {}
+                    // -s (protect-args) is what xs-rs always does.
+                    's' => {}
+                    // Not implemented yet, and each changes what a transfer does: refused like
+                    // their long forms, never silently ignored.
+                    'u' => return Err("-u/--update is not supported by xs-rs yet".into()),
+                    'c' => return Err("-c/--checksum is not supported by xs-rs yet".into()),
+                    'x' => return Err("-x/--one-file-system is not supported by xs-rs yet".into()),
+                    'O' => return Err("-O/--omit-dir-times is not supported by xs-rs yet".into()),
+                    'J' => return Err("-J/--omit-link-times is not supported by xs-rs yet".into()),
+                    'S' => return Err("-S/--sparse is not supported by xs-rs yet".into()),
+                    'm' => return Err("-m/--prune-empty-dirs is not supported by xs-rs yet".into()),
                     'A' => {
                         cli.options.acls = true;
                         cli.options.perms = true;
@@ -693,6 +703,15 @@ mod tests {
             assert!(parse(args(&[option, "src", "dst"])).is_err(), "{option}");
         }
         assert!(parse(args(&["--jobs", "src", "dst"])).is_err());
+    }
+
+    #[test]
+    fn flags_that_change_a_transfer_are_refused_until_implemented() {
+        for option in ["-u", "-c", "-x", "-O", "-J", "-S", "-m", "-axhP", "-avu"] {
+            let error = parse(args(&[option, "src", "dst"])).unwrap_err();
+            assert!(error.contains("not supported by xs-rs"), "{option}: {error}");
+        }
+        assert!(parse(args(&["-ah", "src", "dst"])).is_ok());
     }
 
     #[test]

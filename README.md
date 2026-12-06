@@ -207,8 +207,9 @@ xs-rs 0.1.0 covers the core transfer path. Compared with rsync and the C++ engin
 yet have:
 
 - **Deletion.** `--delete` and its variants are refused.
-- **Checksum comparison.** `-c` is accepted but ignored: files are compared by size and modification
-  time. `-u`, `-x`, `-S` and `-m` are likewise accepted without effect.
+- **Other comparison and selection modes.** `-c`, `-u`, `--size-only`, `--existing`,
+  `--ignore-existing`, `-x`, `-S`, `-m`, `-O` and `-J` are refused: files are compared by size and
+  modification time.
 - **A progress display.** xs-rs prints only `-v`/`-i` output; there is no live progress bar and no
   `--progress=json`.
 - **rsync fallback.** If the remote has no `xs`, the transfer fails instead of handing off to rsync.
