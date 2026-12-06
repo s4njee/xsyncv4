@@ -112,6 +112,9 @@ struct Receiving<'a> {
     delete_count: AtomicU64,
     delete_limited: AtomicBool,
     partial_failure: AtomicBool,
+    /// Names of types this receiver's options leave out (rsync's "skipping non-regular
+    /// file"), reported in order once the listing is done.
+    skipped: Mutex<Vec<Vec<u8>>>,
     lanes: Mutex<Lanes>,
     work: Condvar,
     settled: Condvar,
@@ -236,7 +239,7 @@ impl Receiving<'_> {
     /// A line for the client to print: printed here when this side is the client, sent
     /// otherwise.
     fn notice(&self, text: String) {
-        if self.local.lock().unwrap().is_some() {
+        if !self.opts.am_server {
             crate::output::info(&text);
         } else {
             let message = xs_wire::Message { kind: protocol::msg_kind::OUT, code: 0, text };
@@ -335,6 +338,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         delete_count: AtomicU64::new(0),
         delete_limited: AtomicBool::new(false),
         partial_failure: AtomicBool::new(false),
+        skipped: Mutex::new(Vec::new()),
         lanes: Mutex::new(Lanes::default()),
         work: Condvar::new(),
         settled: Condvar::new(),
@@ -527,6 +531,11 @@ fn receive<R: Read, W: Write + Send + 'static>(
         return Ok((2, true));
     }
     cleanup_partial(infiles, opts);
+    let mut skipped = std::mem::take(&mut *r.skipped.lock().unwrap());
+    skipped.sort();
+    for name in skipped {
+        r.notice(format!("skipping non-regular file \"{}\"", String::from_utf8_lossy(&crate::output::escape_name(&name, opts.raw_names))));
+    }
     let mut created_files = r.created_files.load(Ordering::Relaxed);
     let mut hardlinks = r.hardlinks.lock().unwrap();
     if hardlinks.enabled {

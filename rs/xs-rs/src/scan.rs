@@ -128,17 +128,40 @@ fn stat_for(path: &Path, opts: &Options) -> io::Result<fs::Metadata> {
     }
 }
 
+/// Whether a sender lists an entry of this type: every type for a listing or a receiver
+/// that skips them itself (`ALL_TYPES`), else only what `-l`, `--specials` and `--devices`
+/// keep.
+fn listed(opts: &Options, kind: u8) -> bool {
+    opts.list_only
+        || opts.all_types
+        || match kind {
+            T_LNK => opts.links || opts.copy_links,
+            T_FIFO | T_SOCK => opts.specials,
+            T_CHR | T_BLK => opts.devices,
+            _ => true,
+        }
+}
+
+/// `--copy-devices`: a device is sent as a regular file of what it holds, sized as far as
+/// it seeks (a character device, which does not, as an empty one).
+fn device_as_file(entry: &mut EntryMeta, path: &Path) {
+    use std::io::Seek;
+    entry.size = fs::File::open(path).and_then(|mut file| file.seek(io::SeekFrom::End(0))).unwrap_or(0) as i64;
+    entry.kind = T_REG;
+    entry.rdev = 0;
+}
+
 pub fn entry_for(path: &Path, name: Vec<u8>, opts: &Options) -> io::Result<SourceEntry> {
     entry_for_followed(path, name, opts, false)
 }
 
 pub fn entry_for_followed(path: &Path, name: Vec<u8>, opts: &Options, follow: bool) -> io::Result<SourceEntry> {
     let m = if follow || opts.copy_links { fs::metadata(path)? } else { fs::symlink_metadata(path)? };
-    entry_from(path, name, &m)
+    entry_from(path, name, &m, opts)
 }
 
 /// An entry from its metadata, already looked up; only a symlink's target is read here.
-fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata) -> io::Result<SourceEntry> {
+fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata, opts: &Options) -> io::Result<SourceEntry> {
     let kind = kind_of(m);
     let link = if kind == T_LNK { fs::read_link(path)?.into_os_string().into_vec() } else { Vec::new() };
     let meta = EntryMeta {
@@ -153,7 +176,11 @@ fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata) -> io::Result<Source
         selected: false,
         sum: [0; 2],
     };
-    Ok(SourceEntry { meta, path: path.to_path_buf(), also: Vec::new() })
+    let mut entry = SourceEntry { meta, path: path.to_path_buf(), also: Vec::new() };
+    if opts.copy_devices && !opts.list_only && (kind == T_CHR || kind == T_BLK) {
+        device_as_file(&mut entry.meta, path);
+    }
+    Ok(entry)
 }
 
 /// macOS: list with getattrlistbulk, as `list_dir_fd` does, and take a regular file straight
@@ -216,12 +243,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                 }
             },
         };
-        let keep = opts.list_only
-            || match entry.meta.kind {
-                T_LNK => opts.links || opts.copy_links,
-                T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
-                _ => true,
-            };
+        let keep = listed(opts, entry.meta.kind);
         if keep {
             entries.push(entry);
         }
@@ -251,19 +273,14 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
         let child = path.join(item.file_name());
         // DirEntry::metadata does not follow a symlink and, on Linux, is a statx relative to
         // the directory's fd, as linux_scan.cpp does, rather than a walk of the whole path.
-        let entry = match if opts.copy_links { entry_for(&child, name, opts) } else { item.metadata().and_then(|m| entry_from(&child, name, &m)) } {
+        let entry = match if opts.copy_links { entry_for(&child, name, opts) } else { item.metadata().and_then(|m| entry_from(&child, name, &m, opts)) } {
             Ok(entry) => entry,
             Err(error) => {
                 crate::errors::stat_failed(&child, &error, opts.copy_links);
                 continue;
             }
         };
-        let keep = opts.list_only
-            || match entry.meta.kind {
-                T_LNK => opts.links || opts.copy_links,
-                T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
-                _ => true,
-            };
+        let keep = listed(opts, entry.meta.kind);
         if !keep {
             continue;
         }

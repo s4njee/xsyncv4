@@ -128,6 +128,7 @@ extern "C" {
     fn ZSTD_maxCLevel() -> c_int;
     fn utimensat(dirfd: c_int, pathname: *const c_char, times: *const Timespec, flags: c_int) -> c_int;
     fn mkfifo(pathname: *const c_char, mode: u32) -> c_int;
+    fn mknod(pathname: *const c_char, mode: ModeT, dev: DevT) -> c_int;
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
     fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const Tm) -> usize;
     fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
@@ -315,6 +316,35 @@ pub fn set_times(path: &Path, atime: Option<i64>, mtime: Option<(i64, i64)>, nof
     let flags = if nofollow { AT_SYMLINK_NOFOLLOW } else { 0 };
     // SAFETY: both pointers are valid for the duration of the call.
     let rc = unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "linux")]
+type DevT = u64;
+#[cfg(not(target_os = "linux"))]
+type DevT = i32;
+
+/// A device node (`kind` is `T_CHR` or `T_BLK`) or socket at `path`, as rsync's
+/// `do_mknod`. A socket is bound where mknod cannot make one (macOS); a device needs root.
+pub fn make_node(path: &Path, kind: u8, mode: u32, rdev: u32) -> io::Result<()> {
+    use crate::protocol::{T_BLK, T_CHR, T_SOCK};
+    let format = match kind {
+        T_CHR => 0o020000,
+        T_BLK => 0o060000,
+        T_SOCK => 0o140000,
+        _ => return Err(io::Error::from(io::ErrorKind::InvalidInput)),
+    };
+    if kind == T_SOCK && !cfg!(target_os = "linux") {
+        drop(std::os::unix::net::UnixListener::bind(path)?);
+        return std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode & 0o7777));
+    }
+    let c = c_path(path)?;
+    // SAFETY: the C string is NUL terminated and lives through the call.
+    let rc = unsafe { mknod(c.as_ptr(), (format | (mode & 0o7777)) as ModeT, rdev as DevT) };
     if rc == 0 {
         Ok(())
     } else {

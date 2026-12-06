@@ -24,7 +24,7 @@ use crate::delta;
 use crate::ffi;
 use crate::idmap;
 use crate::protocol::{
-    self, bad, decode_err, feature, frame_type, Attrs, EntryMeta, Options, T_BLK, T_CHR, T_DIR, T_FIFO, T_LNK, T_REG,
+    self, bad, decode_err, feature, frame_type, Attrs, EntryMeta, Options, T_BLK, T_CHR, T_DIR, T_FIFO, T_LNK, T_REG, T_SOCK,
 };
 use crate::resume;
 use crate::scan;
@@ -99,12 +99,33 @@ fn make_way(r: &Receiving, target: &Path, existing: &Stat, what: &str, rel: &[u8
         r.deleted.fetch_add(1, Ordering::Relaxed);
     }
     if !r.opts.dry_run {
-        remove_any(target)?;
+        // As rsync: this name is not replaced, the rest go on.
+        if let Err(error) = remove_any(target) {
+            // The destination's own name, which a single file given another differs from.
+            let own = target.file_name().map(|name| name.as_bytes()).unwrap_or_default();
+            let rel = if rel.rsplit(|&byte| byte == b'/').next() == Some(own) { rel } else { own };
+            let name = String::from_utf8_lossy(rel);
+            eprintln!("xs-rs: delete_file: unlink({name}) failed: {}", crate::errors::describe(&error));
+            eprintln!("xs-rs: could not make way for new {what}: {name}");
+            r.partial_failure.store(true, Ordering::Relaxed);
+            return Ok(false);
+        }
     }
     Ok(true)
 }
 
 /// Whether two mtimes agree to the second, or within `--modify-window` (`same_secs`).
+/// rsync's generator: a link only with `-l`, a FIFO or socket only with `--specials`, and
+/// a device only with `--devices` and as root.
+fn skips_type(opts: &Options, kind: u8) -> bool {
+    match kind {
+        T_LNK => !opts.links && !opts.copy_links,
+        T_FIFO | T_SOCK => !opts.specials,
+        T_CHR | T_BLK => !opts.devices || !ffi::is_root(),
+        _ => false,
+    }
+}
+
 fn same_secs(opts: &Options, a: i64, b: i64) -> bool {
     if opts.modify_window == 0 {
         a == b
@@ -525,6 +546,13 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             existing_entries.push(before);
             continue;
         }
+        // What this side's options leave out is reported, not made, and its name still
+        // keeps --delete from the destination's.
+        if skips_type(opts, entry.kind) {
+            r.skipped.lock().unwrap().push(event_path.clone());
+            existing_entries.push(before);
+            continue;
+        }
         match entry.kind {
             T_DIR => {
                 let keep = existing.map(|m| m.is_dir()).unwrap_or(false);
@@ -606,7 +634,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     }
                 } else {
                     dir_modified = true;
-                    if let Some(m) = existing.filter(|m| !m.is_file()) {
+                    // --write-devices writes into a device where the file goes, not over it.
+                    let into_device = opts.write_devices && existing.is_some_and(|m| matches!(m.kind(), T_CHR | T_BLK));
+                    if let Some(m) = existing.filter(|m| !m.is_file() && !into_device) {
                         if !make_way(r, &target, m, "regular file", &event_path)? {
                             existing_entries.push(before);
                             continue;
@@ -682,14 +712,17 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     xattr::apply(&entry.attrs.xattrs, &target, T_LNK, &opts.filters, opts)?;
                 }
             }
-            T_FIFO => {
-                let same = existing.map(|m| m.is_fifo()).unwrap_or(false);
+            // A device gets here only as root with --devices (`skips_type`).
+            T_FIFO | T_SOCK | T_CHR | T_BLK => {
+                let device = matches!(entry.kind, T_CHR | T_BLK);
+                let same = existing.is_some_and(|m| m.kind() == entry.kind)
+                    && (!device || fs::symlink_metadata(&target).is_ok_and(|m| std::os::unix::fs::MetadataExt::rdev(&m) as u32 == entry.rdev));
                 if if existing.is_some() { opts.ignore_existing } else { opts.existing } {
                     existing_entries.push(before);
                     continue;
                 }
                 if let (false, Some(m)) = (same, existing) {
-                    if !make_way(r, &target, m, "special file", &event_path)? {
+                    if !make_way(r, &target, m, if device { "device file" } else { "special file" }, &event_path)? {
                         existing_entries.push(before);
                         continue;
                     }
@@ -700,14 +733,26 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 if !same {
                     dir_modified = true;
                     if !opts.dry_run {
-                        ffi::make_fifo(&target, entry.attrs.mode)?;
+                        let made = if entry.kind == T_FIFO {
+                            ffi::make_fifo(&target, entry.attrs.mode)
+                        } else {
+                            ffi::make_node(&target, entry.kind, entry.attrs.mode, entry.rdev)
+                        };
+                        // As rsync: this name fails (a device needs real root), the rest go on.
+                        if let Err(error) = made {
+                            eprintln!("xs-rs: mknod \"{}\" failed: {}", target.display(), crate::errors::describe(&error));
+                            r.partial_failure.store(true, Ordering::Relaxed);
+                            existing_entries.push(before);
+                            continue;
+                        }
                     }
-                    let event = taken_event(b"cS+++++++++", &event_path, &entry.output_source, T_FIFO, entry.size, 0);
+                    let code = if device { b"cD+++++++++" } else { b"cS+++++++++" };
+                    let event = taken_event(code, &event_path, &entry.output_source, entry.kind, entry.size, 0);
                     r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                 } else if let Some(before) = existing {
-                    if let Some(code) = metadata_code(opts, T_FIFO, before, entry) {
+                    if let Some(code) = metadata_code(opts, entry.kind, before, entry) {
                         touched.insert((before.dev(), before.ino()));
-                        let event = taken_event(&code, &event_path, &entry.output_source, T_FIFO, entry.size, 0);
+                        let event = taken_event(&code, &event_path, &entry.output_source, entry.kind, entry.size, 0);
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                     }
                 }
@@ -716,11 +761,11 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     continue;
                 }
                 if let (true, Some(metadata)) = (same, existing) {
-                    set_perms(opts, &target, T_FIFO, metadata, entry.attrs.mode);
+                    set_perms(opts, &target, entry.kind, metadata, entry.attrs.mode);
                 }
                 let (mtime_needed, atime_needed) = match (same, existing) {
                     (true, Some(metadata)) => {
-                        (metadata.mtime() != entry.attrs.mtime, atime_differs(opts, T_FIFO, metadata, &entry.attrs))
+                        (metadata.mtime() != entry.attrs.mtime, atime_differs(opts, entry.kind, metadata, &entry.attrs))
                     }
                     _ => (true, opts.atimes > 0),
                 };
@@ -731,31 +776,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 chown_changed(&target, opts, &entry.attrs, false, if same { existing } else { None });
                 if opts.xattrs != 0 && (!same || existing.is_some_and(|m| m.differs().xattr)) {
-                    xattr::apply(&entry.attrs.xattrs, &target, T_FIFO, &opts.filters, opts)?;
+                    xattr::apply(&entry.attrs.xattrs, &target, entry.kind, &opts.filters, opts)?;
                 }
                 if opts.acls {
-                    acls::apply(&entry.attrs.acls, &target, T_FIFO, entry.attrs.mode, opts)?;
-                }
-            }
-            T_CHR | T_BLK => {
-                if let Some(key) = link_key.clone() {
-                    r.hardlinks.lock().unwrap().register_ready(key, hardlink_member(entry, &event_path, &target, existing));
-                }
-                if let Some(before) = existing {
-                    if let Some(code) = metadata_code(opts, entry.kind, before, entry) {
-                        touched.insert((before.dev(), before.ino()));
-                        let event = taken_event(&code, &event_path, &entry.output_source, entry.kind, entry.size, 0);
-                        r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
-                    }
-                    if !opts.dry_run && before.kind() == entry.kind {
-                        set_perms(opts, &target, entry.kind, before, entry.attrs.mode);
-                    }
-                }
-                if opts.xattrs != 0 && !opts.dry_run && existing.is_some_and(|m| m.differs().xattr) {
-                    let _ = xattr::apply(&entry.attrs.xattrs, &target, entry.kind, &opts.filters, opts);
-                }
-                if opts.acls && !opts.dry_run {
-                    let _ = acls::apply(&entry.attrs.acls, &target, entry.kind, entry.attrs.mode, opts);
+                    acls::apply(&entry.attrs.acls, &target, entry.kind, entry.attrs.mode, opts)?;
                 }
             }
             _ => {}
@@ -849,7 +873,8 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         previous = index;
         if resume_enabled {
             let entry = &entries[index as usize];
-            let prefix = if entry.size > protocol::SMALL_MAX as i64 {
+            // A kept partial file is resumed; a device written into is not.
+            let prefix = if entry.size > protocol::SMALL_MAX as i64 && existing_entries[index as usize].as_ref().is_none_or(|m| m.is_file()) {
                 let name = rename_to.as_deref().unwrap_or(&entry.name);
                 resume::destination_prefix(&dir_path.join(OsStr::from_bytes(name)), entry.size)
             } else {

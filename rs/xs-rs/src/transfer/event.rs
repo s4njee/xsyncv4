@@ -158,7 +158,9 @@ pub(super) fn directory_event(
 
 pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entry: &EntryMeta) -> Vec<u8> {
     let mut code = if opts.pushing { *b"<f+++++++++" } else { *b">f+++++++++" };
-    if let Some(before) = before.filter(|before| before.is_file()) {
+    // A device written into (--write-devices) is updated as a file would be.
+    let updated = |before: &&file::Stat| before.is_file() || (opts.write_devices && matches!(before.kind(), T_CHR | T_BLK));
+    if let Some(before) = before.filter(updated) {
         code[2..].fill(b'.');
         // -c compared the contents of every file it sends over an existing one.
         if opts.checksum {
@@ -177,7 +179,8 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         if wanted_perms(opts, T_REG, before, entry.attrs.mode).is_some_and(|mode| mode != before.mode() & 0o7777) {
             code[5] = b'p';
         }
-        if opts.owner && before.uid() != entry.attrs.uid {
+        // As rsync: only root can give a file its owner, so only root reports `o`.
+        if opts.owner && crate::ffi::is_root() && before.uid() != entry.attrs.uid {
             code[6] = b'o';
         }
         if opts.group && before.gid() != entry.attrs.gid {
@@ -231,7 +234,7 @@ pub(super) fn metadata_code(opts: &Options, kind: u8, before: &file::Stat, entry
         code[5] = b'p';
         changed = true;
     }
-    if opts.owner && before.uid() != entry.attrs.uid {
+    if opts.owner && crate::ffi::is_root() && before.uid() != entry.attrs.uid {
         code[6] = b'o';
         changed = true;
     }

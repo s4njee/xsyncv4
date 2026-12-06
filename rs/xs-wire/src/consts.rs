@@ -133,6 +133,16 @@ pub mod feature {
     pub const FSYNC: u64 = 1 << 41;
     /// xs-rs only: the receiver reserves each file's space before writing it (`--preallocate`).
     pub const PREALLOCATE: u64 = 1 << 42;
+    /// xs-rs only: the sender lists every file type, as rsync's does, and the receiver skips
+    /// what its options leave out with rsync's `skipping non-regular file "NAME"`; the names
+    /// skipped still keep `--delete` from their destinations. Without it the sender leaves
+    /// them out itself, as the C++ one expects.
+    pub const ALL_TYPES: u64 = 1 << 43;
+    /// xs-rs only: the sender sends a device's contents as a regular file (`--copy-devices`).
+    pub const COPY_DEVICES: u64 = 1 << 44;
+    /// xs-rs only: the receiver writes a file into an existing device at its name rather
+    /// than replacing the device (`--write-devices`).
+    pub const WRITE_DEVICES: u64 = 1 << 45;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

@@ -94,6 +94,8 @@ impl Cli {
             "owner" => self.options.owner = on,
             "devices" => self.options.devices = on,
             "specials" => self.options.specials = on,
+            "copy-devices" => self.options.copy_devices = on,
+            "write-devices" => self.options.write_devices = on,
             "compress" => self.options.compress = on,
             "auto-compress" => self.options.auto_compress = on,
             "numeric-ids" => self.options.numeric_ids = on,
@@ -217,8 +219,6 @@ const UNSUPPORTED: &[&str] = &[
     "stop-after",
     "stop-at",
     "max-alloc",
-    "write-devices",
-    "copy-devices",
     "delete-missing-args",
     "ignore-missing-args",
     "trust-sender",
@@ -567,6 +567,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "owner"
                 | "devices"
                 | "specials"
+                | "copy-devices"
+                | "write-devices"
                 | "compress"
                 | "auto-compress"
                 | "numeric-ids"

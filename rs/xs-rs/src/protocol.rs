@@ -416,6 +416,13 @@ pub struct Options {
     pub owner: bool,
     pub devices: bool,
     pub specials: bool,
+    /// `--copy-devices`: a sender sends a device's contents as a regular file.
+    pub copy_devices: bool,
+    /// `--write-devices`: a receiver writes into an existing device rather than replace it.
+    pub write_devices: bool,
+    /// A sender lists every type, links and specials its options leave out included, for a
+    /// receiver that skips them itself (`feature::ALL_TYPES`).
+    pub all_types: bool,
     pub compress: bool,
     pub numeric_ids: bool,
     /// `-j/--jobs`; zero means the default worker budget (four), as the wire's
@@ -515,6 +522,9 @@ impl Default for Options {
             owner: false,
             devices: false,
             specials: false,
+            copy_devices: false,
+            write_devices: false,
+            all_types: false,
             compress: false,
             numeric_ids: false,
             jobs: 0,

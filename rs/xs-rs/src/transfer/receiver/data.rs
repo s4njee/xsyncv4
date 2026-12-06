@@ -26,7 +26,7 @@ use crate::xattr;
 use crate::parallel::{WriteDone, WritePool};
 
 use crate::transfer::file::{
-    add_range, contiguous, covered_from, create_temp, file_mode, finish_infile, reserve_chunk, write_whole, DestDir, InFile,
+    add_range, contiguous, covered_from, create_temp, file_mode, is_device, finish_infile, reserve_chunk, write_whole, DestDir, InFile,
     Stat, TempGuard,
 };
 use crate::transfer::hardlink::HardLinks;
@@ -122,16 +122,18 @@ pub(super) fn open_infile(
     let partial = opts.partial;
     let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
     let final_path = dir.dest.join(OsStr::from_bytes(&name));
-    let (temp, file) = create_temp(&dir.dest, &name)?;
-    if opts.preallocate {
+    let device = opts.write_devices && is_device(&final_path);
+    let (temp, file) = if device { (final_path.clone(), fs::OpenOptions::new().write(true).open(&final_path)?) } else { create_temp(&dir.dest, &name)? };
+    if opts.preallocate && !device {
         crate::sparse::preallocate(&file, u64::try_from(total).unwrap_or(0));
     }
-    let prefix_ok = prefix.is_empty() || resume::restore_prefix(&file, &final_path, &prefix).is_ok();
-    let kept = (partial && prefix_ok).then(|| Arc::new(AtomicI64::new(prefix.size.max(0))));
-    let guard = TempGuard::new(&temp, &final_path, kept.clone());
+    let prefix_ok = prefix.is_empty() || (!device && resume::restore_prefix(&file, &final_path, &prefix).is_ok());
+    let kept = (partial && prefix_ok && !device).then(|| Arc::new(AtomicI64::new(prefix.size.max(0))));
+    let guard = (!device).then(|| TempGuard::new(&temp, &final_path, kept.clone()));
     Ok(InFile {
         temp,
         _guard: guard,
+        device,
         kept,
         file,
         final_path,
@@ -153,6 +155,16 @@ pub(super) fn open_infile(
         ok: true,
         slot: crate::progress::FileSlot::claim(&scan::join_rel(&dir.rel, &entry.name), total),
     })
+}
+
+/// A range of an arriving file: sparsely under `--sparse`, except into a device, whose
+/// old bytes a skipped run of zeros would leave behind.
+fn write_out(infile: &InFile, bytes: &[u8], offset: u64) -> io::Result<()> {
+    if infile.device {
+        std::os::unix::fs::FileExt::write_all_at(&infile.file, bytes, offset)
+    } else {
+        crate::sparse::write_at(&infile.file, bytes, offset)
+    }
 }
 
 /// `Receiver::on_delta_request`: only a requested regular file gets a basis, and
@@ -370,7 +382,7 @@ pub(super) fn process_data(
                                     written = Err(error);
                                     break;
                                 }
-                                if let Err(error) = crate::sparse::write_at(&infile.file, &scratch, at as u64) {
+                                if let Err(error) = write_out(infile, &scratch, at as u64) {
                                     written = Err(error);
                                     break;
                                 }
@@ -378,7 +390,7 @@ pub(super) fn process_data(
                             }
                             written
                         } else {
-                            crate::sparse::write_at(&infile.file, bytes, offset as u64)
+                            write_out(infile, bytes, offset as u64)
                         };
                         if written.is_err() {
                             infile.ok = false;
@@ -501,14 +513,14 @@ pub(super) fn cleanup_partial(infiles: &mut HashMap<(u32, u32, u32), InFile>, op
         if infile.finished {
             continue;
         }
-        if opts.partial && infile.prefix_ok && infile.status != Some(1) {
+        if opts.partial && infile.prefix_ok && infile.status != Some(1) && !infile.device {
             let total = infile.total.unwrap_or(0);
             let keep = contiguous(&infile.ranges, total);
-            if infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
+            if !infile.device && infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
                 continue;
             }
         }
-        let _ = fs::remove_file(&infile.temp);
+        infile.discard();
     }
 }
 
@@ -550,7 +562,7 @@ pub(super) fn finish_ready(
     // resend the same file; a delta retry waits for our acknowledgment first.
     if status == 1 {
         let infile = infiles.remove(&key).unwrap();
-        let _ = fs::remove_file(&infile.temp);
+        infile.discard();
         if delta {
             let mut ack = Encoder::new();
             ack.var(u64::from(key.0)).var(u64::from(key.1));
@@ -572,11 +584,11 @@ pub(super) fn finish_ready(
         r.partial_failure.store(true, Ordering::Relaxed);
         if opts.partial && prefix_ok && status == 2 {
             let keep = contiguous(&infile.ranges, total);
-            if infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
+            if !infile.device && infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
                 return Ok(0);
             }
         }
-        let _ = fs::remove_file(&infile.temp);
+        infile.discard();
         return Ok(0);
     }
     let infile = infiles.get_mut(&key).unwrap();

@@ -209,6 +209,7 @@ xs-rs -r host:/srv/www/                      # one path and no destination lists
 | Option | Meaning |
 |---|---|
 | `-a`, `-r`, `-d`, `-l`, `-L`, `-p`, `-t`, `-g`, `-o`, `-D` | rsync's archive, recursion and metadata flags |
+| `--specials`, `--devices`, `--copy-devices`, `--write-devices` | FIFOs and sockets, device nodes (as root), a device's contents sent as a file, a file written into a device; what is left out is reported as rsync's `skipping non-regular file` |
 | `-H`, `-A`, `-X` / `-XX` | hard links, POSIX ACLs, extended attributes |
 | `-z`, `--compress-level=N`, `--skip-compress=LIST`, `--compress-choice=zstd\|none` | compression |
 | `--no-auto-compress` | never compress a push unless `-z` is given |

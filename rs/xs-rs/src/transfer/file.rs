@@ -6,7 +6,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -65,9 +65,6 @@ impl Stat {
     }
     pub(super) fn is_symlink(&self) -> bool {
         self.mode & S_IFMT == S_IFLNK
-    }
-    pub(super) fn is_fifo(&self) -> bool {
-        self.mode & S_IFMT == S_IFIFO
     }
     /// The wire's entry type, as `scan::kind_of` gives it for a stat.
     pub(super) fn kind(&self) -> u8 {
@@ -132,9 +129,13 @@ impl From<&fs::Metadata> for Stat {
 }
 
 pub(super) struct InFile {
+    /// Where the data goes: a temporary name, or with `device` the destination itself.
     pub(super) temp: PathBuf,
     /// Keeps the temporary file registered for signal cleanup while this exists.
-    pub(super) _guard: TempGuard,
+    pub(super) _guard: Option<TempGuard>,
+    /// `--write-devices`: the data is written into the existing device at the final name,
+    /// which is never truncated, renamed, given attributes or removed.
+    pub(super) device: bool,
     /// With --partial: the verified prefix a signal may keep (`kept_prefix`).
     pub(super) kept: Option<Arc<AtomicI64>>,
     pub(super) file: File,
@@ -166,6 +167,13 @@ pub(super) struct InFile {
 }
 
 impl InFile {
+    /// Drop a failed attempt's output (never a device written in place).
+    pub(super) fn discard(&self) {
+        if !self.device {
+            let _ = fs::remove_file(&self.temp);
+        }
+    }
+
     /// After a range is written: what a signal may keep under --partial.
     pub(super) fn note_kept(&self) {
         if let Some(kept) = &self.kept {
@@ -444,6 +452,13 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
         return Ok(false);
     }
     infile.finished = true;
+    if infile.device {
+        if opts.fsync {
+            infile.file.sync_all()?;
+        }
+        device_attrs(&infile.file, &infile.attrs.clone().unwrap_or_default(), opts);
+        return Ok(true);
+    }
     infile.file.set_len(total as u64)?;
     if opts.sparse {
         crate::sparse::compact(&infile.file)?;
@@ -494,6 +509,15 @@ fn write_contents(file: &File, bytes: &[u8], opts: &Options) -> io::Result<()> {
 /// syscalls fs.cpp makes: create, write, fchown and fchmod only when they change something,
 /// futimens, close, rename. No path is walked when the directory is open.
 pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {
+    if opts.write_devices && is_device(final_path) {
+        let file = OpenOptions::new().write(true).open(final_path)?;
+        file.write_all_at(bytes, 0)?;
+        if opts.fsync {
+            file.sync_all()?;
+        }
+        device_attrs(&file, attrs, opts);
+        return Ok(());
+    }
     let Some(fd) = &dir.fd else {
         return write_whole_by_path(&dir.path, name, final_path, attrs, bytes, opts);
     };
@@ -571,6 +595,25 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// A device written into gets what rsync gives any file it updates, as far as it may:
+/// owner and group, the source's mode with `-p` only, and times.
+fn device_attrs(file: &File, attrs: &Attrs, opts: &Options) {
+    idmap::chown_file(file, opts, attrs);
+    if opts.perms {
+        let _ = file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
+    }
+    if let Some((atime, mtime)) = file_times(opts, attrs) {
+        let _ = ffi::set_file_times(file, atime, mtime);
+    }
+}
+
+/// Whether `path` is a device node (not following a symlink): `--write-devices` writes
+/// into one rather than replace it.
+pub(super) fn is_device(path: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device() || m.file_type().is_block_device())
 }
 
 pub(super) fn make_dir(path: &Path, mode: u32) -> io::Result<bool> {

@@ -482,12 +482,22 @@ Real but less common uses, roughly in order:
   lists each directory's first; `-vv`'s debug lines; `--mkpath`'s "created N directories for PATH", and
   without `--mkpath` a missing parent should fail (rsync exits 11; xs-rs creates it). The C++ oracle's
   `output_test`/`error_test` still expect the C++ log and error summary, as before this change.
-- **P2-5 Devices.** `--copy-devices`, `--write-devices`, and creating device nodes as root (`-D` currently
-  only covers metadata of existing nodes). `--specials` and `--devices` apart, and rsync's
-  `skipping non-regular file "NAME"` for whatever is left out (the sender's, relayed on a pull).
-  **Bug:** a skipped name must still protect its destination from `--delete`, as rsync keeps it in the
-  deletion comparison: `-r --delete` without `-l` now deletes destination symlinks (and FIFOs without
-  `-D`) that the source also has (`xattrs_test` `-rX --delete`).
+- **P2-5 Devices.** Done (2026-12-06, `tests/devices.rs`). As rsync's, the sender lists every type and the
+  receiver makes a symlink only with `-l`, a FIFO or socket only with `--specials`, a device only with
+  `--devices` as root, and reports the rest as `skipping non-regular file "NAME"` (sorted, on stdout,
+  silenced by `-q`). Those names stay in `--delete`'s comparison, which fixes `-r --delete` deleting
+  destination symlinks and FIFOs (6 `xattrs_test` cases). Sockets are made (they were dropped), and
+  device nodes as root (`mknod`; a failure is that name's, exit 23). `--copy-devices` sends a device as a
+  regular file of what it holds; `--write-devices` writes a file into an existing device without
+  replacing it, itemized as an update, never truncated, renamed or removed. A destination that cannot
+  be removed to make way is now that name's error (exit 23), not the transfer's. `o` is itemized only
+  as root, as rsync does. New xs-rs-only bits: `ALL_TYPES` (a pre-0.2 receiver would make every type
+  it is sent, so without it the sender filters as before), `COPY_DEVICES`, `WRITE_DEVICES` (refused
+  against a peer without them). The C++ sender already lists every type and its receiver skips, but it
+  cannot be told from xs-rs 0.1.0, so a push to it still filters (and `--delete` there removes skipped
+  names). Left: a device number travels as the raw 32-bit `dev_t`, so a device made on another OS (Linux
+  and macOS encode major and minor differently) or with a major above 4095 gets the wrong number; xs-rs
+  does not report a failed chown or chgrp (rsync does, exit 23), here or anywhere.
 - **P2-6 macOS as a first-class platform.**
   - Run the full suite on macOS.
   - Darwin ACLs and file flags (`--fileflags`, wire `PF_FILEFLAGS`).

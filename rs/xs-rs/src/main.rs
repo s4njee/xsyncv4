@@ -72,7 +72,10 @@ const SUPPORTED: u64 = feature::CORE
     | feature::FSYNC
     | feature::PREALLOCATE
     | feature::LIST
-    | feature::DRY_RUN;
+    | feature::DRY_RUN
+    | feature::ALL_TYPES
+    | feature::COPY_DEVICES
+    | feature::WRITE_DEVICES;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
 /// the ownership override only with `--chown`, output only when the caller asked
@@ -144,6 +147,14 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.preallocate || role != b'R' {
         features &= !feature::PREALLOCATE;
     }
+    // Device options are asked of the side they change: the sender reads devices, the
+    // receiver writes into them.
+    if !options.copy_devices || role != b'S' {
+        features &= !feature::COPY_DEVICES;
+    }
+    if !options.write_devices || role != b'R' {
+        features &= !feature::WRITE_DEVICES;
+    }
     // A listing asks for nothing that writes or describes metadata beyond the listing.
     if options.list_only {
         features &= LISTING_FEATURES;
@@ -179,6 +190,10 @@ fn missing_attribute_feature(options: &Options, features: u64, role: u8) -> Opti
         Some("--fsync")
     } else if options.preallocate && role == b'R' && features & feature::PREALLOCATE == 0 {
         Some("--preallocate")
+    } else if options.copy_devices && role == b'S' && features & feature::COPY_DEVICES == 0 {
+        Some("--copy-devices")
+    } else if options.write_devices && role == b'R' && features & feature::WRITE_DEVICES == 0 {
+        Some("--write-devices")
     } else {
         None
     }
@@ -415,6 +430,9 @@ fn server<R: Read, W: Write + Send + 'static>(
     hello.options.open_noatime = features & feature::OPEN_NOATIME != 0;
     hello.options.fsync = features & feature::FSYNC != 0;
     hello.options.preallocate = features & feature::PREALLOCATE != 0;
+    hello.options.copy_devices = features & feature::COPY_DEVICES != 0;
+    hello.options.write_devices = features & feature::WRITE_DEVICES != 0;
+    hello.options.all_types = features & feature::ALL_TYPES != 0;
     // As the C++ server keeps its own: rules given on the server's command line (an
     // explicitly configured --rsync-path), since the client's never travel.
     hello.options.chmod_rules = server_options.chmod_rules.clone();
@@ -1000,6 +1018,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             dry_run: cli.options.dry_run,
         });
     }
+    cli.options.all_types = features & feature::ALL_TYPES != 0;
     let result = if push {
         run_sender(&mut input, output, &cli.options, features, &local_sources, control, Some(&mut events))
     } else {
