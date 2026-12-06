@@ -429,7 +429,10 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     r.streams.lock().unwrap().receive(frame.kind, &frame.payload)
                 }
             }
-            frame_type::LIST_END => Ok(()),
+            frame_type::LIST_END => {
+                crate::progress::STATS.scan_done.store(true, Ordering::Relaxed);
+                Ok(())
+            }
             frame_type::DATA_END => {
                 let mut d = Decoder::new(&frame.payload);
                 match d.var().map_err(decode_err) {
@@ -499,10 +502,12 @@ fn receive<R: Read, W: Write + Send + 'static>(
         if let Some(key) = apply_write(done, infiles)? {
             let finished = finish_ready(r, &mut table.dirs, infiles, key)?;
             r.created_files.fetch_add(finished, Ordering::Relaxed);
+            crate::progress::STATS.done_files.fetch_add(finished, Ordering::Relaxed);
         }
     }
     let finished = drain_writes(r, &mut table.dirs, infiles, pool)?;
     r.created_files.fetch_add(finished, Ordering::Relaxed);
+    crate::progress::STATS.done_files.fetch_add(finished, Ordering::Relaxed);
     let missing = !table.waiting.is_empty() || table.dirs.iter().flatten().any(|dir| !dir.need.is_empty());
     if !infiles.is_empty() || missing {
         let _ = send_fatal(output, "protocol error: incomplete file data");
@@ -552,6 +557,12 @@ fn receive<R: Read, W: Write + Send + 'static>(
     if !opts.am_server {
         super::record_totals(r.progress_bytes.load(Ordering::Relaxed), created_files);
         super::record_deleted(r.deleted.load(Ordering::Relaxed));
+        crate::progress::created(
+            created_files,
+            r.created_dirs.load(Ordering::Relaxed),
+            r.created_links.load(Ordering::Relaxed),
+            0,
+        );
     }
     let sender_code = sender_code.unwrap_or(0);
     let partial_failure = r.partial_failure.load(Ordering::Relaxed);

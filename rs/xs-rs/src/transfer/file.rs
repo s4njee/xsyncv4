@@ -136,6 +136,8 @@ pub(super) struct InFile {
     pub(super) delta_sum: [u64; 2],
     /// A basis block or temp write failed; the attempt drains but never publishes.
     pub(super) ok: bool,
+    /// Its row in the progress display while it arrives.
+    pub(super) slot: crate::progress::FileSlot,
 }
 
 impl InFile {

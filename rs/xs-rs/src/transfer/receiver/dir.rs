@@ -400,6 +400,10 @@ pub(super) fn parse_dir(
     ids.apply(&mut attrs, opts);
     for entry in &mut entries {
         ids.apply(&mut entry.attrs, opts);
+        crate::progress::seen_entry(entry);
+    }
+    if id == 0 && flags & protocol::DF_ATTRS != 0 {
+        crate::progress::seen(protocol::T_DIR, 0);
     }
     Ok(ParsedDir { id, parent_plus1, pidx, flags, rel, attrs, attr_source, entries })
 }
@@ -795,6 +799,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             owner_ok,
         });
     }
+    for &index in &need {
+        let entry = &entries[index as usize];
+        if entry.kind == T_REG {
+            crate::progress::planned(u64::try_from(entry.size).unwrap_or(0));
+        }
+    }
     if opts.dry_run {
         // Report and count what would be sent; the NEED then asks for nothing.
         for &index in &need {
@@ -803,6 +813,8 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             let code = transferred_code(opts, existing_entries[index as usize].as_ref(), entry);
             r.progress_bytes.fetch_add(u64::try_from(entry.size).unwrap_or(0), Ordering::Relaxed);
             r.created_files.fetch_add(1, Ordering::Relaxed);
+            crate::progress::STATS.done_bytes.fetch_add(u64::try_from(entry.size).unwrap_or(0), Ordering::Relaxed);
+            crate::progress::STATS.done_files.fetch_add(1, Ordering::Relaxed);
             let event = taken_event(&code, &event_path, &entry.output_source, T_REG, entry.size, 0);
             r.emit_or_defer(HardLinks::key(entry, features).as_ref(), &event_path, event)?;
         }

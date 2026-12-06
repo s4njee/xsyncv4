@@ -31,6 +31,12 @@ pub struct Cli {
     dirs_explicit: bool,
     /// Which `--delete-WHEN` options were given: rsync allows one.
     delete_modes: u8,
+    /// `--progress`, `-P`, `--info=progress2` or their negations; unset is on for a terminal.
+    pub progress: Option<bool>,
+    pub progress_mode: crate::progress::Mode,
+    pub stats: bool,
+    /// `-h` levels: 1 is units of 1000, 2 units of 1024.
+    pub human: u8,
 }
 
 impl Cli {
@@ -43,6 +49,11 @@ impl Cli {
         self.options.owner = true;
         self.options.devices = true;
         self.options.specials = true;
+    }
+
+    fn set_progress(&mut self, on: bool, mode: crate::progress::Mode) {
+        self.progress = Some(on);
+        self.progress_mode = mode;
     }
 
     fn set_long(&mut self, name: &str, value: bool) {
@@ -91,7 +102,9 @@ impl Cli {
                     self.options.perms = true;
                 }
             }
-            "progress" => self.options.progress = on,
+            "progress" => self.set_progress(on, crate::progress::Mode::Display),
+            "stats" => self.stats = on,
+            "human-readable" => self.human = if on { self.human.saturating_add(1) } else { 0 },
             "dry-run" => self.options.dry_run = on,
             "partial" => self.options.partial = on,
             "whole-file" => self.options.whole_file = on,
@@ -128,7 +141,7 @@ impl Cli {
                 }
             }
             "protect-args" | "secluded-args" | "blocking-io" | "open-noatime" | "motd"
-            | "clone" | "atomic" | "stats" | "human-readable" => {}
+            | "clone" | "atomic" => {}
             _ => {}
         }
     }
@@ -372,7 +385,25 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         return Err("--progress accepts only =json".into());
                     }
                 }
-                cli.options.progress = true;
+                let mode = if inline.is_some() { crate::progress::Mode::Json } else { crate::progress::Mode::Display };
+                cli.set_progress(true, mode);
+                continue;
+            }
+            if name == "info" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--info needs a value".to_string())?,
+                };
+                for item in value.to_string_lossy().split(',').filter(|item| !item.is_empty()) {
+                    match item.to_ascii_lowercase().as_str() {
+                        "progress2" => cli.set_progress(true, crate::progress::Mode::Progress2),
+                        "progress" | "progress1" => cli.set_progress(true, crate::progress::Mode::Display),
+                        "progress0" => cli.progress = Some(false),
+                        "stats" | "stats1" | "stats2" | "stats3" => cli.stats = true,
+                        "stats0" => cli.stats = false,
+                        _ => return Err(format!("--info={item}: xs-rs supports progress0-2 and stats0-3")),
+                    }
+                }
                 continue;
             }
             if matches!(name, "filter" | "exclude" | "include") {
@@ -433,7 +464,6 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 name,
                 "max-size"
                     | "min-size"
-                    | "info"
                     | "link-dest"
                     | "chmod"
                     | "log-file"
@@ -461,7 +491,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         cli.options.itemize_level = 0;
                     }
                 }
-                "progress" => cli.options.progress = on,
+                "progress" => cli.set_progress(on, crate::progress::Mode::Display),
                 "D" => {
                     cli.options.devices = on;
                     cli.options.specials = on;
@@ -586,9 +616,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     '8' => cli.options.raw_names = true,
                     'P' => {
                         cli.options.partial = true;
-                        cli.options.progress = true;
+                        cli.set_progress(true, crate::progress::Mode::Display);
                     }
-                    'h' => {}
+                    'h' => cli.human = cli.human.saturating_add(1),
                     'q' => cli.verbose = -1,
                     'v' => cli.verbose += 1,
                     'j' => {

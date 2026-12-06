@@ -63,6 +63,7 @@ pub fn install(server: bool) {
             return;
         }
         crate::transfer::abandon_temps();
+        crate::progress::restore_cursor();
         if !SERVER.load(Ordering::Relaxed) {
             let mut stderr = std::io::stderr().lock();
             let _ = writeln!(stderr, "\nxs-rs: received SIGINT, SIGTERM, or SIGHUP (code {EXIT_SIGNAL})");

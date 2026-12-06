@@ -3,14 +3,54 @@
 //! and printed as they arrive on a terminal.
 
 use std::io::{self, IsTerminal, Write};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use xs_wire::output::file_type;
 use xs_wire::OutputEvent;
 
 use crate::protocol::Options;
 
-/// A count with thousands separators: `fmt_num` in `src/util.cpp`.
+static HUMAN: AtomicU8 = AtomicU8::new(0);
+
+/// `-h` levels: 1 prints counts in units of 1000, 2 in units of 1024.
+pub fn set_human(level: u8) {
+    HUMAN.store(level, Ordering::Relaxed);
+}
+
+/// The size base: 1000, or 1024 with `-hh` (`human_base` in `src/util.cpp`).
+pub fn human_base() -> f64 {
+    base_at(HUMAN.load(Ordering::Relaxed))
+}
+
+fn base_at(level: u8) -> f64 {
+    if level > 1 {
+        1024.0
+    } else {
+        1000.0
+    }
+}
+
+/// A count with thousands separators, or with `-h` a scaled `1.23M`: `fmt_num` in
+/// `src/util.cpp`.
 pub fn fmt_num(value: u64) -> String {
+    fmt_num_at(value, HUMAN.load(Ordering::Relaxed))
+}
+
+fn fmt_num_at(value: u64, level: u8) -> String {
+    if level > 0 {
+        const UNITS: [&str; 6] = ["", "K", "M", "G", "T", "P"];
+        let base = base_at(level);
+        let mut scaled = value as f64;
+        if scaled < base {
+            return value.to_string();
+        }
+        let mut unit = 0;
+        while scaled >= base && unit < 5 {
+            scaled /= base;
+            unit += 1;
+        }
+        return format!("{scaled:.2}{}", UNITS[unit]);
+    }
     let digits = value.to_string();
     let mut out = String::with_capacity(digits.len() + digits.len() / 3);
     for (i, ch) in digits.chars().enumerate() {
@@ -22,13 +62,18 @@ pub fn fmt_num(value: u64) -> String {
     out
 }
 
-/// A compact decimal size such as `12.3M`: `fmt_size` in `src/util.cpp`.
+/// A compact size such as `12.3M`, in the `-h` base: `fmt_size` in `src/util.cpp`.
 pub fn fmt_size(bytes: u64) -> String {
+    fmt_size_at(bytes, HUMAN.load(Ordering::Relaxed))
+}
+
+fn fmt_size_at(bytes: u64, level: u8) -> String {
     const UNITS: [&str; 6] = ["B", "K", "M", "G", "T", "P"];
+    let base = base_at(level);
     let mut value = bytes as f64;
     let mut unit = 0;
-    while value >= 1000.0 && unit < 5 {
-        value /= 1000.0;
+    while value >= base && unit < 5 {
+        value /= base;
         unit += 1;
     }
     if unit == 0 {
@@ -39,6 +84,19 @@ pub fn fmt_size(bytes: u64) -> String {
         format!("{value:.1}{}", UNITS[unit])
     } else {
         format!("{value:.2}{}", UNITS[unit])
+    }
+}
+
+/// A compact count such as `12.9k`: `fmt_count` in `src/util.cpp`.
+pub fn fmt_count(value: f64) -> String {
+    if value < 1000.0 {
+        format!("{value:.0}")
+    } else if value < 1e5 {
+        format!("{:.1}k", value / 1e3)
+    } else if value < 1e6 {
+        format!("{:.0}k", value / 1e3)
+    } else {
+        format!("{:.2}M", value / 1e6)
     }
 }
 
@@ -68,6 +126,7 @@ impl Output {
     }
 
     pub fn push(&mut self, mut event: OutputEvent) {
+        crate::progress::file_event(&event);
         if !self.enabled {
             return;
         }
@@ -81,7 +140,7 @@ impl Output {
         if self.ordered {
             self.lines.push((event.path, text));
         } else {
-            let _ = io::stdout().write_all(&text);
+            crate::progress::ui_write(false, &text);
         }
     }
 
@@ -264,7 +323,7 @@ fn escape_name(name: &[u8], raw_names: bool) -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
-    use super::{fmt_num, fmt_size};
+    use super::{fmt_count, fmt_num, fmt_num_at, fmt_size, fmt_size_at};
 
     #[test]
     fn counts_and_sizes_read_as_the_cpp_summary_prints_them() {
@@ -278,5 +337,17 @@ mod tests {
         assert_eq!(fmt_size(12_345), "12.3K");
         assert_eq!(fmt_size(123_456_789), "123M");
         assert_eq!(fmt_size(1_900_000_000), "1.90G");
+    }
+
+    #[test]
+    fn h_scales_counts_and_hh_uses_binary_units() {
+        assert_eq!(fmt_num_at(999, 1), "999");
+        assert_eq!(fmt_num_at(1_048_576, 1), "1.05M");
+        assert_eq!(fmt_num_at(1_048_576, 2), "1.00M");
+        assert_eq!(fmt_size_at(1_048_576, 1), "1.05M");
+        assert_eq!(fmt_size_at(1_048_576, 2), "1.00M");
+        assert_eq!(fmt_size_at(1023, 2), "1023B");
+        assert_eq!(fmt_count(12_900.0), "12.9k");
+        assert_eq!(fmt_count(250_000.0), "250k");
     }
 }

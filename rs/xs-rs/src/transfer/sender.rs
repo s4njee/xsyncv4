@@ -37,6 +37,8 @@ const DATA_BATCH: usize = 256 << 10;
 
 struct SentDir {
     dest_entries: Vec<SourceEntry>,
+    /// Its path in the transfer, for progress rows.
+    rel: Vec<u8>,
 }
 
 /// xattr value streams, shared by the walk and the readers. A value's frames are queued
@@ -196,6 +198,7 @@ impl Sending<'_> {
             state.walking == 0
         };
         if last {
+            crate::progress::STATS.scan_done.store(true, Ordering::Relaxed);
             self.tx.send_bounded(frame_type::LIST_END, Vec::new())?;
             let dirs = self.next_dir.load(Ordering::Relaxed);
             self.update_work(|state| state.dirs = Some(dirs))?;
@@ -352,7 +355,11 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         body.var(count);
     }
     body.var(entries.len() as u64);
+    if parent_plus1 == 0 && flags & protocol::DF_ATTRS != 0 {
+        crate::progress::seen(T_DIR, 0);
+    }
     for entry in &entries {
+        crate::progress::seen_entry(&entry.meta);
         protocol::put_entry(&mut body, &entry.meta, opts, features);
         if features & feature::XATTRS != 0 {
             s.streams.put(&mut body, &entry.meta.attrs.xattrs, features, &s.tx)?;
@@ -379,7 +386,7 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         }
     }
     // Known before it is sent: its NEED may come back at once.
-    let sent = Arc::new(SentDir { dest_entries: entries });
+    let sent = Arc::new(SentDir { dest_entries: entries, rel: rel.to_vec() });
     {
         let mut dirs = s.dirs.lock().unwrap();
         if dirs.len() <= id as usize {
@@ -488,6 +495,7 @@ fn chunk_record(e: &mut Encoder, id: u32, idx: u32, prefix: Option<i64>, offset:
     }
     e.var(offset).var(planned);
     e.str(bytes);
+    crate::progress::sent(bytes.len() as u64);
 }
 
 /// Ask the receiver for a file's delta signature and wait for it; only this worker waits.
@@ -653,8 +661,10 @@ fn send_delta(
             e.var(0).var(offset.max(0) as u64).var(planned);
             if count != 0 {
                 e.var(first as u64).var(count as u64);
+                crate::progress::sent(signature.length(first, count).max(0) as u64);
             } else {
                 e.str(literal);
+                crate::progress::sent(literal.len() as u64);
             }
             record(e, block);
             if block.len() >= protocol::BLOCK_TARGET {
@@ -664,6 +674,10 @@ fn send_delta(
         }),
         Err(error) => Err(error),
     };
+    if let Ok(result) = &matched {
+        let reused = (result.processed - result.literal_bytes).max(0) as u64;
+        crate::progress::STATS.matched_bytes.fetch_add(reused, Ordering::Relaxed);
+    }
     let (processed, status, sum) = match matched {
         Ok(result) if result.ok => (result.processed, 0u8, result.sum),
         Ok(result) => (result.processed, 2u8, result.sum),
@@ -714,6 +728,9 @@ fn send_task(s: &Sending, task: &ReadTask, block: &mut Vec<u8>, contents: &mut V
                         e.str(&contents[..]);
                         Ok(())
                     })?;
+                    crate::progress::sent(contents.len() as u64);
+                    crate::progress::STATS.done_files.fetch_add(1, Ordering::Relaxed);
+                    crate::progress::small_file_done();
                     if block.len() >= DATA_BATCH {
                         flush_data(s, block, s.compress && !block_skip)?;
                     }
@@ -725,6 +742,7 @@ fn send_task(s: &Sending, task: &ReadTask, block: &mut Vec<u8>, contents: &mut V
             }
         } else {
             flush_data(s, block, s.compress && !block_skip)?;
+            let _row = crate::progress::sending(&scan::join_rel(&task.dir.rel, &entry.meta.name), entry.meta.size);
             send_large(
                 s,
                 id,
@@ -736,6 +754,7 @@ fn send_task(s: &Sending, task: &ReadTask, block: &mut Vec<u8>, contents: &mut V
                 task.prefixes.get(&idx),
                 task.eligible[position],
             )?;
+            crate::progress::STATS.done_files.fetch_add(1, Ordering::Relaxed);
         }
         if skip {
             flush_data(s, block, false)?;
@@ -877,6 +896,9 @@ fn queue_need(s: &Sending, payload: &[u8]) -> io::Result<()> {
         }
         if candidate && entry.meta.kind != T_REG {
             return bad("protocol error: bad delta candidate");
+        }
+        if entry.meta.kind == T_REG {
+            crate::progress::planned(entry.meta.size.saturating_sub(prefix.size).max(0) as u64);
         }
         if !prefix.is_empty() {
             prefixes.insert(previous, prefix);
@@ -1067,6 +1089,9 @@ fn read_replies<R: Read>(s: &Sending, input: &mut R, keepalive: bool, mut local_
                     let counts: Vec<u64> = (0..5).map_while(|_| d.var().ok()).collect();
                     if let Some(&deleted) = counts.get(4) {
                         super::record_deleted(deleted);
+                    }
+                    if counts.len() >= 4 {
+                        crate::progress::created(counts[0], counts[1], counts[2], counts[3]);
                     }
                     // A receiver that does not echo DATA_END's code (the C++ xs) leaves
                     // this side's own read errors to report.

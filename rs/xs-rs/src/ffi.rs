@@ -130,6 +130,29 @@ extern "C" {
     fn mkfifo(pathname: *const c_char, mode: u32) -> c_int;
     fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
     fn strftime(s: *mut c_char, max: usize, format: *const c_char, tm: *const Tm) -> usize;
+    fn ioctl(fd: c_int, request: std::ffi::c_ulong, ...) -> c_int;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Winsize {
+    ws_row: u16,
+    ws_col: u16,
+    ws_xpixel: u16,
+    ws_ypixel: u16,
+}
+
+#[cfg(target_os = "linux")]
+const TIOCGWINSZ: std::ffi::c_ulong = 0x5413;
+#[cfg(not(target_os = "linux"))]
+const TIOCGWINSZ: std::ffi::c_ulong = 0x4008_7468;
+
+/// The terminal on `fd`: (columns, rows), when it is one and reports a size.
+pub fn terminal_size(fd: c_int) -> Option<(u16, u16)> {
+    let mut size = Winsize::default();
+    // SAFETY: TIOCGWINSZ writes one winsize into `size`, which outlives the call.
+    let result = unsafe { ioctl(fd, TIOCGWINSZ, &mut size as *mut Winsize) };
+    (result == 0 && size.ws_col > 0 && size.ws_row > 0).then_some((size.ws_col, size.ws_row))
 }
 
 #[repr(C)]

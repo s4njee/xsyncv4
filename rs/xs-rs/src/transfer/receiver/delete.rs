@@ -63,17 +63,19 @@ pub(super) fn run(r: &Receiving, sender_failed: bool) {
         return;
     }
     if sender_failed && !r.opts.ignore_errors {
-        eprintln!("xs-rs: IO error encountered -- skipping file deletion");
+        crate::progress::eprint("xs-rs: IO error encountered -- skipping file deletion");
         return;
     }
     // rsync processes a directory's extras from the end of its sorted list.
     candidates.sort_by(|a, b| b.path.cmp(&a.path));
+    crate::progress::STATS.deleting.store(true, Ordering::Relaxed);
     for candidate in candidates {
         let _ = remove_tree(r, &candidate.path, candidate.is_dir, &candidate.rel, true, true);
         if r.delete_limited.load(Ordering::Relaxed) {
             break;
         }
     }
+    crate::progress::STATS.deleting.store(false, Ordering::Relaxed);
 }
 
 /// Whether one more deletion is allowed under `--max-delete` (only `limited` ones count).
@@ -83,7 +85,7 @@ fn permit(r: &Receiving, limited: bool) -> bool {
         return true;
     }
     if !r.delete_limited.swap(true, Ordering::Relaxed) {
-        eprintln!("xs-rs: Deletions stopped due to --max-delete limit ({limit})");
+        crate::progress::eprint(&format!("xs-rs: Deletions stopped due to --max-delete limit ({limit})"));
     }
     false
 }
@@ -107,7 +109,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
         };
         if let Err(error) = &children {
             if !(opts.dry_run && error.kind() == io::ErrorKind::NotFound) {
-                eprintln!("xs-rs: delete_file: opendir \"{}\" failed: {}", path.display(), crate::errors::describe(error));
+                crate::progress::eprint(&format!("xs-rs: delete_file: opendir \"{}\" failed: {}", path.display(), crate::errors::describe(error)));
                 r.partial_failure.store(true, Ordering::Relaxed);
                 return false;
             }
@@ -118,7 +120,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
             let child_rel = scan::join_rel(rel, &name);
             if filters.protected(&child_rel, child_is_dir, opts.delete_excluded, true) {
                 if ok {
-                    eprintln!("xs-rs: cannot delete non-empty directory: {}", String::from_utf8_lossy(rel));
+                    crate::progress::eprint(&format!("xs-rs: cannot delete non-empty directory: {}", String::from_utf8_lossy(rel)));
                 }
                 ok = false;
                 continue;
@@ -132,7 +134,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
         }
         if !opts.dry_run {
             if let Err(error) = fs::remove_dir(path) {
-                eprintln!("xs-rs: delete_file: rmdir \"{}\" failed: {}", path.display(), crate::errors::describe(&error));
+                crate::progress::eprint(&format!("xs-rs: delete_file: rmdir \"{}\" failed: {}", path.display(), crate::errors::describe(&error)));
                 r.partial_failure.store(true, Ordering::Relaxed);
                 return false;
             }
@@ -140,7 +142,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
     } else if !opts.dry_run {
         if let Err(error) = fs::remove_file(path) {
             if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("xs-rs: delete_file: unlink \"{}\" failed: {}", path.display(), crate::errors::describe(&error));
+                crate::progress::eprint(&format!("xs-rs: delete_file: unlink \"{}\" failed: {}", path.display(), crate::errors::describe(&error)));
                 r.partial_failure.store(true, Ordering::Relaxed);
                 return false;
             }
@@ -151,6 +153,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
         let _ = r.emit(taken_event(b"*deleting  ", rel, b"", kind, 0, 0));
     }
     r.deleted.fetch_add(1, Ordering::Relaxed);
+    crate::progress::STATS.deleted.fetch_add(1, Ordering::Relaxed);
     if limited && opts.max_delete >= 0 {
         r.delete_count.fetch_add(1, Ordering::Relaxed);
     }

@@ -14,6 +14,7 @@ mod filter;
 mod idmap;
 mod output;
 mod parallel;
+mod progress;
 mod protocol;
 mod resume;
 mod scan;
@@ -496,6 +497,11 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     if cli.paths.len() < 2 {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: xs-rs [options] SRC... DEST"));
     }
+    // Progress is on for a terminal unless asked otherwise; -q turns it off, as in C++ xs.
+    let progress_on = cli.verbose >= 0 && progress::wanted(cli.progress);
+    cli.options.progress = progress_on;
+    output::set_human(cli.human);
+    progress::begin();
     let files_content = load_files_from(cli)?;
     if cli.options.files_from_set {
         let mut record = Vec::new();
@@ -531,9 +537,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let control = Arc::new(IoControl::new());
     control.configure(0, cli.options.timeout, false);
     let _watchdog = Watchdog::spawn(control.clone());
-    let stdout = StoppableInput { inner: child.stdout.take().unwrap(), control: control.clone() };
+    let stdout = StoppableInput { inner: progress::Counted(child.stdout.take().unwrap()), control: control.clone() };
     let mut input = ActivityReader::new(BufReader::with_capacity(256 << 10, stdout), control.clone());
-    let mut output = BufWriter::new(child.stdin.take().unwrap());
+    let mut output = BufWriter::new(progress::Counted(child.stdin.take().unwrap()));
     if let Err(error) = xs_wire::write_frame(&mut output, frame_type::HELLO, &hello).and_then(|()| output.flush()) {
         let status = child.wait()?;
         if !local && status.code() == Some(remote::NOT_FOUND) {
@@ -807,6 +813,16 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = stdout.flush();
     }
     let mut events = output::Output::new(&cli.options, cli.verbose);
+    // A push's bar follows what the receiver acknowledges as written.
+    progress::STATS.acknowledged.store(push && features & feature::PROGRESS_ACK != 0, std::sync::atomic::Ordering::Relaxed);
+    if progress_on {
+        progress::start(progress::Settings {
+            mode: cli.progress_mode,
+            pushing: push,
+            compress: cli.options.compress,
+            dry_run: cli.options.dry_run,
+        });
+    }
     let result = if push {
         run_sender(&mut input, output, &cli.options, features, &local_sources, control, Some(&mut events))
     } else {
@@ -814,11 +830,14 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     };
     events.flush();
     drop(input);
-    if cli.options.dry_run && cli.verbose >= 0 && matches!(result, Ok(0) | Ok(23)) {
-        let (bytes, files) = transfer::totals();
+    let finished = matches!(result, Ok(0 | 23 | 24 | 25));
+    if progress_on {
+        progress::stop(finished, *result.as_ref().unwrap_or(&12));
+    }
+    if finished {
+        let text = progress::summary(cli.stats, cli.verbose, cli.options.dry_run, cli.human > 0);
         let mut stdout = io::stdout().lock();
-        let deleted = transfer::deleted();
-        let _ = writeln!(stdout, "would transfer {} files ({}), delete {}", output::fmt_num(files), output::fmt_size(bytes), output::fmt_num(deleted));
+        let _ = stdout.write_all(text.as_bytes());
         let _ = stdout.flush();
     }
     if matches!(result, Ok(0)) {
@@ -998,7 +1017,7 @@ mod worker_tests {
     #[test]
     fn partial_sets_the_wire_option_and_whole_file_withdraws_resume() {
         let cli = cli::parse(["-a", "-P", "src", "dst"].iter().map(OsString::from).collect()).unwrap();
-        assert!(cli.options.partial && cli.options.progress);
+        assert!(cli.options.partial && cli.progress == Some(true));
         let advertised = client_advertised(&cli.options, cli.verbose, b'R');
         assert_ne!(advertised & feature::RESUME, 0);
         let bytes = client_hello(&cli, b'R', &[OsString::from("dst")]);
