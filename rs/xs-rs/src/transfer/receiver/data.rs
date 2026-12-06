@@ -252,7 +252,6 @@ pub(super) fn process_data(
         match kind {
             rec::WHOLE => {
                 let mut attrs = protocol::get_file_attrs(&mut d, features)?;
-                attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_REG);
                 if features & feature::XATTRS != 0 {
                     attrs.xattrs = xattr::get_xattrs(&mut d, features, streams)?;
                     if !attrs.xattrs.complete {
@@ -265,6 +264,7 @@ pub(super) fn process_data(
                         return bad("protocol error: truncated DATA record or incomplete file xattrs");
                     }
                 }
+                crate::perms::apply_attrs(&opts.chmod_rules, &mut attrs, T_REG);
                 ids.apply(&mut attrs, opts);
                 attrs.mode = file_mode(opts, attrs.mode, before.as_ref());
                 let bytes = d.str().map_err(decode_err)?;
@@ -405,7 +405,6 @@ pub(super) fn process_data(
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad file total"))?;
                 let status = d.byte().map_err(decode_err)?;
                 let mut attrs = protocol::get_file_attrs(&mut d, features)?;
-                attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_REG);
                 if features & feature::XATTRS != 0 {
                     attrs.xattrs = xattr::get_xattrs(&mut d, features, streams)?;
                     if !attrs.xattrs.complete {
@@ -418,6 +417,7 @@ pub(super) fn process_data(
                         return bad("protocol error: bad file completion");
                     }
                 }
+                crate::perms::apply_attrs(&opts.chmod_rules, &mut attrs, T_REG);
                 ids.apply(&mut attrs, opts);
                 let mut delta_sum = [0u64; 2];
                 if is_delta {

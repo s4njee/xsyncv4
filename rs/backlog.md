@@ -428,17 +428,16 @@ Real but less common uses, roughly in order:
   sets setuid and setgid (the C++ engine sets only setuid), and xs-rs follows rsync. On the way: an existing
   FIFO or device now gets its new mode (it was reported but not set), a second hard link to an inode
   fixed earlier is not reported again, and a `-R` root without attributes is no longer itemized as `./`.
-  Left:
-  - **ACL and xattr itemize columns.** xs-rs never prints `a` or `x`, and with an access ACL it reports `p`
-    where rsync reports `a` (`permission_item_diff` in fs.cpp masks `p` to the special bits). Nor does a
-    receiving `--chmod` rewrite the owning-group ACL entry (`incoming_acl_mode` in acls.cpp). About 30
-    `chmod_test`/`times_test` cases.
+  Then the `a` and `x` itemize columns, which xs-rs never printed: ACLs and xattrs are compared before
+  anything is written (xattrs for the whole directory first, as rsync does, so a second hard-link name
+  still reports `x`), a metadata-only ACL change reports the mode as `a`, a receiving `--chmod` rewrites
+  the owning-group ACL entry, and `-A --no-perms` keeps `-p` as rsync does. That fixed 169 cases of
+  `xattrs_test`/`acls_test` and broke none; the `chmod_test`/`executability_test`/`times_test` cases left
+  use `--inplace`, `-O`, `-J`, listing mode or the skip message below. Left:
   - `--usermap`/`--groupmap` and `--super`/`--fake-super`: still refused. They need an xs-rs-only wire
     extension (a feature bit at 41+ and a config frame), because a local copy's receiver is a server child.
   - `skipping non-regular file "NAME"` is not printed for a link without `-l` or a special without `-D`
     (`executability_test`, `-rU` in `times_test`); see P2-5.
-  - Not matched: rsync's result when two separate source files land on one hard-linked destination
-    without `-H` (`test_shared_destination_xattrs_compare_each_source`).
 - **P2-2 Sparse and allocation.** `-S`/`--sparse` (the wire has `SPARSE_CONFIG`; reference `src/sparse.cpp`),
   `--preallocate`, `--fsync`.
 - **P2-3 Listing.** `--list-only`, and rsync's "one source, no destination lists it" form. Wire: `PF_LIST`.
@@ -448,6 +447,9 @@ Real but less common uses, roughly in order:
 - **P2-5 Devices.** `--copy-devices`, `--write-devices`, and creating device nodes as root (`-D` currently
   only covers metadata of existing nodes). `--specials` and `--devices` apart, and rsync's
   `skipping non-regular file "NAME"` for whatever is left out (the sender's, relayed on a pull).
+  **Bug:** a skipped name must still protect its destination from `--delete`, as rsync keeps it in the
+  deletion comparison: `-r --delete` without `-l` now deletes destination symlinks (and FIFOs without
+  `-D`) that the source also has (`xattrs_test` `-rX --delete`).
 - **P2-6 macOS as a first-class platform.**
   - Run the full suite on macOS.
   - Darwin ACLs and file flags (`--fileflags`, wire `PF_FILEFLAGS`).

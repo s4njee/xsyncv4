@@ -32,6 +32,19 @@ pub(super) struct Stat {
     dev: u64,
     ino: u64,
     atime: i64,
+    /// What `-A`/`-X` found differing from the source before anything was written: the
+    /// `IF_ACL`/`IF_XATTR` item flags of fs.cpp (see `note_metadata`).
+    differs: MetadataDiffers,
+}
+
+/// The source's ACLs or xattrs against a destination entry's, compared before writing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct MetadataDiffers {
+    pub(super) acl: bool,
+    /// The access ACL's own entries differ, not just its mode-linked ones: rsync then
+    /// itemizes a mode change as `a`, keeping `p` for the special bits.
+    pub(super) access_acl: bool,
+    pub(super) xattr: bool,
 }
 
 const S_IFMT: u32 = 0o170000;
@@ -90,6 +103,12 @@ impl Stat {
     pub(super) fn ino(&self) -> u64 {
         self.ino
     }
+    pub(super) fn differs(&self) -> MetadataDiffers {
+        self.differs
+    }
+    pub(super) fn set_differs(&mut self, differs: MetadataDiffers) {
+        self.differs = differs;
+    }
     pub(super) fn atime(&self) -> i64 {
         self.atime
     }
@@ -107,6 +126,7 @@ impl From<&fs::Metadata> for Stat {
             dev: metadata.dev(),
             ino: metadata.ino(),
             atime: metadata.atime(),
+            differs: MetadataDiffers::default(),
         }
     }
 }
@@ -577,6 +597,7 @@ fn bulk_listing(path: &Path) -> Option<BTreeMap<Vec<u8>, Stat>> {
                 ino: entry.ino,
                 // The bulk listing carries no access time; -U compares against 0.
                 atime: 0,
+                differs: MetadataDiffers::default(),
             }
         } else {
             match fs::symlink_metadata(path.join(OsString::from_vec(entry.name.clone()))) {

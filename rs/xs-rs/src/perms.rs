@@ -146,6 +146,17 @@ pub fn apply(rules: &[PermissionRule], mode: u32, kind: u8) -> u32 {
     incoming_mode(rules, mode, kind, crate::ffi::current_umask())
 }
 
+/// A receiving side's `--chmod` on decoded attributes: the mode, and an access ACL's
+/// owning-group entry that stood for the old group bits.
+pub fn apply_attrs(rules: &[PermissionRule], attrs: &mut crate::protocol::Attrs, kind: u8) {
+    if rules.is_empty() {
+        return;
+    }
+    let before = attrs.mode;
+    attrs.mode = apply(rules, before, kind);
+    crate::acls::incoming_mode(&mut attrs.acls, before, attrs.mode);
+}
+
 /// `-E` without `-p`: an existing file keeps its mode, but follows the source's
 /// executability: x off everywhere, or x on wherever r is.
 pub fn execution_mode(source: u32, destination: u32) -> u32 {

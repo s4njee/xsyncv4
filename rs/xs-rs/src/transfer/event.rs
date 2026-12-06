@@ -83,7 +83,29 @@ pub(super) fn wanted_perms(opts: &Options, kind: u8, before: &file::Stat, source
 }
 
 fn perms_differ(opts: &Options, kind: u8, before: &file::Stat, source_mode: u32) -> bool {
-    wanted_perms(opts, kind, before, source_mode).is_some_and(|mode| mode != before.mode() & 0o7777)
+    wanted_perms(opts, kind, before, source_mode).is_some_and(|mode| (mode ^ before.mode()) & item_perm_bits(opts, before) != 0)
+}
+
+/// The mode bits a `p` reports. A replaced POSIX access ACL carries the basic ones, and
+/// rsync itemizes that as `a`; `p` is left for the special bits (`permission_item_diff`).
+fn item_perm_bits(opts: &Options, before: &file::Stat) -> u32 {
+    if opts.acls && !opts.dry_run && before.differs().access_acl {
+        0o7000
+    } else {
+        0o7777
+    }
+}
+
+/// The `a` and `x` columns; true when either is set.
+fn metadata_columns(code: &mut [u8; 11], before: &file::Stat) -> bool {
+    let differs = before.differs();
+    if differs.acl {
+        code[9] = b'a';
+    }
+    if differs.xattr {
+        code[10] = b'x';
+    }
+    differs.acl || differs.xattr
 }
 
 /// `-U`: the access time of anything but a directory or symlink (`preserve_atime`).
@@ -121,6 +143,7 @@ pub(super) fn directory_event(
             code[7] = b'g';
             changed = true;
         }
+        changed |= metadata_columns(&mut code, before);
     }
     if !changed && !opts.output_unchanged {
         return None;
@@ -149,7 +172,9 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         } else if before.mtime() != entry.attrs.mtime {
             code[4] = b't';
         }
-        if perms_differ(opts, T_REG, before, entry.attrs.mode) {
+        // A rewritten file reports its mode as `p` whatever its ACL does (only a metadata
+        // update moves that to `a`).
+        if wanted_perms(opts, T_REG, before, entry.attrs.mode).is_some_and(|mode| mode != before.mode() & 0o7777) {
             code[5] = b'p';
         }
         if opts.owner && before.uid() != entry.attrs.uid {
@@ -161,6 +186,7 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         if atime_differs(opts, T_REG, before, &entry.attrs) {
             code[8] = b'u';
         }
+        metadata_columns(&mut code, before);
     }
     code.to_vec()
 }
@@ -179,6 +205,9 @@ pub(super) fn link_code(opts: &Options, before: Option<&file::Stat>, entry: &Ent
     }
     if opts.group && before.gid() != entry.attrs.gid {
         code[7] = b'g';
+    }
+    if before.differs().xattr {
+        code[10] = b'x';
     }
     code.to_vec()
 }
@@ -214,6 +243,7 @@ pub(super) fn metadata_code(opts: &Options, kind: u8, before: &file::Stat, entry
         code[8] = b'u';
         changed = true;
     }
+    changed |= metadata_columns(&mut code, before);
     if changed && opts.output_attrs {
         Some(code.to_vec())
     } else if !changed && opts.output_unchanged {

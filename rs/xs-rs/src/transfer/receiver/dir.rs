@@ -30,7 +30,9 @@ use crate::resume;
 use crate::scan;
 use crate::xattr;
 
-use crate::transfer::file::{destination_listing, make_dir, remove_any, set_dir_working_mode_with, DestDir, Stat};
+use crate::transfer::file::{
+    destination_listing, make_dir, remove_any, set_dir_working_mode_with, DestDir, MetadataDiffers, Stat,
+};
 use crate::transfer::hardlink::{hardlink_member, HardLinks};
 use crate::transfer::event::{
     atime_differs, directory_event, link_code, metadata_code, taken_event, transferred_code, wanted_perms,
@@ -404,17 +406,29 @@ pub(super) fn parse_dir(
     // its own frame; both are changed, which is safe as a directory's X never depends on
     // the mode it is applied to, so the rules give the same result applied twice.
     if id != 0 || flags & protocol::DF_ATTRS != 0 {
-        attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_DIR);
+        crate::perms::apply_attrs(&opts.chmod_rules, &mut attrs, T_DIR);
     }
     for entry in &mut entries {
         ids.apply(&mut entry.attrs, opts);
-        entry.attrs.mode = crate::perms::apply(&opts.chmod_rules, entry.attrs.mode, entry.kind);
+        crate::perms::apply_attrs(&opts.chmod_rules, &mut entry.attrs, entry.kind);
         crate::progress::seen_entry(entry);
     }
     if id == 0 && flags & protocol::DF_ATTRS != 0 {
         crate::progress::seen(protocol::T_DIR, 0);
     }
     Ok(ParsedDir { id, parent_plus1, pidx, flags, rel, attrs, attr_source, entries })
+}
+
+/// Compare `-A`/`-X` metadata with an existing entry of the same type before anything is
+/// written, for the `a` and `x` columns (`compare_xattrs` in fs.cpp).
+/// `xattr` is the comparison made before the directory's pass began, when there was one.
+fn note_metadata(opts: &Options, before: &mut Stat, target: &Path, kind: u8, attrs: &Attrs, xattr: Option<bool>) {
+    if (!opts.acls && opts.xattrs == 0) || before.kind() != kind {
+        return;
+    }
+    let (acl, access_acl) = acls::differs(&attrs.acls, target, kind, opts);
+    let xattr = xattr.unwrap_or_else(|| opts.xattrs != 0 && xattr::differs(&attrs.xattrs, target, kind, &opts.filters, opts));
+    before.set_differs(MetadataDiffers { acl, access_acl, xattr });
 }
 
 /// Give an existing entry the permission bits this transfer wants for it, if they differ.
@@ -512,6 +526,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         }
         (path, None, true, before, created)
     };
+    let mut before = before;
+    if let (0, Some(stat)) = (parent_plus1, before.as_mut()) {
+        note_metadata(opts, stat, &dir_path, T_DIR, &attrs, None);
+    }
     let mut dir_modified = created;
     // A root sent without attributes (`-R`, several sources) is the destination itself, not
     // something transferred: nothing to report, as rsync reports nothing.
@@ -531,12 +549,32 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     // Inodes whose attributes this pass changed: another name for one is looked at afresh,
     // so a hard link fixed through its first name is not reported again under the next.
     let mut touched = HashSet::new();
+    // xattrs are compared for the whole directory before any are written, as rsync does:
+    // a later name for an inode updated through an earlier one still reports `x` (and is
+    // not written again), while its mode and times are looked at afresh.
+    let xattr_differs: Vec<bool> = if opts.xattrs == 0 {
+        Vec::new()
+    } else {
+        entries
+            .iter()
+            .map(|entry| {
+                let name = rename_to.as_ref().unwrap_or(&entry.name);
+                listing.get(name).is_some_and(|m| {
+                    m.kind() == entry.kind
+                        && xattr::differs(&entry.attrs.xattrs, &dir_path.join(OsStr::from_bytes(name)), entry.kind, &opts.filters, opts)
+                })
+            })
+            .collect()
+    };
     for (index, entry) in entries.iter().enumerate() {
         let name = rename_to.clone().unwrap_or_else(|| entry.name.clone());
         let target = dir_path.join(OsStr::from_bytes(&name));
         let mut before = listing.get(&name).cloned();
         if before.as_ref().is_some_and(|m| touched.contains(&(m.dev(), m.ino()))) {
             before = fs::symlink_metadata(&target).ok().map(|m| Stat::from(&m));
+        }
+        if let Some(stat) = before.as_mut() {
+            note_metadata(opts, stat, &target, entry.kind, &entry.attrs, xattr_differs.get(index).copied());
         }
         let existing = before.as_ref();
         let event_path = scan::join_rel(&rel, &entry.name);
@@ -609,7 +647,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         }
                         chown_changed(&target, opts, &entry.attrs, false, Some(metadata));
                     }
-                    if opts.xattrs != 0 && !opts.dry_run {
+                    if opts.xattrs != 0 && !opts.dry_run && existing.is_some_and(|m| m.differs().xattr) {
                         xattr::apply(&entry.attrs.xattrs, &target, T_REG, &opts.filters, opts)?;
                     }
                     if opts.acls && !opts.dry_run {
@@ -751,7 +789,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     let _ = ffi::set_times(&target, atime, mtime, false);
                 }
                 chown_changed(&target, opts, &entry.attrs, false, if same { existing } else { None });
-                if opts.xattrs != 0 {
+                if opts.xattrs != 0 && (!same || existing.is_some_and(|m| m.differs().xattr)) {
                     xattr::apply(&entry.attrs.xattrs, &target, T_FIFO, &opts.filters, opts)?;
                 }
                 if opts.acls {
@@ -772,7 +810,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                         set_perms(opts, &target, entry.kind, before, entry.attrs.mode);
                     }
                 }
-                if opts.xattrs != 0 && !opts.dry_run {
+                if opts.xattrs != 0 && !opts.dry_run && existing.is_some_and(|m| m.differs().xattr) {
                     let _ = xattr::apply(&entry.attrs.xattrs, &target, entry.kind, &opts.filters, opts);
                 }
                 if opts.acls && !opts.dry_run {

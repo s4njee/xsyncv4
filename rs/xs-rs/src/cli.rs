@@ -701,6 +701,11 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
     if compression_none {
         cli.options.compress = false;
     }
+    // -A implies -p however the options were ordered: rsync settles it after parsing, so
+    // `-A --no-perms` still keeps permissions.
+    if cli.options.acls {
+        cli.options.perms = true;
+    }
     if cli.options.files_from_set {
         cli.options.recursive = cli.recursive_setting == 1;
         if !cli.relative_explicit {

@@ -288,6 +288,15 @@ fn local_values(path: &Path, filters: &FilterList, opts: &Options) -> io::Result
 /// Apply a received set: set values that differ and remove stale names the
 /// receiver's xattr filters do not protect. Returns whether anything changed.
 pub fn apply(source: &XattrSet, path: &Path, kind: u8, filters: &FilterList, opts: &Options) -> io::Result<bool> {
+    update(source, path, kind, filters, opts, true)
+}
+
+/// Whether applying `source` would change anything at `path`; a read error counts as no.
+pub fn differs(source: &XattrSet, path: &Path, kind: u8, filters: &FilterList, opts: &Options) -> bool {
+    update(source, path, kind, filters, opts, false).unwrap_or(false)
+}
+
+fn update(source: &XattrSet, path: &Path, kind: u8, filters: &FilterList, opts: &Options, write: bool) -> io::Result<bool> {
     if !source.complete || opts.xattrs == 0 || !supported_type(kind) {
         return Ok(false);
     }
@@ -302,14 +311,18 @@ pub fn apply(source: &XattrSet, path: &Path, kind: u8, filters: &FilterList, opt
         if current.values.get(name) == Some(value) {
             continue;
         }
-        set(path, name, value)?;
+        if write {
+            set(path, name, value)?;
+        }
         changed = true;
     }
     for name in current.values.keys() {
         if wanted.contains_key(name) || filters.xattr_excluded(name, true, false) {
             continue;
         }
-        remove(path, name)?;
+        if write {
+            remove(path, name)?;
+        }
         changed = true;
     }
     Ok(changed)

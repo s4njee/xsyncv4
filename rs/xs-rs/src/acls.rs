@@ -431,6 +431,36 @@ pub fn get_acls(d: &mut Decoder<'_>, kind: u8, opts: &Options) -> io::Result<Acl
     Ok(import_acls(records, opts))
 }
 
+/// Whether `path`'s ACLs differ from `source`'s, as `acls_differ` (acls.cpp) compares them:
+/// (any difference, a difference in the access ACL's own entries).
+pub fn differs(source: &AclSet, path: &Path, kind: u8, opts: &Options) -> (bool, bool) {
+    if !source.complete || !opts.acls || !supported_type(kind) {
+        return (false, false);
+    }
+    let current = read_set(path, kind);
+    if !current.complete {
+        return (false, false);
+    }
+    let access = independent(&source.access) != independent(&current.access);
+    (access || source.defaults != current.defaults, access)
+}
+
+/// A receiving `--chmod` changed `source_mode` to `mode`: an owning-group entry the sender
+/// encoded as equal to its group bits follows the new ones (`incoming_acl_mode`, acls.cpp).
+pub fn incoming_mode(set: &mut AclSet, source_mode: u32, mode: u32) {
+    if !set.complete || (mode & 0o070) == (source_mode & 0o070) {
+        return;
+    }
+    let mut offset = 4;
+    while offset + 8 <= set.access.len() {
+        if tag_at(&set.access, offset) == 4 && u32::from(set.access[offset + 2]) == (source_mode >> 3) & 7 {
+            set.access[offset + 2] = ((mode >> 3) & 7) as u8;
+            set.access[offset + 3] = 0;
+        }
+        offset += 8;
+    }
+}
+
 /// Apply a received set, writing only what differs and using the destination
 /// mode for the mode-linked owner/group/other/mask entries.
 pub fn apply(source: &AclSet, path: &Path, kind: u8, mode: u32, opts: &Options) -> io::Result<bool> {

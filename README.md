@@ -242,7 +242,7 @@ yet have:
 - **Some selection and write modes.** `--inplace`, `--safe-links`, `-S`, `-m`, `-O`, `-J`,
   `--max-size`/`--min-size` and `--exclude-from` are refused.
 - **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
-  are refused, and itemized output has no `a`/`x` columns for ACL and xattr changes yet.
+  are refused.
 - **Other C++-only features:** `--link-dest`, `--log-file`, listing mode, copy-on-write
   clones, disk-image writing, HTTP downloads and archive packing.
 
