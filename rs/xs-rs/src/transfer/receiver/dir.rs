@@ -30,7 +30,7 @@ use crate::resume;
 use crate::scan;
 use crate::xattr;
 
-use crate::transfer::file::{destination_listing, make_dir, removal_count, remove_any, set_dir_working_mode_with, DestDir, Stat};
+use crate::transfer::file::{destination_listing, make_dir, remove_any, set_dir_working_mode_with, DestDir, Stat};
 use crate::transfer::hardlink::{hardlink_member, HardLinks};
 use crate::transfer::event::{directory_event, metadata_code, taken_event, transferred_code};
 use super::Receiving;
@@ -130,24 +130,31 @@ impl FileRequests {
     }
 }
 
-/// Clear `target`, which holds `existing`, for an entry of another type; nothing is
-/// removed in a dry run. Deletions are counted as the C++ receiver counts them (DONE's
-/// deleted count, and `delete N`): a non-directory in the way of a directory is one, a
-/// non-directory overwritten by a file, symlink or special is none, and a directory in
-/// the way counts what it holds (none when empty, which is all C++ replaces without
-/// --force).
-fn make_way(r: &Receiving, target: &Path, existing: &Stat, for_dir: bool) -> io::Result<()> {
-    let deleted = if existing.is_dir() {
-        removal_count(target).saturating_sub(1)
-    } else {
-        u64::from(for_dir)
-    };
-    r.deleted.fetch_add(deleted, Ordering::Relaxed);
-    if r.opts.dry_run {
-        Ok(())
-    } else {
-        remove_any(target)
+/// Clear `target`, which holds `existing`, for a new entry of another type (`what`, as
+/// the C++ message names it); nothing is removed in a dry run. As `make_way` in fs.cpp,
+/// without --force or --delete (which xs-rs lacks) a directory in the way is replaced
+/// only when empty: a non-empty one is left alone, reported, and the entry skipped with
+/// a partial-transfer error (false). Deletions are counted as C++ counts them (DONE's
+/// deleted count, and `delete N`): a non-directory in the way of a directory is one;
+/// a non-directory overwritten by a file, symlink or special, and an empty directory,
+/// are none.
+fn make_way(r: &Receiving, target: &Path, existing: &Stat, what: &str, rel: &[u8]) -> io::Result<bool> {
+    if existing.is_dir() {
+        // A dry run predicts success, as C++ does.
+        if r.opts.dry_run || fs::remove_dir(target).is_ok() {
+            return Ok(true);
+        }
+        eprintln!("xs-rs: could not make way for new {what}: {}", String::from_utf8_lossy(rel));
+        r.partial_failure.store(true, Ordering::Relaxed);
+        return Ok(false);
     }
+    if what == "directory" {
+        r.deleted.fetch_add(1, Ordering::Relaxed);
+    }
+    if !r.opts.dry_run {
+        remove_any(target)?;
+    }
+    Ok(true)
 }
 
 /// A directory's metadata only needs writing back when one of the attributes
@@ -408,7 +415,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 let made = if !keep {
                     dir_modified = true;
                     if let Some(m) = existing {
-                        make_way(r, &target, m, true)?;
+                        make_way(r, &target, m, "directory", &event_path)?;
                     }
                     if opts.dry_run {
                         r.created_dirs.fetch_add(1, Ordering::Relaxed);
@@ -461,7 +468,10 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 } else {
                     dir_modified = true;
                     if let Some(m) = existing.filter(|m| !m.is_file()) {
-                        make_way(r, &target, m, false)?;
+                        if !make_way(r, &target, m, "regular file", &event_path)? {
+                            existing_entries.push(before);
+                            continue;
+                        }
                     }
                     let follow = match link_key.clone() {
                         Some(key) => {
@@ -481,14 +491,17 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     .and_then(|m| if m.is_symlink() { fs::read_link(&target).ok() } else { None })
                     .map(|p| p.as_os_str().as_bytes() == entry.link.as_slice())
                     .unwrap_or(false);
+                if let (false, Some(m)) = (same, existing) {
+                    if !make_way(r, &target, m, "symlink", &event_path)? {
+                        existing_entries.push(before);
+                        continue;
+                    }
+                }
                 if let Some(key) = link_key.clone() {
                     r.hardlinks.lock().unwrap().register_ready(key, hardlink_member(entry, &event_path, &target, existing));
                 }
                 if !same {
                     dir_modified = true;
-                    if let Some(m) = existing {
-                        make_way(r, &target, m, false)?;
-                    }
                     if !opts.dry_run {
                         std::os::unix::fs::symlink(OsStr::from_bytes(&entry.link), &target)?;
                     }
@@ -524,14 +537,17 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             }
             T_FIFO => {
                 let same = existing.map(|m| m.is_fifo()).unwrap_or(false);
+                if let (false, Some(m)) = (same, existing) {
+                    if !make_way(r, &target, m, "special file", &event_path)? {
+                        existing_entries.push(before);
+                        continue;
+                    }
+                }
                 if let Some(key) = link_key.clone() {
                     r.hardlinks.lock().unwrap().register_ready(key, hardlink_member(entry, &event_path, &target, existing));
                 }
                 if !same {
                     dir_modified = true;
-                    if let Some(m) = existing {
-                        make_way(r, &target, m, false)?;
-                    }
                     if !opts.dry_run {
                         ffi::make_fifo(&target, entry.attrs.mode)?;
                     }

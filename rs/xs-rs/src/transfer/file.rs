@@ -291,18 +291,6 @@ pub(super) fn remove_any(path: &Path) -> io::Result<()> {
     }
 }
 
-/// How many entries removing `path` deletes: the entry, and for a directory everything
-/// in it, counted without following symlinks.
-pub(super) fn removal_count(path: &Path) -> u64 {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => {
-            1 + fs::read_dir(path).map(|entries| entries.flatten().map(|entry| removal_count(&entry.path())).sum()).unwrap_or(0)
-        }
-        Ok(_) => 1,
-        Err(_) => 0,
-    }
-}
-
 pub(super) fn set_dir_working_mode_with(path: &Path, metadata: &Stat) -> bool {
     let mode = metadata.mode() & 0o7777;
     if mode & 0o300 != 0o300 {
