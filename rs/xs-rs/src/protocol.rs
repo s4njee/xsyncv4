@@ -396,6 +396,8 @@ pub struct Options {
     pub dir_requested: bool,
     /// `--list-only`: list the sources, every file type, and transfer nothing.
     pub list_only: bool,
+    /// `-C`/`--cvs-exclude`, which a pulling client asks the sender to apply itself.
+    pub cvs_exclude: bool,
     pub relative: bool,
     pub files_from_set: bool,
     pub from0: bool,
@@ -492,6 +494,7 @@ impl Default for Options {
             recursive: false,
             dir_requested: false,
             list_only: false,
+            cvs_exclude: false,
             relative: false,
             files_from_set: false,
             from0: false,

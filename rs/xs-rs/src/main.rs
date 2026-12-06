@@ -905,7 +905,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         control.note_write(true);
     }
     if features & feature::FILTERS != 0 {
-        let cvs = if features & feature::CVS_FILTERS != 0 { Some(cli.options.filters.has_cvs()) } else { None };
+        let cvs = if features & feature::CVS_FILTERS != 0 { Some(cli.options.cvs_exclude) } else { None };
         let config = Config::Filter { cvs, rules: cli.options.filters.to_strings() }.encode();
         if config.payload.len() > 1024 * 1024 {
             eprintln!("xs-rs: filter configuration exceeds 1 MiB");

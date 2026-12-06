@@ -425,6 +425,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 }
                 continue;
             }
+            if name == "cvs-exclude" {
+                cli.options.cvs_exclude = true;
+                continue;
+            }
             if matches!(name, "filter" | "exclude" | "include") {
                 let value = match inline {
                     Some(value) => value,
@@ -633,9 +637,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     'L' => cli.options.copy_links = true,
                     'W' => cli.options.whole_file = true,
                     'I' => cli.options.ignore_times = true,
-                    'C' => {
-                        let _ = cli.options.filters.add_filter(b"-C");
-                    }
+                    'C' => cli.options.cvs_exclude = true,
                     '0' => cli.options.from0 = true,
                     // -s (protect-args) is what xs-rs always does.
                     's' => {}
@@ -722,6 +724,12 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
     // `-A --no-perms` still keeps permissions.
     if cli.options.acls {
         cli.options.perms = true;
+    }
+    // -C: rsync's CVS list and each directory's .cvsignore, after every other rule
+    // (`add_cvs_option`), so an include given anywhere can keep a name.
+    if cli.options.cvs_exclude {
+        let _ = cli.options.filters.add_filter(b":C");
+        let _ = cli.options.filters.add_filter(b"-C");
     }
     if cli.options.files_from_set {
         cli.options.recursive = cli.recursive_setting == 1;

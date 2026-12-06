@@ -269,3 +269,67 @@ fn a_merge_file_filters_in_each_directory() {
     assert!(dest.join("b/keep.txt").exists());
     let _ = fs::remove_dir_all(root);
 }
+
+/// Names present after copying `root/src/` to `root/dst/` with `args`, the remote side (if
+/// any) run by `server`.
+fn cvs_copy(root: &Path, args: &[&str], push: Option<&Path>, pull: Option<&Path>) -> Vec<String> {
+    let _ = fs::remove_dir_all(root.join("dst"));
+    let mut command = Command::new(xs_rs());
+    command.env("XSYNC_CONFIG", "").env("XSYNC_FALLBACK", "0").env("CVSIGNORE", "*.env").arg("-a").args(args);
+    let (src, dst) = (format!("{}/src/", root.display()), format!("{}/dst/", root.display()));
+    match (push, pull) {
+        (Some(server), _) => {
+            command.arg("-e").arg(fakessh()).arg(format!("--rsync-path={}", server.display())).arg(src).arg(format!("fake:{dst}"))
+        }
+        (_, Some(server)) => {
+            command.arg("-e").arg(fakessh()).arg(format!("--rsync-path={}", server.display())).arg(format!("fake:{src}")).arg(dst)
+        }
+        _ => command.arg(src).arg(dst),
+    };
+    run(command);
+    let mut names = Vec::new();
+    let mut stack = vec![root.join("dst")];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            names.push(path.strip_prefix(root.join("dst")).unwrap().display().to_string());
+            if path.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
+#[test]
+fn cvs_exclude_skips_rsyncs_list_and_each_cvsignore_in_every_direction() {
+    let root = temp_root("cvs");
+    for dir in ["src/sub/.git", "src/keep"] {
+        fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    for name in
+        ["a.o", "b.c", "core", "x~", "#y", "secret.env", "sub/c.bak", "sub/d.txt", "sub/.git/HEAD", "keep/e.txt", "keep/skipme"]
+    {
+        fs::write(root.join("src").join(name), b"x").unwrap();
+    }
+    fs::write(root.join("src/keep/.cvsignore"), b"skipme other\n").unwrap();
+    let mut cases: Vec<(Option<PathBuf>, Option<PathBuf>)> = vec![(None, None)];
+    for server in std::iter::once(PathBuf::from(xs_rs())).chain(xs_bin()) {
+        cases.push((Some(server.clone()), None));
+        cases.push((None, Some(server)));
+    }
+    for (push, pull) in cases {
+        let label = format!("{push:?} {pull:?}");
+        // The built-in list, $CVSIGNORE and keep/.cvsignore.
+        let expected = ["b.c", "keep", "keep/.cvsignore", "keep/e.txt", "sub", "sub/d.txt"];
+        assert_eq!(cvs_copy(&root, &["-C"], push.as_deref(), pull.as_deref()), expected, "{label}");
+        // -C goes after every other rule, so an include given anywhere keeps a name.
+        let kept = cvs_copy(&root, &["-C", "--include=*.o"], push.as_deref(), pull.as_deref());
+        assert!(kept.contains(&"a.o".to_string()) && !kept.contains(&"core".to_string()), "{label}: {kept:?}");
+        // A bare -C rule has no per-directory part.
+        let rule = cvs_copy(&root, &["--filter=-C"], push.as_deref(), pull.as_deref());
+        assert!(rule.contains(&"keep/skipme".to_string()) && !rule.contains(&"a.o".to_string()), "{label}: {rule:?}");
+    }
+    let _ = fs::remove_dir_all(&root);
+}

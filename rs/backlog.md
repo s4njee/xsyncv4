@@ -338,7 +338,13 @@ line has an option it does not support; xs-rs does not (see P1-1).
 **Options:**
 - `-m`/`--prune-empty-dirs`.
 - `--exclude-from`/`--include-from`, which honour `--from0`.
-- `-F`/`-FF`, `--cvs-exclude` (long form).
+- `-F`/`-FF`.
+- `-C`/`--cvs-exclude`: done (2026-12-06). `-C` had never worked: every copy with it failed with "malformed
+  filter configuration" (the CVS byte went out without the merge-filter feature it needs), and the rule
+  carried no patterns. It now holds rsync's built-in list (perishable), `~/.cvsignore` and `$CVSIGNORE`,
+  adds each directory's `.cvsignore`, goes after every other rule, and is asked of a sending server with the
+  CVS byte, as the C++ engine does. Matches rsync in 42 local, push and pull cases with either engine,
+  `--delete` and `--delete-excluded` included (`tests/filters.rs`).
 - `--max-size`/`--min-size` with rsync's units.
 - `--files-from` from a remote file (`host:list`).
 
@@ -405,6 +411,10 @@ own version, so a 0.1.0 build installs the old 0.1.0 release on a host of anothe
 This is a prerequisite for P1-5.
 
 **Reference:** the C++ release presets (`docs/reference.md`, "Release binaries").
+
+**Left:** `cargo fmt --manifest-path rs/Cargo.toml --check`, as CI runs it, checks only `rs/src/lib.rs`
+(the root package), never the `xs-rs` and `xs-wire` members; `cargo fmt --all` run in `rs/` would reformat
+54 files. Format the workspace once, in a commit of its own, and make CI check `--all`.
 
 ### P1-15 Personal defaults. **S–M**
 **Spec:**

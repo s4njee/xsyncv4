@@ -252,8 +252,14 @@ pub(crate) fn read_configuration<R: Read, W: Write>(
                 .add_filter(rule)
                 .map_err(|error| (2, format!("protocol error: bad configured filter: {error}")))?;
         }
+        // The client's -C (`add_cvs_option`): a C++ client leaves its rules out of the list.
         if cvs == Some(true) && role == b'S' {
-            let _ = options.filters.add_filter(b"-C");
+            if !options.filters.has_cvs_merge() {
+                let _ = options.filters.add_filter(b":C");
+            }
+            if !options.filters.has_cvs() {
+                let _ = options.filters.add_filter(b"-C");
+            }
         }
     }
     if features & feature::DELETE_AFTER != 0 {

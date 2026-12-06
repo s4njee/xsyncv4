@@ -1,6 +1,7 @@
 //! rsync filter rules as `src/filter.cpp` implements them.
 
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// How a rule's pattern is matched, as `add_rule` classifies it in filter.cpp (rsync's
@@ -312,6 +313,11 @@ impl FilterList {
         self.rules.iter().any(|r| r.merge)
     }
 
+    /// A per-directory `.cvsignore` merge (`:C`).
+    pub fn has_cvs_merge(&self) -> bool {
+        self.rules.iter().any(|r| r.merge && r.modifiers.contains(&b'C'))
+    }
+
     pub fn has_cvs(&self) -> bool {
         self.rules.iter().any(|r| r.cvs)
     }
@@ -405,7 +411,7 @@ impl FilterList {
         let mut rule = self.base_rule(pat, ch, matches!(ch, b'+' | b'S' | b'R'), negate, sides, &modifiers);
         if cvs && !merge {
             rule.cvs = true;
-            rule.merged = Some(Box::new(FilterList::default()));
+            rule.merged = Some(Box::new(self.cvs_list(&rule)));
         } else if merge {
             if ch == b'.' {
                 return Ok(());
@@ -626,7 +632,38 @@ impl FilterList {
         result
     }
 
+    /// What a `-C` rule excludes (`load_cvs`): rsync's built-in list, which `--delete` may
+    /// remove when it empties a directory, then `~/.cvsignore` and `$CVSIGNORE`.
+    fn cvs_list(&self, marker: &Rule) -> FilterList {
+        const BUILT_IN: &[u8] = b"RCS SCCS CVS CVS.adm RCSLOG cvslog.* tags TAGS .make.state .nse_depinfo *~ #* .#* ,* _$* \
+            *$ *.old *.bak *.BAK *.orig *.rej .del-* *.a *.olb *.o *.obj *.so *.exe *.Z *.elc *.ln core .svn/ .git/ .hg/ .bzr/";
+        let mut list = FilterList { rules: Vec::new(), from0: self.from0 };
+        let mut defaults = marker.clone();
+        defaults.modifiers.push(b'C');
+        list.load_merge(BUILT_IN, &defaults, true);
+        for rule in &mut list.rules {
+            rule.modifiers.push(b'p');
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            if let Ok(content) = fs::read(Path::new(&home).join(".cvsignore")) {
+                list.load_merge(&content, &defaults, true);
+            }
+        }
+        if let Some(value) = std::env::var_os("CVSIGNORE") {
+            list.load_merge(value.as_bytes(), &defaults, true);
+        }
+        list
+    }
+
+    /// Rules from a merge file's `content`: one per line, or with `C` (a `.cvsignore`) or
+    /// `w`, one per whitespace-separated word.
     fn load_merge(&mut self, content: &[u8], defaults: &Rule, no_prefix: bool) {
+        if defaults.modifiers.iter().any(|m| matches!(m, b'C' | b'w')) && !self.from0 {
+            for word in content.split(|b| b.is_ascii_whitespace()).filter(|word| !word.is_empty()) {
+                self.load_line(word, defaults, no_prefix, false);
+            }
+            return;
+        }
         let from0 = self.from0;
         let mut rest = content;
         loop {
@@ -637,22 +674,29 @@ impl FilterList {
             };
             let line = &rest[..end.unwrap_or(rest.len())];
             let line = &line[..line.iter().position(|&b| b == 0).unwrap_or(line.len())];
-            if !line.is_empty() && !matches!(line[0], b'#' | b';') {
-                let before = self.rules.len();
-                if no_prefix {
-                    self.add_rule(line, defaults.include || defaults.modifiers.contains(&b'+'), defaults.negate);
-                } else {
-                    let _ = self.add_filter(line);
-                }
-                for rule in &mut self.rules[before..] {
-                    rule.sides |= defaults.sides;
-                    rule.negate |= defaults.negate;
-                }
-            }
+            self.load_line(line, defaults, no_prefix, true);
             match end {
                 Some(at) => rest = &rest[at + 1..],
                 None => break,
             }
+        }
+    }
+
+    /// One rule; `comments` when a line starting with `#` or `;` is a comment (words never
+    /// are: `#*` is in the CVS list).
+    fn load_line(&mut self, line: &[u8], defaults: &Rule, no_prefix: bool, comments: bool) {
+        if line.is_empty() || (comments && matches!(line[0], b'#' | b';')) {
+            return;
+        }
+        let before = self.rules.len();
+        if no_prefix {
+            self.add_rule(line, defaults.include || defaults.modifiers.contains(&b'+'), defaults.negate);
+        } else {
+            let _ = self.add_filter(line);
+        }
+        for rule in &mut self.rules[before..] {
+            rule.sides |= defaults.sides;
+            rule.negate |= defaults.negate;
         }
     }
 }
@@ -671,6 +715,24 @@ mod tests {
 
     fn excluded(rules: &[&str], path: &str, is_dir: bool) -> bool {
         list(rules).excluded(path.as_bytes(), is_dir)
+    }
+
+    #[test]
+    fn a_cvs_rule_carries_rsyncs_list_as_words() {
+        let rules = ["-C"];
+        for path in ["a.o", "sub/core", "#x", "x~", "lib.so", "notes.orig"] {
+            assert!(excluded(&rules, path, false), "{path}");
+        }
+        assert!(excluded(&rules, ".git", true) && !excluded(&rules, ".git", false));
+        for path in ["a.c", "cores", "README"] {
+            assert!(!excluded(&rules, path, false), "{path}");
+        }
+        // A .cvsignore holds words, several to a line, and `#` starts no comment there.
+        let merge = list(&[":C"]);
+        let mut local = FilterList::default();
+        local.load_merge(b"one two\n#three\n", &merge.rules[0], true);
+        assert_eq!(local.rules.len(), 3);
+        assert!(local.excluded(b"two", false) && local.excluded(b"#three", false));
     }
 
     #[test]
