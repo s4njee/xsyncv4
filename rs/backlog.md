@@ -33,10 +33,13 @@ python3 tests/difftest.py --rsync "$(command -v rsync)" --xsync rs/target/releas
 | binary | difftest (rsync 3.5.2) |
 |---|---|
 | C++ `xs` (deprecated) | **228 / 228** |
-| `xs-rs` | **97 / 228** |
+| `xs-rs` | **118 / 228** (97 before P0) |
 
-Of xs-rs's 131 failures, 79 are options it refuses (mostly `--delete` and its variants), and **52 are wrong
-behaviour in features it claims to have**. The second group is why P0 exists.
+Before P0, of xs-rs's 131 failures, 79 were options it refuses (mostly `--delete` and its variants), and **52
+were wrong behaviour in features it claims to have**. P0 (done 2026-12-06) fixed that second group; of the 110
+failures left, all but a handful are options xs-rs refuses with exit 1 or 4. The rest are tracked in P1:
+`no_r_dir_skipped` and `no_r_files_and_dir` (P1-7), the error codes of P1-7, and `dirs_no_recursion_no_slash`
+(a directory's mtime under `-d` without `-r`; see P0-4).
 
 ## How to read this
 
@@ -62,7 +65,9 @@ behaviour in features it claims to have**. The second group is why P0 exists.
 A daily driver can lack features; it cannot lie. Everything here either loses data, skips data without saying
 so, or exits 0 after a failure. Fix these before adding anything.
 
-### P0-1 Unreadable and vanished sources exit 0. **S–M**, confirmed
+### P0-1 Unreadable and vanished sources exit 0. Done
+Done on 2026-12-06 (22be2008).
+
 **Problem:**
 - A source file xs-rs cannot open is skipped with no message and **exit 0**, locally and on push
   (`chmod 000 src/sub/g; xs-rs -a src/ dst/`).
@@ -76,7 +81,9 @@ so, or exits 0 after a failure. Fix these before adding anything.
 
 **Reference:** `src/remote.cpp` send path, `err_line(RERR_PARTIAL, …)`.
 
-### P0-2 Short flags accepted and ignored: `-u -c -x -S -m -O -J`. **S** (stopgap), confirmed
+### P0-2 Short flags accepted and ignored: `-u -c -x -S -m -O -J`. Done
+Done on 2026-12-06 (6025b6f2).
+
 **Problem:** `cli.rs` maps `'u' | 'c' | 'x' | 'O' | 'J' | 's' | 'S' | 'm' => {}`, so each of these flags does
 nothing:
 - `-u` **overwrote a newer destination file** (`update_newer_kept`).
@@ -91,7 +98,9 @@ nothing:
 - `-h` (display only) and `-s` (protect-args, which xs-rs always does) may stay accepted. Make `-h` choose
   the size units once P1-4 prints sizes.
 
-### P0-3 An xs-rs server ignores HELLO options it does not implement. **M**, confirmed
+### P0-3 An xs-rs server ignores HELLO options it does not implement. Done
+Done on 2026-12-06 (42fb969c).
+
 **Problem:** with a C++ client and an xs-rs server:
 - `xs -au` overwrote the newer file.
 - `xs -a --delete` deleted nothing and exited 0.
@@ -107,7 +116,9 @@ nothing:
 - Each option leaves the list as it is implemented.
 - An interop test sends each option from a C++ client.
 
-### P0-4 Without `-p`, new files get mode 0600. **S–M**, confirmed
+### P0-4 Without `-p`, new files get mode 0600. Done
+Done on 2026-12-06 (d6a8f2f7).
+
 **Problem:**
 - `xs-rs -r`, `-rt`, `-rlt`, `-d` and `-a --no-perms` create every new file 0600, so `exec.sh` loses its
   execute bit.
@@ -119,9 +130,14 @@ nothing:
 
 **Done when:** those cases pass.
 
+**Left:** `dirs_no_recursion_no_slash` (`xs-rs -dt src dst/`) now gets its modes right but not `dst/src`'s mtime,
+which is left at the time of the copy.
+
 **Reference:** `src/fs.cpp`, the `final_mode` computation (rsync's `dest_mode()`).
 
-### P0-5 Filters match the wrong files. **M**, confirmed
+### P0-5 Filters match the wrong files. Done
+Done on 2026-12-06 (27621fc7).
+
 **Problem:** filters are listed as supported, but the matcher is wrong in at least four ways:
 - **Anchoring:** `--exclude=/foo` also drops `sub/foo` and `sub/deep/foo` (`exclude_anchored`,
   `exclude_anchored_no_slash_src`).
@@ -138,13 +154,17 @@ nothing:
 
 **Reference:** `src/filter.cpp`.
 
-### P0-6 Overlapping sources lose files. **S–M**, confirmed
+### P0-6 Overlapping sources lose files. Done
+Done on 2026-12-06 (bc538513).
+
 **Problem:** `xs-rs -a src1/ src2/ dst/` drops `dst/sub/y.txt` when both sources have `sub/`
 (`multiple_sources_overlap`). rsync merges the directories.
 
 **Done when:** that case passes.
 
-### P0-7 Ctrl-C leaves a full-size temp file. **S**, confirmed
+### P0-7 Ctrl-C leaves a full-size temp file. Done
+Done on 2026-12-06 (a2f002bd).
+
 **Problem:**
 - Interrupting a 1.5 GB copy left `.big.aUzAaa` (568 MB) in the destination.
 - rsync removes its temp file on SIGINT, SIGTERM and SIGHUP; without `--partial`, so should xs-rs.
@@ -154,7 +174,11 @@ nothing:
 - A signal handler marks the transfer as stopping; workers abandon their temp files and the client exits
   **20** (rsync's code for a signal).
 - An interrupted remote transfer cleans up on the server too, when the connection drops.
-- Leftover `.name.XXXXXX` temp files from a crash are removed when the same name is next written.
+- ~~Leftover `.name.XXXXXX` temp files from a crash are removed when the same name is next written.~~ Not
+  done, on purpose: neither rsync nor the C++ engine does it, and removing files by that pattern could delete a
+  concurrent run's live temp file. A temp file survives only a SIGKILL or crash of the receiving process
+  itself (a killed client's server cleans up when the connection drops); `--delete` (P1-1) removes it as
+  extraneous, as rsync's does.
 
 ### P0-8 Dry-run push needs a receiver xs-rs. Done
 Done on 2026-12-06 (86731513). Listed here so P0-3 does not undo it: a pushing `-n` still requires the
@@ -409,8 +433,9 @@ Each of these should give a clear refusal that suggests rsync:
 
 ## Suggested order
 
-1. **P0-1, P0-2, P0-3, P0-7** (about a week): stop lying. After this, xs-rs is safe to use for what it supports.
-2. **P0-4, P0-5, P0-6**: what it supports now works. The difftest score should be about 150/228.
+1. **P0-1, P0-2, P0-3, P0-7** (about a week; done 2026-12-06): stop lying. After this, xs-rs is safe to use for what it supports.
+2. **P0-4, P0-5, P0-6**: what it supports now works. Done: the difftest score went from 97 to 118/228. The
+   estimate of about 150 was high, because most remaining cases use `--delete`.
 3. **P1-14, P1-5, P1-6**: xs-rs gets onto (or around) every remote.
 4. **P1-1, P1-2, P1-3, P1-4**: `-axhP`, `-az --delete` and `--info=progress2` all work. This is the
    `alias rsync=xs-rs` milestone.
