@@ -133,6 +133,8 @@ struct WalkTask {
     pidx: u32,
     rel: Vec<u8>,
     path: PathBuf,
+    /// Same-named directories from later sources, listed and merged with this one.
+    also: Vec<PathBuf>,
     attrs: Attrs,
     flags: u8,
     /// The root's entries, listed already; any other directory is listed by its walker.
@@ -240,7 +242,7 @@ impl Sending<'_> {
 /// can only go out after it.
 fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     let (opts, features, selection) = (s.opts, s.features, s.selection);
-    let WalkTask { parent_plus1, pidx, rel, path, attrs, flags, entries, filters } = task;
+    let WalkTask { parent_plus1, pidx, rel, path, also, attrs, flags, entries, filters } = task;
     let (entries, filters) = match (entries, selection) {
         (Some(entries), _) => (entries, filters),
         (None, Some(selection)) => (
@@ -249,10 +251,14 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         ),
         (None, None) => {
             let own = Arc::new(filters.in_directory(&path, false));
-            let entries = scan::scan_dir_filtered(&path, opts, &own, &rel).unwrap_or_else(|error| {
-                crate::errors::opendir_failed(&path, &error);
-                Vec::new()
-            });
+            let mut entries = Vec::new();
+            for dir in std::iter::once(&path).chain(&also) {
+                match scan::scan_dir_filtered(dir, opts, &own, &rel) {
+                    Ok(listed) => entries.extend(listed),
+                    Err(error) => crate::errors::opendir_failed(dir, &error),
+                }
+            }
+            let entries = if also.is_empty() { entries } else { scan::merge_sources(entries) };
             (entries, own)
         }
     };
@@ -274,11 +280,11 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         entry.meta.attrs.xattrs = xattr::source_xattrs(&entry.path, entry.meta.kind, &filters, opts);
         entry.meta.attrs.acls = acls::source_acls(&entry.path, entry.meta.kind, opts);
     }
-    let child_specs: Vec<(usize, PathBuf, Attrs)> = entries
+    let child_specs: Vec<(usize, PathBuf, Vec<PathBuf>, Attrs)> = entries
         .iter()
         .enumerate()
         .filter(|(_, e)| e.meta.kind == T_DIR)
-        .map(|(index, e)| (index, e.path.clone(), e.meta.attrs.clone()))
+        .map(|(index, e)| (index, e.path.clone(), e.also.clone(), e.meta.attrs.clone()))
         .collect();
     let mut body = Encoder::new();
     body.str(rel);
@@ -349,11 +355,12 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     if opts.recursive || selection.is_some() {
         let children = child_specs
             .into_iter()
-            .map(|(index, child_path, child_attrs)| WalkTask {
+            .map(|(index, child_path, child_also, child_attrs)| WalkTask {
                 parent_plus1: id + 1,
                 pidx: index as u32,
                 rel: scan::join_rel(rel, &sent.dest_entries[index].meta.name),
                 path: child_path,
+                also: child_also,
                 attrs: child_attrs,
                 flags: protocol::DF_ATTRS,
                 entries: None,
@@ -952,6 +959,7 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         pidx: 0,
         rel: Vec::new(),
         path: root.base.clone(),
+        also: Vec::new(),
         attrs,
         flags,
         entries: Some(root.entries),

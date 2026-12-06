@@ -16,6 +16,9 @@ use crate::protocol::{self, Attrs, EntryMeta, Options, T_BLK, T_CHR, T_DIR, T_FI
 pub struct SourceEntry {
     pub meta: EntryMeta,
     pub path: PathBuf,
+    /// Same-named directories from later source arguments, merged into this one as rsync
+    /// merges them: their entries are listed with this directory's, the first one winning.
+    pub also: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -112,7 +115,7 @@ fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata) -> io::Result<Source
         filter_source: path.as_os_str().as_bytes().to_vec(),
         selected: false,
     };
-    Ok(SourceEntry { meta, path: path.to_path_buf() })
+    Ok(SourceEntry { meta, path: path.to_path_buf(), also: Vec::new() })
 }
 
 /// macOS: list with getattrlistbulk, as `list_dir_fd` does, and take a regular file straight
@@ -164,7 +167,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                     filter_source: source,
                     selected: false,
                 };
-                SourceEntry { meta, path: child }
+                SourceEntry { meta, path: child, also: Vec::new() }
             }
             _ => match entry_for(&child, item.name, opts) {
                 Ok(entry) => entry,
@@ -268,10 +271,27 @@ pub fn build_root(sources: &[OsString], opts: &Options) -> io::Result<SourceRoot
             entries.push(entry_for(&path, name, opts)?);
         }
     }
-    entries.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
-    entries.dedup_by(|a, b| a.meta.name == b.meta.name);
+    let entries = merge_sources(entries);
     let single = sources.len() == 1 && !all_slash && entries.len() == 1 && entries[0].meta.kind != T_DIR;
     Ok(SourceRoot { attrs, entries, base, single, selection: None })
+}
+
+/// Sort entries listed from several source directories by name and drop duplicates: the
+/// first wins (`build_root`), except that a directory met again collects the later path.
+pub fn merge_sources(mut entries: Vec<SourceEntry>) -> Vec<SourceEntry> {
+    entries.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+    let mut merged: Vec<SourceEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        if let Some(first) = merged.last_mut().filter(|first| first.meta.name == entry.meta.name) {
+            if first.meta.kind == T_DIR && entry.meta.kind == T_DIR {
+                first.also.push(entry.path);
+                first.also.extend(entry.also);
+            }
+            continue;
+        }
+        merged.push(entry);
+    }
+    merged
 }
 
 pub(crate) fn clean_list_name(text: &[u8]) -> Vec<u8> {
@@ -480,6 +500,7 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
                     selected: true,
                 },
                 path: physical.clone(),
+                also: Vec::new(),
             };
             insert_entry(&mut selection, &logical, implied);
             logical = join_rel(&logical, &name);
