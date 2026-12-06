@@ -140,6 +140,13 @@ jobs:
               echo "Release $RELEASE_TAG is already published with all expected assets."
             fi
           else
+            read -r type object < <(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$RELEASE_TAG" --jq '"\(.object.type) \(.object.sha)"')
+            notes="$RUNNER_TEMP/xs-rs-release-notes.md"
+            if [[ "$type" == tag ]]; then
+              gh api "repos/$GITHUB_REPOSITORY/git/tags/$object" --jq .message > "$notes"
+            else
+              gh api "repos/$GITHUB_REPOSITORY/git/commits/$object" --jq .message > "$notes"
+            fi
             gh release create "$RELEASE_TAG" "${bins[@]}" SHA256SUMS --repo "$GITHUB_REPOSITORY" \
-              --verify-tag --title "xs-rs ${RELEASE_TAG#v}" --notes-from-tag
+              --verify-tag --title "xs-rs ${RELEASE_TAG#v}" --notes-file "$notes"
           fi
