@@ -93,7 +93,9 @@ jobs:
           ASSET: ${{ matrix.asset }}
         run: |
           binary="$PWD/release-assets/$ASSET"
-          [[ "$("$binary" --version)" == "xs-rs ${RELEASE_TAG#v} (protocol 4)" ]]
+          version=$("$binary" --version)
+          echo "$version"
+          [[ "$version" == "xs-rs ${RELEASE_TAG#v} (protocol 4, git "* && "$version" != *unknown* && "$version" != *-dirty* ]]
           scratch=$(mktemp -d)
           trap 'rm -rf "$scratch"' EXIT
           mkdir -p "$scratch/source/dir"

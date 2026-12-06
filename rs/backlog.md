@@ -258,7 +258,13 @@ In priority order. Sizes assume the C++ reference is ported, not redesigned.
 
 **Done when:** progress output is right on a TTY and absent when piped, unless asked for.
 
-### P1-5 Remote program and installation. **M**
+### P1-5 Remote program and installation. Done
+Done on 2026-12-06. The lookup and `--install HOST [--force]` are in `rs/xs-rs/src/remote.rs`, tested in
+`tests/reach.rs`. `--install` takes the binary from a release directory, else the running binary when it is
+a static build for the host's platform, else the GitHub release of the same version (checked against
+`SHA256SUMS`; a mismatch stops the install). The remote runs the upload before renaming it into place.
+**Not yet checked against a real Raspberry Pi**, only against a fake host reporting `aarch64`.
+
 **Problem:**
 - With no `--rsync-path`, xs-rs starts `xs` on the remote, which is the deprecated C++ binary, or nothing.
 - There is no `--install` and no fallback.
@@ -275,7 +281,11 @@ In priority order. Sizes assume the C++ reference is ported, not redesigned.
 - `xs-rs -a dir/ pi:backup/` works against a Raspberry Pi after one `xs-rs --install pi`.
 - The remote-not-found error says how to install.
 
-### P1-6 rsync fallback. **M**, confirmed missing
+### P1-6 rsync fallback. Done
+Done on 2026-12-06 (`rs/xs-rs/src/fallback.rs`). It is also off when `--rsync-path` is given: the user named
+the remote program, and rsync would run that same program. The C++ engine also falls back when the command
+line has an option it does not support; xs-rs does not (see P1-1).
+
 **Problem:** a remote without xs-rs or xs fails with `/bin/sh: …: No such file or directory`, exit 127.
 
 **Spec:**
@@ -365,7 +375,13 @@ are made inside it and is not restored afterwards.
 
 **Reference:** `src/link_dest.cpp`.
 
-### P1-14 Releases and packaging. **M**
+### P1-14 Releases and packaging. Done
+Done on 2026-12-06. The release workflow (`.github/workflows/xs-rs-release.yml`) and 0.1.0 already existed;
+`--version` now names the git commit (`-dirty` for edited Rust sources, `XS_RS_GIT_HASH` for a tree without
+git), the workflow checks it, and the README documents `cargo install --path rs/xs-rs`. The next release
+tag is what puts the P0 fixes and this into a downloadable binary: `--install` fetches the release of its
+own version, so a 0.1.0 build installs the old 0.1.0 release on a host of another platform.
+
 **Deliverables:**
 - Static musl binaries for Linux x86-64 and arm64 (Raspberry Pi), and a macOS universal binary.
 - A tagged GitHub release with SHA-256 sums, built by CI.
@@ -436,7 +452,7 @@ Each of these should give a clear refusal that suggests rsync:
 1. **P0-1, P0-2, P0-3, P0-7** (about a week; done 2026-12-06): stop lying. After this, xs-rs is safe to use for what it supports.
 2. **P0-4, P0-5, P0-6**: what it supports now works. Done: the difftest score went from 97 to 118/228. The
    estimate of about 150 was high, because most remaining cases use `--delete`.
-3. **P1-14, P1-5, P1-6**: xs-rs gets onto (or around) every remote.
+3. **P1-14, P1-5, P1-6** (done 2026-12-06): xs-rs gets onto (or around) every remote.
 4. **P1-1, P1-2, P1-3, P1-4**: `-axhP`, `-az --delete` and `--info=progress2` all work. This is the
    `alias rsync=xs-rs` milestone.
 5. The rest of P1, which should bring difftest to 228/228; then P2 as needed.

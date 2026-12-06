@@ -97,8 +97,14 @@ chmod +x xs-rs-linux-amd64 && mv xs-rs-linux-amd64 ~/.local/bin/xs-rs
 xs-rs -a ~/Projects/ /mnt/backup/Projects/
 ```
 
-For transfers to another machine, that machine needs the binary too; see
-[Remote hosts](#remote-hosts).
+For transfers to another machine, put xs-rs there too. One command does it, for Linux x86-64,
+Linux ARM64 (a Raspberry Pi) or macOS:
+
+```bash
+xs-rs --install user@host
+```
+
+Without xs-rs on the other end, a transfer falls back to rsync. See [Remote hosts](#remote-hosts).
 
 ## Installation
 
@@ -130,26 +136,47 @@ brew install zstd xxhash
 ```
 
 ```bash
-cargo build --release --manifest-path rs/Cargo.toml
+cargo install --path rs/xs-rs
 ```
 
-The binary is `rs/target/release/xs-rs`. For a fully static release binary linked against the
+That puts `xs-rs` in `~/.cargo/bin`. `cargo build --release --manifest-path rs/Cargo.toml` builds it
+at `rs/target/release/xs-rs` instead. `xs-rs --version` names the git commit it was built from. For a fully static release binary linked against the
 project's pinned zstd and xxHash, use `rs/scripts/build-release.sh <target-triple> <output>`
 (for example `x86_64-unknown-linux-musl`).
 
 ### Remote hosts
 
-A remote transfer starts the other side as `<ssh> host xs --server`. Put the binary on the remote
-host under the name `xs`, in a directory on the `PATH` that non-interactive SSH sessions see, or
-point at it explicitly:
+`xs-rs --install user@host` asks the host for its OS and CPU, and installs the matching release
+binary at `~/.local/bin/xs-rs`. The binary is taken from:
+
+1. `$XSYNC_RELEASE_DIR`, or a release file beside the local binary;
+2. the local binary itself, when it is a static build for the same platform;
+3. the GitHub release of the same version, checked against its `SHA256SUMS`.
+
+The remote checks that the upload runs before renaming it into place, so a failed or interrupted
+install leaves the old binary alone. A newer or unrecognised version already there is kept unless
+you add `--force`.
+
+A transfer starts the other side as `<ssh> host … --server`, and looks for the remote program in
+this order:
+
+1. `xs-rs` on the remote `PATH`;
+2. `~/.local/bin/xs-rs`;
+3. the program `$XSYNC_REMOTE_PATH` names (from the local environment, else the remote's; `~/` is
+   allowed);
+4. the C++ `xs`, on the `PATH` or in `~/.local/bin`.
+
+`--rsync-path=PROG` names the remote program and skips the lookup:
 
 ```bash
-scp xs-rs user@host:.local/bin/xs
+xs-rs -az --rsync-path=/opt/xs-rs/bin/xs-rs src/ user@host:/backup/
 ```
 
-```bash
-xs-rs -az --rsync-path=/home/user/.local/bin/xs-rs src/ user@host:/backup/
-```
+If none of them is there, xs-rs prints one line saying so and runs the same command with the local
+`rsync` instead, without the options only xs-rs has (`-j`, `--no-atomic` and the like). The
+rsync on the remote does the rest. `--no-fallback`, or `XSYNC_FALLBACK=0`, makes this an error (exit
+127) that says how to install xs-rs. An explicit `--rsync-path` never falls back. Neither does a
+remote xs-rs that runs but refuses the transfer.
 
 The remote shell comes from `-e`, then `$XSYNC_RSH`, then `$RSYNC_RSH`, then `ssh`. xs-rs speaks
 wire protocol v4 and interoperates with the C++ `xs` in both directions, so either can sit on the
@@ -191,6 +218,8 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
 | `-v`, `-i`, `-q`, `--out-format`, `-8` | output |
 | `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
+| `--install HOST`, `--force` | install this version on a host (`--force` replaces a newer one) |
+| `--no-fallback` | fail, rather than run rsync, when the remote has no xs-rs |
 
 Options xs-rs doesn't implement are refused with an error before anything is written. They aren't
 silently ignored, with the exceptions listed below.
@@ -212,7 +241,6 @@ yet have:
   modification time.
 - **A progress display.** xs-rs prints only `-v`/`-i` output; there is no live progress bar and no
   `--progress=json`.
-- **rsync fallback.** If the remote has no `xs`, the transfer fails instead of handing off to rsync.
 - **Other C++-only features:** `--link-dest`, `--chmod`, `--max-size`/`--min-size`,
   `--modify-window`, `--log-file`, listing mode, copy-on-write clones, disk-image writing, HTTP
   downloads and archive packing.

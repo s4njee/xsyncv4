@@ -22,6 +22,12 @@ pub struct Cli {
     pub verbose: i64,
     pub help: bool,
     pub version: bool,
+    /// `--install HOST`: put this version on HOST instead of transferring.
+    pub install: Option<OsString>,
+    /// `--force`, which only `--install` accepts so far.
+    pub force: bool,
+    /// `--fallback` / `--no-fallback`; unset leaves it to `$XSYNC_FALLBACK`.
+    pub fallback: Option<bool>,
     recursive_setting: i8,
     relative_explicit: bool,
     dirs_explicit: bool,
@@ -94,8 +100,9 @@ impl Cli {
             "local-peer" => self.options.local_peer = on,
             // Accepted no-ops that C++ also accepts: their behaviour is intrinsic
             // to this engine, so there is nothing to switch off.
+            "fallback" => self.fallback = Some(on),
             "protect-args" | "secluded-args" | "blocking-io" | "open-noatime" | "motd"
-            | "clone" | "atomic" | "fallback" | "stats" | "human-readable" => {}
+            | "clone" | "atomic" | "stats" | "human-readable" => {}
             _ => {}
         }
     }
@@ -361,6 +368,18 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 result?;
                 continue;
             }
+            if name == "install" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--install needs a host".to_string())?,
+                };
+                cli.install = Some(value);
+                continue;
+            }
+            if name == "force" {
+                cli.force = true;
+                continue;
+            }
             if name == "files-from" {
                 let value = match inline {
                     Some(value) => value,
@@ -374,8 +393,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
             // refused rather than silently doing something else.
             if matches!(
                 name,
-                "install"
-                    | "max-delete"
+                "max-delete"
                     | "max-size"
                     | "min-size"
                     | "modify-window"
@@ -576,6 +594,12 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
         if !cli.dirs_explicit {
             cli.options.dir_requested = true;
         }
+    }
+    if cli.force && cli.install.is_none() {
+        return Err("--force is not supported by xs-rs yet, except with --install".into());
+    }
+    if cli.install.is_some() && !cli.paths.is_empty() {
+        return Err("--install takes a host and no paths".into());
     }
     cli.options.configure_output();
     Ok(cli)

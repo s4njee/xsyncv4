@@ -8,6 +8,7 @@ mod compression;
 mod config;
 mod delta;
 mod errors;
+mod fallback;
 mod ffi;
 mod filter;
 mod idmap;
@@ -16,6 +17,7 @@ mod parallel;
 mod protocol;
 mod resume;
 mod scan;
+mod remote;
 mod signals;
 mod transfer;
 mod xattr;
@@ -449,25 +451,14 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let rsh = cli
-        .rsh
-        .clone()
-        .or_else(|| std::env::var_os("XSYNC_RSH"))
-        .or_else(|| std::env::var_os("RSYNC_RSH"))
-        .unwrap_or_else(|| OsString::from("ssh"));
-    let words = cli::split_words(&rsh);
-    if words.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty remote shell command"));
-    }
-    let mut command = Command::new(&words[0]);
-    command.args(&words[1..]);
-    command.arg(OsStr::from_bytes(host));
+    let mut command = remote::shell_command(cli, host)?;
     match &cli.rsync_path {
         Some(program) => {
             command.arg(program);
         }
         None => {
-            command.arg("xs");
+            let lookup = remote::lookup_command(std::env::var_os("XSYNC_REMOTE_PATH").as_deref());
+            command.arg(OsString::from_vec(lookup));
         }
     }
     command.arg("--server");
@@ -486,6 +477,17 @@ fn load_files_from(cli: &mut cli::Cli) -> io::Result<Vec<u8>> {
     } else {
         std::fs::read(path)
     }
+}
+
+/// No server program on the remote: fall back to rsync, or say how to install one.
+fn remote_missing(cli: &cli::Cli, host: &[u8], files_content: &[u8]) -> i32 {
+    let host = String::from_utf8_lossy(host);
+    let reason = match &cli.rsync_path {
+        Some(program) => format!("the remote program {} was not found on {host}", program.to_string_lossy()),
+        None => format!("xs-rs is not installed on {host} (install it with: xs-rs --install {host})"),
+    };
+    let stdin = (cli.files_from.as_deref() == Some(OsStr::new("-"))).then_some(files_content);
+    fallback::run_rsync(cli, &reason, remote::NOT_FOUND, stdin)
 }
 
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
@@ -530,13 +532,22 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let stdout = StoppableInput { inner: child.stdout.take().unwrap(), control: control.clone() };
     let mut input = ActivityReader::new(BufReader::with_capacity(256 << 10, stdout), control.clone());
     let mut output = BufWriter::new(child.stdin.take().unwrap());
-    xs_wire::write_frame(&mut output, frame_type::HELLO, &hello)?;
-    output.flush()?;
+    if let Err(error) = xs_wire::write_frame(&mut output, frame_type::HELLO, &hello).and_then(|()| output.flush()) {
+        let status = child.wait()?;
+        if !local && status.code() == Some(remote::NOT_FOUND) {
+            return Ok(remote_missing(cli, &host, &files_content));
+        }
+        return Err(error);
+    }
     control.note_write(true);
 
     let reply: Frame = loop {
         let Some(frame) = protocol::read_checked(&mut input, false, 0)? else {
             let status = child.wait()?;
+            // Nothing answered: a remote shell's 127 means there was no program to run.
+            if !local && status.code() == Some(remote::NOT_FOUND) {
+                return Ok(remote_missing(cli, &host, &files_content));
+            }
             return Ok(status.code().unwrap_or(12));
         };
         match frame.kind {
@@ -842,14 +853,25 @@ fn main() {
                  --no-auto-compress  pushing without -z, never compress (by default a pushing\n\
                                    client compresses while the link is slower than compression)\n\
              -e COMMAND            remote shell (or $XSYNC_RSH, $RSYNC_RSH)\n\
-                 --rsync-path=P    remote program\n\
+                 --rsync-path=P    remote program (default: xs-rs, ~/.local/bin/xs-rs,\n\
+                                   $XSYNC_REMOTE_PATH, then the C++ xs)\n\
+                 --install HOST    install this version at HOST:~/.local/bin/xs-rs\n\
+                 --force           with --install, replace a newer or unknown version\n\
+                 --no-fallback     fail, rather than run rsync, when the remote has no xs-rs\n\
                  --server          speak the server side on stdin/stdout"
         );
         return;
     }
     if cli.version {
-        println!("xs-rs {} (protocol {})", env!("CARGO_PKG_VERSION"), VERSION);
+        println!("xs-rs {} (protocol {}, git {})", env!("CARGO_PKG_VERSION"), VERSION, env!("XS_RS_GIT"));
         return;
+    }
+    if let Some(host) = cli.install.clone() {
+        let code = remote::install(&cli, &host, cli.force).unwrap_or_else(|error| {
+            eprintln!("xs-rs: {error}");
+            11
+        });
+        std::process::exit(code);
     }
     let result = if cli.server {
         match protocol_stdio() {
