@@ -445,8 +445,18 @@ Real but less common uses, roughly in order:
   with exit 4; a pull needs nothing of the sender (`tests/layout.rs`). On the way: `--no-W` and `--no-S`
   are accepted, and the umask is read before any thread starts (reading it sets it for a moment, which
   could leave a file written meanwhile at 0600).
-- **P2-3 Listing.** `--list-only`, and rsync's "one source, no destination lists it" form. Wire: `PF_LIST`.
-  Reference: `src/listing.cpp`.
+- **P2-3 Listing.** Done (2026-12-06): `--list-only`, and rsync's "one path, no destination lists it" form
+  (`src/listing.rs`, `tests/listing.rs`). The side holding the sources walks them as a sender would (filters,
+  `-x`, `-R`, `--files-from`) and opens no file: locally in-process, remotely as `PF_LIST` with `LIST_ENTRY`
+  frames and `LIST_END`, so either engine can serve or ask. Every type is listed whatever `-l`/`-D` say;
+  each side applies its own `--chmod`; a pulling client checks names against its `--files-from` and its own
+  excludes before printing any. `list_test` matches rsync but for options xs-rs lacks (`--log-file`,
+  `--min-size`, `--safe-links`, `--inplace`) and rsync 3.5's `-hh` spelling (`1.92Mi`; xs prints `1.92M`).
+  On the way: `skipping directory NAME` without `-r`/`-d`. xs-rs used to copy such a directory as an empty
+  one; now it skips it with rsync's line, which a server sends to the client (difftest `no_r_*`). HELLO's
+  `dirs` slot is now sent and read, as the C++ engine does. Left: with an explicit `--rsync-path`, a
+  server without `PF_LIST` is an error rather than a fallback to rsync (`list_wire_test`), as for a missing
+  program.
 - **P2-4 Logging.** `--log-file`, `--log-file-format`, and the complete `--out-format` escape set
   (`%i %n %L %l %b %c %f %M %o %p %t %u %g`, with widths).
 - **P2-5 Devices.** `--copy-devices`, `--write-devices`, and creating device nodes as root (`-D` currently

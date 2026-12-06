@@ -37,6 +37,8 @@ pub struct Cli {
     pub stats: bool,
     /// `-h` levels: 1 is units of 1000, 2 units of 1024.
     pub human: u8,
+    /// `--no-h`: listing sizes as plain digits, not grouped with commas.
+    pub human_ungrouped: bool,
 }
 
 impl Cli {
@@ -104,7 +106,11 @@ impl Cli {
             }
             "progress" => self.set_progress(on, crate::progress::Mode::Display),
             "stats" => self.stats = on,
-            "human-readable" => self.human = if on { self.human.saturating_add(1) } else { 0 },
+            "human-readable" | "h" => {
+                self.human = if on { self.human.saturating_add(1) } else { 0 };
+                self.human_ungrouped = !on;
+            }
+            "list-only" => self.options.list_only = on,
             "dry-run" => self.options.dry_run = on,
             "partial" => self.options.partial = on,
             "whole-file" | "W" => self.options.whole_file = on,
@@ -479,7 +485,6 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     | "min-size"
                     | "link-dest"
                     | "log-file"
-                    | "list-only"
             ) {
                 return Err(format!("--{name} is not supported by xs-rs"));
             }
@@ -588,7 +593,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "delete-after"
                 | "delete-excluded"
                 | "stats"
+                | "list-only"
                 | "human-readable" => cli.set_long(base, on),
+                // `--no-h`, as rsync spells `--no-human-readable`; there is no `--h`.
+                "h" if !on => cli.set_long(base, on),
                 _ => return Err(format!("--{name}: unknown option")),
             }
             continue;
@@ -657,7 +665,10 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         cli.options.partial = true;
                         cli.set_progress(true, crate::progress::Mode::Display);
                     }
-                    'h' => cli.human = cli.human.saturating_add(1),
+                    'h' => {
+                        cli.human = cli.human.saturating_add(1);
+                        cli.human_ungrouped = false;
+                    }
                     'q' => cli.verbose = -1,
                     'v' => cli.verbose += 1,
                     'j' => {
@@ -726,6 +737,16 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
     }
     if cli.install.is_some() && !cli.paths.is_empty() {
         return Err("--install takes a host and no paths".into());
+    }
+    // One path and no destination lists it, as rsync does; an explicit --list-only
+    // ignores a destination given anyway.
+    if !cli.server && cli.install.is_none() && cli.paths.len() == 1 {
+        cli.options.list_only = true;
+    } else if cli.options.list_only && !cli.server && cli.paths.len() > 1 {
+        cli.paths.pop();
+    }
+    if cli.options.list_only && !cli.server && !cli.dirs_explicit && !cli.options.recursive {
+        cli.options.dir_requested = true;
     }
     cli.options.configure_output();
     Ok(cli)

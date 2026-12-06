@@ -11,6 +11,19 @@ use xs_wire::OutputEvent;
 use crate::protocol::Options;
 
 static HUMAN: AtomicU8 = AtomicU8::new(0);
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `-q` on the client: rsync's informational lines are left out too.
+pub fn set_quiet(on: bool) {
+    QUIET.store(on, Ordering::Relaxed);
+}
+
+/// One of rsync's informational lines (`skipping directory NAME`), on stdout unless `-q`.
+pub fn info(text: &str) {
+    if !QUIET.load(Ordering::Relaxed) {
+        crate::progress::ui_write(false, format!("{text}\n").as_bytes());
+    }
+}
 
 /// `-h` levels: 1 prints counts in units of 1000, 2 in units of 1024.
 pub fn set_human(level: u8) {
@@ -274,7 +287,7 @@ fn normalize(name: &[u8]) -> Vec<u8> {
 }
 
 /// `escaped` in output.cpp: invalid bytes and control bytes become `\#ooo`.
-fn escape_name(name: &[u8], raw_names: bool) -> Vec<u8> {
+pub(crate) fn escape_name(name: &[u8], raw_names: bool) -> Vec<u8> {
     let mut out = Vec::new();
     let mut i = 0;
     while i < name.len() {

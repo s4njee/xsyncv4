@@ -394,6 +394,8 @@ fn resolve(name: &[u8], lookup: fn(&[u8]) -> Option<u32>) -> Result<Option<u32>,
 pub struct Options {
     pub recursive: bool,
     pub dir_requested: bool,
+    /// `--list-only`: list the sources, every file type, and transfer nothing.
+    pub list_only: bool,
     pub relative: bool,
     pub files_from_set: bool,
     pub from0: bool,
@@ -489,6 +491,7 @@ impl Default for Options {
         Self {
             recursive: false,
             dir_requested: false,
+            list_only: false,
             relative: false,
             files_from_set: false,
             from0: false,

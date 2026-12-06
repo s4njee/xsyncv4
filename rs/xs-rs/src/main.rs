@@ -12,6 +12,7 @@ mod fallback;
 mod ffi;
 mod filter;
 mod idmap;
+mod listing;
 mod output;
 mod parallel;
 mod perms;
@@ -69,6 +70,7 @@ const SUPPORTED: u64 = feature::CORE
     | feature::SPARSE
     | feature::FSYNC
     | feature::PREALLOCATE
+    | feature::LIST
     | feature::DRY_RUN;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
@@ -141,8 +143,26 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.preallocate || role != b'R' {
         features &= !feature::PREALLOCATE;
     }
+    // A listing asks for nothing that writes or describes metadata beyond the listing.
+    if options.list_only {
+        features &= LISTING_FEATURES;
+    } else {
+        features &= !feature::LIST;
+    }
     features
 }
+
+/// What a listing client may negotiate (`remote.cpp:2991`).
+const LISTING_FEATURES: u64 = feature::CORE
+    | feature::ZSTD
+    | feature::LIST
+    | feature::IO_CONTROL
+    | feature::FILTERS
+    | feature::MERGE_FILTERS
+    | feature::CVS_FILTERS
+    | feature::PRUNE_EMPTY
+    | feature::RELATIVE
+    | feature::FILES_FROM;
 
 /// The first attribute option the client asked for that the negotiated set lacks.
 fn missing_attribute_feature(options: &Options, features: u64, role: u8) -> Option<&'static str> {
@@ -191,6 +211,7 @@ fn unsupported_options(flags: &[bool; 32], ints: &[i64; 7]) -> Vec<&'static str>
 fn options_from_flags(flags: &[bool; 32], ints: &[i64; 7]) -> Options {
     Options {
         recursive: flags[0],
+        dir_requested: flags[1],
         links: flags[2],
         copy_links: flags[3],
         perms: flags[4],
@@ -377,6 +398,14 @@ fn server<R: Read, W: Write + Send + 'static>(
         writer.flush()?;
         return Ok(4);
     }
+    let list_only = features & feature::LIST != 0;
+    if list_only && (hello.role != b'S' || features & acls::NATIVE_ACL != 0) {
+        let text = if hello.role != b'S' { "protocol error: listing requires sender role" } else { "protocol error: ACL metadata is not valid for listing" };
+        write_message(&mut writer, msg_kind::FATAL, 2, text)?;
+        writer.flush()?;
+        return Ok(2);
+    }
+    hello.options.list_only = list_only;
     hello.options.acls = features & acls::NATIVE_ACL != 0;
     hello.options.hard_links = features & feature::HLINK != 0;
     hello.options.executability = features & feature::EXECUTABILITY != 0;
@@ -389,12 +418,13 @@ fn server<R: Read, W: Write + Send + 'static>(
     hello.options.chmod_rules = server_options.chmod_rules.clone();
     hello.options.am_server = true;
     hello.options.pushing = hello.role == b'R' && !server_options.local_peer;
-    if hello.options.ownership.requested() && features & feature::CHOWN == 0 {
+    if !list_only && hello.options.ownership.requested() && features & feature::CHOWN == 0 {
         write_message(&mut writer, msg_kind::FATAL, 4, "peer does not support --chown")?;
         writer.flush()?;
         return Ok(4);
     }
-    if !hello.options.numeric_ids
+    if !list_only
+        && !hello.options.numeric_ids
         && (hello.options.owner || hello.options.group || hello.options.ownership.requested())
         && features & feature::IDMAP == 0
     {
@@ -426,7 +456,10 @@ fn server<R: Read, W: Write + Send + 'static>(
         }
     }
 
-    if hello.role == b'R' {
+    if list_only {
+        let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
+        listing::serve(&mut writer, &sources, &hello.options, features)
+    } else if hello.role == b'R' {
         let dest = hello.paths.first().cloned().unwrap_or_else(|| b".".to_vec());
         let dest = cli::expand_home(&dest);
         run_receiver(&mut input, writer, &hello.options, features, &dest, control, None)
@@ -442,7 +475,7 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
     e.raw(MAGIC).var(VERSION).byte(role).var(client_advertised(o, cli.verbose, role));
     let flags = [
         o.recursive,
-        false,
+        o.dir_requested,
         o.links,
         o.copy_links,
         o.perms,
@@ -547,14 +580,33 @@ fn remote_missing(cli: &cli::Cli, host: &[u8], files_content: &[u8]) -> i32 {
     fallback::run_rsync(cli, &reason, remote::NOT_FOUND, stdin)
 }
 
+fn listing_printer(cli: &cli::Cli) -> listing::Printer {
+    listing::Printer {
+        links: cli.options.links,
+        ungrouped: cli.human_ungrouped,
+        raw_names: cli.options.raw_names,
+        quiet: cli.verbose < 0,
+    }
+}
+
+/// After a listing: `--stats` and `-v` totals, which count what was listed and nothing sent.
+fn listing_summary(cli: &cli::Cli) {
+    let text = progress::summary(cli.stats, cli.verbose, false, cli.human > 0);
+    let mut stdout = io::stdout().lock();
+    let _ = stdout.write_all(text.as_bytes());
+    let _ = stdout.flush();
+}
+
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
-    if cli.paths.len() < 2 {
+    let list_only = cli.options.list_only;
+    if cli.paths.len() < 2 && !(list_only && !cli.paths.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: xs-rs [options] SRC... DEST"));
     }
     // Progress is on for a terminal unless asked otherwise; -q turns it off, as in C++ xs.
-    let progress_on = cli.verbose >= 0 && progress::wanted(cli.progress);
+    let progress_on = !list_only && cli.verbose >= 0 && progress::wanted(cli.progress);
     cli.options.progress = progress_on;
     output::set_human(cli.human);
+    output::set_quiet(cli.verbose < 0);
     progress::begin();
     let files_content = load_files_from(cli)?;
     if cli.options.files_from_set {
@@ -566,7 +618,18 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let specs: Vec<cli::RemoteSpec> = cli.paths.iter().map(|path| cli::parse_remote(path)).collect();
     let remote_indices: Vec<usize> = specs.iter().enumerate().filter(|(_, spec)| spec.remote).map(|(i, _)| i).collect();
     let local = remote_indices.is_empty();
-    let push = local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len());
+    if list_only {
+        // Every path is a source: listed here, or all of them listed by one remote server.
+        if local {
+            let code = listing::local(&cli.paths, &cli.options, &listing_printer(cli))?;
+            listing_summary(cli);
+            return Ok(code);
+        }
+        if remote_indices.len() != specs.len() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "a listing's sources must be all local or all remote"));
+        }
+    }
+    let push = !list_only && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
     let (host, remote_paths, local_sources, local_dest): (Vec<u8>, Vec<Vec<u8>>, Vec<OsString>, Vec<u8>) = if local {
         let dest = cli.paths.last().unwrap().as_bytes().to_vec();
         (Vec::new(), vec![dest.clone()], cli.paths[..cli.paths.len() - 1].to_vec(), dest)
@@ -664,25 +727,26 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.wait();
         return Ok(4);
     }
-    if let Some(option) = missing_attribute_feature(&cli.options, features, role) {
+    if let Some(option) = missing_attribute_feature(&cli.options, features, role).filter(|_| !list_only) {
         eprintln!("xs-rs: peer does not support {option}");
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
     }
-    if cli.options.hard_links && features & feature::HLINK == 0 {
+    if !list_only && cli.options.hard_links && features & feature::HLINK == 0 {
         eprintln!("xs-rs: peer does not support hard-link preservation");
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
     }
-    if cli.options.ownership.requested() && features & feature::CHOWN == 0 {
+    if !list_only && cli.options.ownership.requested() && features & feature::CHOWN == 0 {
         eprintln!("xs-rs: peer does not support --chown");
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
     }
-    if !cli.options.numeric_ids
+    if !list_only
+        && !cli.options.numeric_ids
         && (cli.options.owner || cli.options.group || cli.options.ownership.requested())
         && features & feature::IDMAP == 0
     {
@@ -697,7 +761,8 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.wait();
         return Ok(4);
     }
-    if cli.options.compress
+    if !list_only
+        && cli.options.compress
         && cli.options.skip_compress_set
         && role == b'S'
         && features & feature::COMPRESS_POLICY == 0
@@ -706,6 +771,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
+    }
+    if list_only && features & feature::LIST == 0 {
+        // An older server: rsync can list it, with the arguments as they were given.
+        let _ = child.kill();
+        let _ = child.wait();
+        let stdin = (cli.files_from.as_deref() == Some(OsStr::new("-"))).then_some(&files_content[..]);
+        return Ok(fallback::run_rsync(cli, "peer does not support source listing", 4, stdin));
     }
     if cli.options.files_from_set && features & feature::FILES_FROM == 0 {
         eprintln!("xs-rs: peer does not support --files-from");
@@ -731,7 +803,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.wait();
         return Ok(2);
     }
-    if cli.options.xattrs != 0 && features & feature::XATTRS == 0 {
+    if !list_only && cli.options.xattrs != 0 && features & feature::XATTRS == 0 {
         eprintln!("xs-rs: peer does not support --xattrs");
         let _ = child.kill();
         let _ = child.wait();
@@ -743,7 +815,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.wait();
         return Ok(4);
     }
-    if cli.options.acls && features & acls::NATIVE_ACL == 0 {
+    if !list_only && cli.options.acls && features & acls::NATIVE_ACL == 0 {
         eprintln!("xs-rs: peer does not support the required ACL style");
         let _ = child.kill();
         let _ = child.wait();
@@ -862,6 +934,27 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
         output.flush()?;
         control.note_write(true);
+    }
+    if list_only {
+        let code = listing::receive(&mut input, &cli.options, features, &listing_printer(cli));
+        drop(output);
+        // LIST_END is the last thing a server says.
+        let trailing = code.is_ok() && input.read(&mut [0u8]).is_ok_and(|read| read > 0);
+        drop(input);
+        if trailing {
+            let _ = child.kill();
+            let _ = child.wait();
+            eprintln!("xs-rs: protocol error: data after listing completion");
+            return Ok(2);
+        }
+        let status = child.wait()?;
+        let mut code = code?;
+        if code == 0 && status.code() != Some(0) {
+            code = status.code().unwrap_or(12);
+            eprintln!("xs-rs: remote shell exited after listing with code {code}");
+        }
+        listing_summary(cli);
+        return Ok(code);
     }
     if !push {
         if let Err(text) = cli.options.ownership.init() {

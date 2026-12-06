@@ -201,6 +201,7 @@ xs-rs -a --files-from=list.txt ./ host:/dst/ # copy only the listed paths
 xs-rs -a --chown=www:www src/ host:/srv/     # set ownership on the receiver
 xs-rs -a --bwlimit=20M --timeout=60 src/ host:/dst/
 xs-rs -a -j 8 src/ dst/                      # pin the worker count
+xs-rs -r host:/srv/www/                      # one path and no destination lists it, as rsync's ls -l
 ```
 
 ### Options
@@ -221,6 +222,7 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `--chmod=RULES`, `-E`, `-U`/`-UU`, `--open-noatime` | change incoming modes, keep executability without `-p`, keep access times, read sources without updating theirs |
 | `--bwlimit`, `--timeout` | pacing and idle timeouts |
 | `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
+| `--list-only`, or one path and no destination | list the sources as rsync does, here or on a server, opening no file; `--no-h` prints sizes ungrouped |
 | `-v`, `-i`, `-q`, `--out-format`, `-8` | output; `-v` ends with rsync's `sent … received …` summary |
 | `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
 | `--install HOST`, `--force` | install this version on a host (`--force` replaces a newer one) |
@@ -244,8 +246,8 @@ yet have:
   `--max-size`/`--min-size` and `--exclude-from` are refused.
 - **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
   are refused.
-- **Other C++-only features:** `--link-dest`, `--log-file`, listing mode, copy-on-write
-  clones, disk-image writing, HTTP downloads and archive packing.
+- **Other C++-only features:** `--link-dest`, `--log-file`, copy-on-write clones, disk-image
+  writing, HTTP downloads and archive packing.
 
 All `--delete-WHEN` timings delete at the end, once every file is in place, as the C++ engine does.
 `-xx` needs xs-rs as the sender: the C++ wire carries `-x` as a single flag.

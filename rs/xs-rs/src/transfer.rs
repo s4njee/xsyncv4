@@ -21,6 +21,9 @@ fn msg_code(frame: &Frame) -> io::Result<Option<i32>> {
     if message.kind == msg_kind::ERROR && !message.text.is_empty() {
         crate::progress::eprint(&format!("xs-rs: {}", message.text));
     }
+    if message.kind == msg_kind::OUT && !message.text.is_empty() {
+        crate::output::info(&message.text);
+    }
     Ok(None)
 }
 

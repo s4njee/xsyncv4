@@ -1,7 +1,7 @@
 //! Walking the source: sorted listings, `statx`-equivalent metadata through
 //! `symlink_metadata`, and the root rules of `build_root` in local.cpp.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -216,11 +216,12 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                 }
             },
         };
-        let keep = match entry.meta.kind {
-            T_LNK => opts.links || opts.copy_links,
-            T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
-            _ => true,
-        };
+        let keep = opts.list_only
+            || match entry.meta.kind {
+                T_LNK => opts.links || opts.copy_links,
+                T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
+                _ => true,
+            };
         if keep {
             entries.push(entry);
         }
@@ -257,11 +258,12 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
                 continue;
             }
         };
-        let keep = match entry.meta.kind {
-            T_LNK => opts.links || opts.copy_links,
-            T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
-            _ => true,
-        };
+        let keep = opts.list_only
+            || match entry.meta.kind {
+                T_LNK => opts.links || opts.copy_links,
+                T_FIFO | T_SOCK | T_CHR | T_BLK => opts.specials || opts.devices,
+                _ => true,
+            };
         if !keep {
             continue;
         }
@@ -269,6 +271,38 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
     }
     entries.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
     Ok(entries)
+}
+
+/// rsync's `skipping directory NAME`: without `-r` or `-d` a directory named as a source is
+/// left out, and so is one named with a trailing slash (`.`), contents and all. The sources
+/// kept, and a line for each one skipped.
+pub fn skip_directories(sources: &[OsString], opts: &Options) -> (Vec<OsString>, Vec<String>) {
+    if opts.recursive || opts.dir_requested || opts.relative || opts.files_from_set {
+        return (sources.to_vec(), Vec::new());
+    }
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    for source in sources {
+        let path = if source.is_empty() { PathBuf::from(".") } else { PathBuf::from(source) };
+        if !stat_for(&path, opts).is_ok_and(|m| m.is_dir()) {
+            kept.push(source.clone());
+            continue;
+        }
+        let name = if has_trailing_slash(source) {
+            b".".to_vec()
+        } else {
+            let mut trimmed = source.as_bytes().to_vec();
+            while trimmed.len() > 1 && trimmed.ends_with(b"/") {
+                trimmed.pop();
+            }
+            match trimmed.iter().rposition(|&b| b == b'/') {
+                Some(at) if trimmed.len() > 1 => trimmed[at + 1..].to_vec(),
+                _ => trimmed,
+            }
+        };
+        skipped.push(format!("skipping directory {}", String::from_utf8_lossy(&name)));
+    }
+    (kept, skipped)
 }
 
 fn has_trailing_slash(value: &OsString) -> bool {
@@ -638,4 +672,71 @@ pub fn join_rel(parent: &[u8], name: &[u8]) -> Vec<u8> {
     out.push(b'/');
     out.extend_from_slice(name);
     out
+}
+
+/// The names a `--files-from` list asked for: what a receiving client accepts from the
+/// sender, as `FileListRequests` in selection.cpp.
+pub struct FileRequests {
+    exact: HashSet<Vec<u8>>,
+    parents: HashSet<Vec<u8>>,
+    roots: HashSet<Vec<u8>>,
+    recursive: bool,
+}
+
+impl FileRequests {
+    pub fn new(opts: &Options) -> Self {
+        let mut exact = HashSet::new();
+        let mut parents = HashSet::new();
+        let mut roots = HashSet::new();
+        for name in &opts.file_names {
+            let mut name = clean_list_name(name);
+            if opts.relative {
+                if let Some(at) = name.windows(3).position(|w| w == b"/./") {
+                    name.drain(..at + 3);
+                }
+            } else if let Some(at) = name.iter().rposition(|&b| b == b'/') {
+                name.drain(..at + 1);
+            }
+            let mut path = Vec::new();
+            for part in name.split(|&b| b == b'/') {
+                if !part.is_empty() && part != b"." {
+                    path = join_rel(&path, part);
+                }
+            }
+            if !path.is_empty() {
+                exact.insert(path.clone());
+            }
+            if opts.recursive || opts.dir_requested {
+                roots.insert(path.clone());
+            }
+            if opts.relative {
+                let mut parent = path;
+                while let Some(at) = parent.iter().rposition(|&b| b == b'/') {
+                    parent.truncate(at);
+                    parents.insert(parent.clone());
+                }
+            }
+        }
+        Self { exact, parents, roots, recursive: opts.recursive }
+    }
+
+    pub fn permits(&self, path: &[u8], directory: bool) -> bool {
+        if path.is_empty() || path == b"." || self.exact.contains(path) || (directory && self.parents.contains(path)) {
+            return true;
+        }
+        let parent = path.iter().rposition(|&b| b == b'/').map(|at| &path[..at]).unwrap_or(&[]);
+        if self.roots.contains(parent) {
+            return true;
+        }
+        if self.recursive {
+            let mut parent = parent;
+            while !parent.is_empty() {
+                parent = parent.iter().rposition(|&b| b == b'/').map(|at| &parent[..at]).unwrap_or(&[]);
+                if self.roots.contains(parent) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }

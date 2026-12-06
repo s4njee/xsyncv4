@@ -982,6 +982,17 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
             _ => return bad(format!("protocol error: unexpected frame {} before F_DEST", frame.kind)),
         }
     }
+    let (sources, skipped) = scan::skip_directories(sources, opts);
+    for text in skipped {
+        // Said here on a local copy or a push; a server's goes to the client to say.
+        if local_output.is_some() {
+            crate::output::info(&text);
+        } else {
+            let message = xs_wire::Message { kind: protocol::msg_kind::OUT, code: 0, text };
+            output.tx().send(frame_type::MSG, message.encode())?;
+        }
+    }
+    let sources = &sources[..];
     let root = if opts.relative || opts.files_from_set {
         let names = if opts.files_from_set { Some(opts.file_names.as_slice()) } else { None };
         scan::build_selection(sources, names, opts, &opts.filters)?
