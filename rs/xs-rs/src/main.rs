@@ -114,6 +114,38 @@ struct Hello {
     features: u64,
     options: Options,
     paths: Vec<Vec<u8>>,
+    /// Options the client asked for that this server does not implement.
+    unsupported: Vec<&'static str>,
+}
+
+/// HELLO's boolean options this server does not implement, by slot. Each changes what a
+/// transfer does, so a server that ignored one would copy, overwrite or keep the wrong
+/// files: the client is refused instead (`clone`, `direct_new` and `dirs` are harmless
+/// here, and `max_delete` means nothing without `del`).
+const UNSUPPORTED_FLAGS: [(usize, &str); 14] = [
+    (12, "--delete"),
+    (13, "--delete-excluded"),
+    (14, "--force"),
+    (15, "--update"),
+    (16, "--checksum"),
+    (17, "--size-only"),
+    (19, "--ignore-existing"),
+    (20, "--existing"),
+    (21, "--one-file-system"),
+    (22, "--inplace"),
+    (23, "--omit-dir-times"),
+    (24, "--omit-link-times"),
+    (30, "--ignore-errors"),
+    (31, "--safe-links"),
+];
+
+/// HELLO's integer options this server does not implement, by slot, when not zero.
+const UNSUPPORTED_INTS: [(usize, &str); 3] = [(2, "--max-size"), (3, "--min-size"), (4, "--modify-window")];
+
+fn unsupported_options(flags: &[bool; 32], ints: &[i64; 7]) -> Vec<&'static str> {
+    let flags = UNSUPPORTED_FLAGS.iter().filter(|(slot, _)| flags[*slot]).map(|(_, name)| *name);
+    let ints = UNSUPPORTED_INTS.iter().filter(|(slot, _)| ints[*slot] != 0).map(|(_, name)| *name);
+    flags.chain(ints).collect()
 }
 
 fn options_from_flags(flags: &[bool; 32], ints: &[i64; 7]) -> Options {
@@ -147,7 +179,10 @@ fn read_hello(payload: &[u8]) -> io::Result<(u64, Hello)> {
     let version = d.var().map_err(protocol::decode_err)?;
     let role = d.byte().map_err(protocol::decode_err)?;
     if version != VERSION {
-        return Ok((version, Hello { role, features: 0, options: Options::default(), paths: Vec::new() }));
+        return Ok((
+            version,
+            Hello { role, features: 0, options: Options::default(), paths: Vec::new(), unsupported: Vec::new() },
+        ));
     }
     let features = d.var().map_err(protocol::decode_err)?;
     let mut flags = [false; 32];
@@ -180,7 +215,8 @@ fn read_hello(payload: &[u8]) -> io::Result<(u64, Hello)> {
     }
     let mut options = options_from_flags(&flags, &ints);
     options.filters = filters;
-    Ok((version, Hello { role, features, options, paths }))
+    let unsupported = unsupported_options(&flags, &ints);
+    Ok((version, Hello { role, features, options, paths, unsupported }))
 }
 
 fn write_message(output: &mut impl Write, kind: u8, code: u64, text: &str) -> io::Result<()> {
@@ -254,6 +290,12 @@ fn server<R: Read, W: Write + Send + 'static>(
         write_message(&mut writer, msg_kind::FATAL, 2, "protocol error: malformed hello options or role")?;
         writer.flush()?;
         return Ok(2);
+    }
+    if !hello.unsupported.is_empty() {
+        let text = format!("the xs-rs server does not support {} yet; nothing was changed", hello.unsupported.join(", "));
+        write_message(&mut writer, msg_kind::FATAL, 4, &text)?;
+        writer.flush()?;
+        return Ok(4);
     }
     let features = hello.features & SUPPORTED;
     if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
@@ -840,6 +882,28 @@ mod worker_tests {
         d.byte().unwrap();
         let features = d.var().unwrap();
         (features, (0..32).map(|_| d.byte().unwrap()).collect())
+    }
+
+    #[test]
+    fn a_server_names_every_hello_option_it_would_otherwise_ignore() {
+        let mut flags = [false; 32];
+        let mut ints = [0i64; 7];
+        // What a plain C++ `xs -a` sends: accepted.
+        for slot in [0, 2, 4, 5, 6, 7, 8, 9, 28] {
+            flags[slot] = true;
+        }
+        ints[6] = -1;
+        assert!(unsupported_options(&flags, &ints).is_empty());
+        flags[12] = true;
+        flags[15] = true;
+        ints[4] = 2;
+        assert_eq!(unsupported_options(&flags, &ints), vec!["--delete", "--update", "--modify-window"]);
+        // Each slot is the wire option its message names.
+        let wire = ["del", "delete_excluded", "force", "update", "checksum", "size_only", "ignore_existing", "existing", "one_fs", "inplace", "omit_dir_times", "omit_link_times", "ignore_errors", "safe_links"];
+        for ((slot, _), name) in UNSUPPORTED_FLAGS.iter().zip(wire) {
+            assert_eq!(xs_wire::BOOL_OPTIONS[*slot], name);
+        }
+        assert_eq!(UNSUPPORTED_INTS.map(|(slot, _)| xs_wire::INT_OPTIONS[slot]), ["max_size", "min_size", "modify_window"]);
     }
 
     #[test]
