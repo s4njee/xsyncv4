@@ -108,7 +108,7 @@ where
             let tx = tx.clone();
             let next = &next;
             scope.spawn(move || {
-                let file = File::open(path);
+                let file = crate::scan::open_source(path);
                 loop {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     if index >= ranges {

@@ -252,6 +252,7 @@ pub(super) fn process_data(
         match kind {
             rec::WHOLE => {
                 let mut attrs = protocol::get_file_attrs(&mut d, features)?;
+                attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_REG);
                 if features & feature::XATTRS != 0 {
                     attrs.xattrs = xattr::get_xattrs(&mut d, features, streams)?;
                     if !attrs.xattrs.complete {
@@ -404,6 +405,7 @@ pub(super) fn process_data(
                     .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad file total"))?;
                 let status = d.byte().map_err(decode_err)?;
                 let mut attrs = protocol::get_file_attrs(&mut d, features)?;
+                attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_REG);
                 if features & feature::XATTRS != 0 {
                     attrs.xattrs = xattr::get_xattrs(&mut d, features, streams)?;
                     if !attrs.xattrs.complete {

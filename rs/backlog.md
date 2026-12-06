@@ -422,12 +422,23 @@ This is a prerequisite for P1-5.
 
 Real but less common uses, roughly in order:
 
-- **P2-1 Attributes.**
-  - `--chmod=RULES`, `-E`/`--executability`, `--usermap`/`--groupmap` (and `--chown` with numeric ids),
-    `--fake-super`/`--super`.
-  - `-U`/`--atimes`, `-N`/`--crtimes` (macOS).
-  - `--open-noatime` is accepted but does nothing today: implement it or refuse it.
-  - Reference: `src/chmod*`, `tests/chmod_test.py`, `tests/executability_test.py`.
+- **P2-1 Attributes.** Done (2026-12-06): `--chmod`, `-E`, `-U`/`-UU` and `--open-noatime`, in every direction
+  and with the C++ peer (`tests/attributes.rs`); `-N` is refused, as on the C++ engine off macOS. `--chmod` is
+  never sent: each side applies its own, so a server's rules come from its own command line. rsync's `a+s`
+  sets setuid and setgid (the C++ engine sets only setuid), and xs-rs follows rsync. On the way: an existing
+  FIFO or device now gets its new mode (it was reported but not set), a second hard link to an inode
+  fixed earlier is not reported again, and a `-R` root without attributes is no longer itemized as `./`.
+  Left:
+  - **ACL and xattr itemize columns.** xs-rs never prints `a` or `x`, and with an access ACL it reports `p`
+    where rsync reports `a` (`permission_item_diff` in fs.cpp masks `p` to the special bits). Nor does a
+    receiving `--chmod` rewrite the owning-group ACL entry (`incoming_acl_mode` in acls.cpp). About 30
+    `chmod_test`/`times_test` cases.
+  - `--usermap`/`--groupmap` and `--super`/`--fake-super`: still refused. They need an xs-rs-only wire
+    extension (a feature bit at 41+ and a config frame), because a local copy's receiver is a server child.
+  - `skipping non-regular file "NAME"` is not printed for a link without `-l` or a special without `-D`
+    (`executability_test`, `-rU` in `times_test`); see P2-5.
+  - Not matched: rsync's result when two separate source files land on one hard-linked destination
+    without `-H` (`test_shared_destination_xattrs_compare_each_source`).
 - **P2-2 Sparse and allocation.** `-S`/`--sparse` (the wire has `SPARSE_CONFIG`; reference `src/sparse.cpp`),
   `--preallocate`, `--fsync`.
 - **P2-3 Listing.** `--list-only`, and rsync's "one source, no destination lists it" form. Wire: `PF_LIST`.
@@ -435,7 +446,8 @@ Real but less common uses, roughly in order:
 - **P2-4 Logging.** `--log-file`, `--log-file-format`, and the complete `--out-format` escape set
   (`%i %n %L %l %b %c %f %M %o %p %t %u %g`, with widths).
 - **P2-5 Devices.** `--copy-devices`, `--write-devices`, and creating device nodes as root (`-D` currently
-  only covers metadata of existing nodes).
+  only covers metadata of existing nodes). `--specials` and `--devices` apart, and rsync's
+  `skipping non-regular file "NAME"` for whatever is left out (the sender's, relayed on a pull).
 - **P2-6 macOS as a first-class platform.**
   - Run the full suite on macOS.
   - Darwin ACLs and file flags (`--fileflags`, wire `PF_FILEFLAGS`).

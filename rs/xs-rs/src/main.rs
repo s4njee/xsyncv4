@@ -14,6 +14,7 @@ mod filter;
 mod idmap;
 mod output;
 mod parallel;
+mod perms;
 mod progress;
 mod protocol;
 mod resume;
@@ -61,6 +62,9 @@ const SUPPORTED: u64 = feature::CORE
     | feature::ACL_POSIX
     | feature::PROGRESS_ACK
     | feature::DELETE_AFTER
+    | feature::EXECUTABILITY
+    | feature::ATIMES
+    | feature::OPEN_NOATIME
     | feature::DRY_RUN;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
@@ -114,7 +118,29 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !(options.del && options.delete_after) {
         features &= !feature::DELETE_AFTER;
     }
+    if !options.executability || options.perms {
+        features &= !feature::EXECUTABILITY;
+    }
+    if options.atimes == 0 {
+        features &= !feature::ATIMES;
+    }
+    if !options.open_noatime {
+        features &= !feature::OPEN_NOATIME;
+    }
     features
+}
+
+/// The first attribute option the client asked for that the negotiated set lacks.
+fn missing_attribute_feature(options: &Options, features: u64) -> Option<&'static str> {
+    if options.executability && !options.perms && features & feature::EXECUTABILITY == 0 {
+        Some("--executability")
+    } else if options.atimes > 0 && features & feature::ATIMES == 0 {
+        Some("--atimes")
+    } else if options.open_noatime && features & feature::OPEN_NOATIME == 0 {
+        Some("--open-noatime")
+    } else {
+        None
+    }
 }
 
 struct Hello {
@@ -333,6 +359,12 @@ fn server<R: Read, W: Write + Send + 'static>(
     }
     hello.options.acls = features & acls::NATIVE_ACL != 0;
     hello.options.hard_links = features & feature::HLINK != 0;
+    hello.options.executability = features & feature::EXECUTABILITY != 0;
+    hello.options.atimes = u8::from(features & feature::ATIMES != 0);
+    hello.options.open_noatime = features & feature::OPEN_NOATIME != 0;
+    // As the C++ server keeps its own: rules given on the server's command line (an
+    // explicitly configured --rsync-path), since the client's never travel.
+    hello.options.chmod_rules = server_options.chmod_rules.clone();
     hello.options.am_server = true;
     hello.options.pushing = hello.role == b'R' && !server_options.local_peer;
     if hello.options.ownership.requested() && features & feature::CHOWN == 0 {
@@ -606,6 +638,12 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     if cli.options.dry_run && push && cli.verbose >= 0 && features & feature::PROGRESS_ACK == 0 {
         eprintln!("xs-rs: peer does not support dry-run transfer totals (use --quiet to omit the summary)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(4);
+    }
+    if let Some(option) = missing_attribute_feature(&cli.options, features) {
+        eprintln!("xs-rs: peer does not support {option}");
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);

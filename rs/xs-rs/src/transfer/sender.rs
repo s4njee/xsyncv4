@@ -4,7 +4,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -278,6 +277,10 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     let rel = &rel[..];
     let path = path.as_path();
     let mut attrs = attrs;
+    // --chmod, once per entry: a subdirectory's attrs come from its parent's listing.
+    if parent_plus1 == 0 {
+        attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_DIR);
+    }
     attrs.xattrs = xattr::source_xattrs(path, T_DIR, &filters, opts);
     attrs.acls = acls::source_acls(path, T_DIR, opts);
     let attrs = &attrs;
@@ -317,6 +320,11 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
                     ),
                 ),
             }
+        }
+    }
+    if !opts.chmod_rules.is_empty() {
+        for entry in entries.iter_mut() {
+            entry.meta.attrs.mode = crate::perms::apply(&opts.chmod_rules, entry.meta.attrs.mode, entry.meta.kind);
         }
     }
     let child_specs: Vec<(usize, PathBuf, Vec<PathBuf>, Attrs)> = entries
@@ -537,7 +545,7 @@ fn send_large(
         }
     }
     if ranges && prefix.is_empty() && planned >= crate::parallel::RANGE_MIN {
-        if let Err(error) = File::open(&entry.path) {
+        if let Err(error) = crate::scan::open_source(&entry.path) {
             crate::errors::open_failed(&entry.path, &error);
             record(fail_record(id, idx), block);
             return flush_data(s, block, compress);
@@ -577,7 +585,7 @@ fn send_large(
         record(e, block);
         return flush_data(s, block, compress);
     }
-    let mut file = match File::open(&entry.path) {
+    let mut file = match crate::scan::open_source(&entry.path) {
         Ok(file) => file,
         Err(error) => {
             // The receiver is told, so it does not wait for the file.
@@ -654,7 +662,7 @@ fn send_delta(
     signature: &DeltaSignature,
     planned: u64,
 ) -> io::Result<()> {
-    let matched = match File::open(&entry.path) {
+    let matched = match crate::scan::open_source(&entry.path) {
         Ok(file) => crate::delta::match_file(&file, planned as i64, signature, |offset, first, count, literal| {
             let mut e = Encoder::new();
             e.var(id as u64).var(idx as u64).byte(if count != 0 { rec::COPY } else { rec::LITERAL });
@@ -714,7 +722,7 @@ fn send_task(s: &Sending, task: &ReadTask, block: &mut Vec<u8>, contents: &mut V
         if entry.meta.size <= protocol::SMALL_MAX as i64 {
             // Read into the worker's reused buffer, then once into the block (`read_one`).
             contents.clear();
-            match File::open(&entry.path).and_then(|mut file| file.read_to_end(&mut *contents)) {
+            match crate::scan::open_source(&entry.path).and_then(|mut file| file.read_to_end(&mut *contents)) {
                 Ok(_) => {
                     encode_into(block, |e| {
                         e.var(id as u64).var(idx as u64).byte(rec::WHOLE);
@@ -955,6 +963,7 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
 ) -> io::Result<i32> {
+    crate::scan::OPEN_NOATIME.store(opts.open_noatime, std::sync::atomic::Ordering::Relaxed);
     let link = Arc::new(CompressionLink::new());
     let output = FrameOut::new(output, Some(link.clone()), control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;

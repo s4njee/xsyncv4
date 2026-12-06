@@ -140,7 +140,19 @@ impl Cli {
                     self.options.delete_after = name == "delete-after";
                 }
             }
-            "protect-args" | "secluded-args" | "blocking-io" | "open-noatime" | "motd"
+            "open-noatime" => self.options.open_noatime = on,
+            "executability" => self.options.executability = on,
+            "atimes" | "U" => {
+                if !on {
+                    self.options.atimes = 0;
+                } else {
+                    self.options.atimes = self.options.atimes.saturating_add(1);
+                    if self.options.atimes > 1 {
+                        self.options.open_noatime = true;
+                    }
+                }
+            }
+            "protect-args" | "secluded-args" | "blocking-io" | "motd"
             | "clone" | "atomic" => {}
             _ => {}
         }
@@ -465,11 +477,26 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 "max-size"
                     | "min-size"
                     | "link-dest"
-                    | "chmod"
                     | "log-file"
                     | "list-only"
             ) {
                 return Err(format!("--{name} is not supported by xs-rs"));
+            }
+            if name == "chmod" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--chmod needs a value".to_string())?,
+                };
+                if !crate::perms::parse(&value.to_string_lossy(), &mut cli.options.chmod_rules) {
+                    return Err(format!("Invalid argument passed to --chmod ({})", value.to_string_lossy()));
+                }
+                continue;
+            }
+            if matches!(name, "crtimes" | "no-crtimes" | "N") {
+                if name == "no-crtimes" {
+                    continue;
+                }
+                return Err("-N/--crtimes is not supported on this platform".into());
             }
             let (base, on) = match name.strip_prefix("no-") {
                 Some(base) => (base, false),
@@ -530,6 +557,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "secluded-args"
                 | "blocking-io"
                 | "open-noatime"
+                | "executability"
+                | "atimes"
+                | "U"
                 | "motd"
                 | "clone"
                 | "atomic"
@@ -598,6 +628,9 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     // Not implemented yet, and each changes what a transfer does: refused like
                     // their long forms, never silently ignored.
                     'u' => cli.options.update = true,
+                    'E' => cli.options.executability = true,
+                    'U' => cli.set_long("atimes", true),
+                    'N' => return Err("-N/--crtimes is not supported on this platform".into()),
                     'c' => cli.options.checksum = true,
                     'x' => cli.options.one_fs = cli.options.one_fs.saturating_add(1),
                     'O' => return Err("-O/--omit-dir-times is not supported by xs-rs yet".into()),

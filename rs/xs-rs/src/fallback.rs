@@ -33,6 +33,8 @@ const LONG_WITH_VALUE: &[&str] = &[
     "include",
     "files-from",
     "jobs",
+    "chmod",
+    "info",
 ];
 
 /// Long options rsync does not have: dropped, with their value.

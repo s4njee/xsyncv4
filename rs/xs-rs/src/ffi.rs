@@ -291,8 +291,27 @@ fn c_path(path: &Path) -> io::Result<CString> {
 /// Set the modification time (and leave the access time alone), optionally without
 /// following a final symlink, with nanoseconds.
 pub fn set_mtime(path: &Path, sec: i64, nsec: i64, nofollow: bool) -> io::Result<()> {
+    set_times(path, None, Some((sec, nsec)), nofollow)
+}
+
+fn timespecs(atime: Option<i64>, mtime: Option<(i64, i64)>) -> [Timespec; 2] {
+    [
+        match atime {
+            Some(sec) => Timespec { tv_sec: sec, tv_nsec: 0 },
+            None => Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT },
+        },
+        match mtime {
+            Some((sec, nsec)) => Timespec { tv_sec: sec, tv_nsec: nsec.clamp(0, 999_999_999) },
+            None => Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT },
+        },
+    ]
+}
+
+/// Set the access time (whole seconds, as `-U` sends it) and/or the modification time;
+/// `None` leaves that one alone.
+pub fn set_times(path: &Path, atime: Option<i64>, mtime: Option<(i64, i64)>, nofollow: bool) -> io::Result<()> {
     let path = c_path(path)?;
-    let times = [Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, Timespec { tv_sec: sec, tv_nsec: nsec.clamp(0, 999_999_999) }];
+    let times = timespecs(atime, mtime);
     let flags = if nofollow { AT_SYMLINK_NOFOLLOW } else { 0 };
     // SAFETY: both pointers are valid for the duration of the call.
     let rc = unsafe { utimensat(AT_FDCWD, path.as_ptr(), times.as_ptr(), flags) };
@@ -514,10 +533,10 @@ pub fn unlink_at(dir: &std::fs::File, name: &[u8]) -> io::Result<()> {
     }
 }
 
-/// Set an open file's modification time with nanoseconds, leaving its access time alone.
-pub fn set_file_mtime(file: &std::fs::File, sec: i64, nsec: i64) -> io::Result<()> {
+/// Set an open file's access and/or modification time; `None` leaves that one alone.
+pub fn set_file_times(file: &std::fs::File, atime: Option<i64>, mtime: Option<(i64, i64)>) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
-    let times = [Timespec { tv_sec: 0, tv_nsec: UTIME_OMIT }, Timespec { tv_sec: sec, tv_nsec: nsec.clamp(0, 999_999_999) }];
+    let times = timespecs(atime, mtime);
     // SAFETY: the descriptor is live and the array holds two timespecs.
     if unsafe { futimens(file.as_raw_fd(), times.as_ptr()) } == 0 {
         Ok(())

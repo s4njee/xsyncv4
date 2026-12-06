@@ -217,6 +217,7 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
 | `--chown`, `--numeric-ids` | ownership mapping |
+| `--chmod=RULES`, `-E`, `-U`/`-UU`, `--open-noatime` | change incoming modes, keep executability without `-p`, keep access times, read sources without updating theirs |
 | `--bwlimit`, `--timeout` | pacing and idle timeouts |
 | `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
 | `-v`, `-i`, `-q`, `--out-format`, `-8` | output; `-v` ends with rsync's `sent … received …` summary |
@@ -240,7 +241,9 @@ yet have:
 
 - **Some selection and write modes.** `--inplace`, `--safe-links`, `-S`, `-m`, `-O`, `-J`,
   `--max-size`/`--min-size` and `--exclude-from` are refused.
-- **Other C++-only features:** `--link-dest`, `--chmod`, `--log-file`, listing mode, copy-on-write
+- **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
+  are refused, and itemized output has no `a`/`x` columns for ACL and xattr changes yet.
+- **Other C++-only features:** `--link-dest`, `--log-file`, listing mode, copy-on-write
   clones, disk-image writing, HTTP downloads and archive packing.
 
 All `--delete-WHEN` timings delete at the end, once every file is in place, as the C++ engine does.

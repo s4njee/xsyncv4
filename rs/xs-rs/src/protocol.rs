@@ -438,6 +438,14 @@ pub struct Options {
     pub xattrs: u8,
     /// `-A/--acls`, negotiated with `PF_ACL_POSIX`.
     pub acls: bool,
+    /// `--chmod`: applied by the client where it stands, never sent (see `perms`).
+    pub chmod_rules: Vec<crate::perms::PermissionRule>,
+    /// `-E` without `-p`, negotiated with `PF_EXECUTABILITY`.
+    pub executability: bool,
+    /// `-U` (twice also implies `--open-noatime`), negotiated with `PF_ATIMES`.
+    pub atimes: u8,
+    /// `--open-noatime`, negotiated with `PF_OPEN_NOATIME`: the sender reads with O_NOATIME.
+    pub open_noatime: bool,
     pub am_server: bool,
     pub pushing: bool,
     pub local_peer: bool,
@@ -515,6 +523,10 @@ impl Default for Options {
             hard_links: false,
             xattrs: 0,
             acls: false,
+            chmod_rules: Vec::new(),
+            executability: false,
+            atimes: 0,
+            open_noatime: false,
             am_server: false,
             pushing: false,
             local_peer: false,

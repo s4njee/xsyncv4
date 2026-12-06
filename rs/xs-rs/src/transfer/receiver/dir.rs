@@ -32,7 +32,9 @@ use crate::xattr;
 
 use crate::transfer::file::{destination_listing, make_dir, remove_any, set_dir_working_mode_with, DestDir, Stat};
 use crate::transfer::hardlink::{hardlink_member, HardLinks};
-use crate::transfer::event::{directory_event, link_code, metadata_code, taken_event, transferred_code};
+use crate::transfer::event::{
+    atime_differs, directory_event, link_code, metadata_code, taken_event, transferred_code, wanted_perms,
+};
 use super::Receiving;
 
 /// A DIR frame as the reader decodes it, in wire order, so xattr values and id maps apply
@@ -398,14 +400,30 @@ pub(super) fn parse_dir(
         }
     }
     ids.apply(&mut attrs, opts);
+    // --chmod on a receiving side. A subdirectory's mode is in its parent's listing and in
+    // its own frame; both are changed, which is safe as a directory's X never depends on
+    // the mode it is applied to, so the rules give the same result applied twice.
+    if id != 0 || flags & protocol::DF_ATTRS != 0 {
+        attrs.mode = crate::perms::apply(&opts.chmod_rules, attrs.mode, T_DIR);
+    }
     for entry in &mut entries {
         ids.apply(&mut entry.attrs, opts);
+        entry.attrs.mode = crate::perms::apply(&opts.chmod_rules, entry.attrs.mode, entry.kind);
         crate::progress::seen_entry(entry);
     }
     if id == 0 && flags & protocol::DF_ATTRS != 0 {
         crate::progress::seen(protocol::T_DIR, 0);
     }
     Ok(ParsedDir { id, parent_plus1, pidx, flags, rel, attrs, attr_source, entries })
+}
+
+/// Give an existing entry the permission bits this transfer wants for it, if they differ.
+fn set_perms(opts: &Options, target: &Path, kind: u8, before: &Stat, source_mode: u32) {
+    if let Some(mode) = wanted_perms(opts, kind, before, source_mode) {
+        if mode != before.mode() & 0o7777 {
+            let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode));
+        }
+    }
 }
 
 /// `Receiver::gen` for one directory, on a worker: find or make it, compare its listing
@@ -495,7 +513,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         (path, None, true, before, created)
     };
     let mut dir_modified = created;
-    if rename_to.is_none() {
+    // A root sent without attributes (`-R`, several sources) is the destination itself, not
+    // something transferred: nothing to report, as rsync reports nothing.
+    if rename_to.is_none() && apply_attrs {
         let source = if attr_source.is_empty() { dir_path.as_os_str().as_bytes() } else { &attr_source };
         if let Some(event) = directory_event(opts, &rel, source, &attrs, before.as_ref(), created) {
             r.emit(event)?;
@@ -508,10 +528,16 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     let mut existing_entries = Vec::with_capacity(entries.len());
     let mut dir_created = vec![false; entries.len()];
     let mut skipped = vec![false; entries.len()];
+    // Inodes whose attributes this pass changed: another name for one is looked at afresh,
+    // so a hard link fixed through its first name is not reported again under the next.
+    let mut touched = HashSet::new();
     for (index, entry) in entries.iter().enumerate() {
         let name = rename_to.clone().unwrap_or_else(|| entry.name.clone());
         let target = dir_path.join(OsStr::from_bytes(&name));
-        let before = listing.get(&name).cloned();
+        let mut before = listing.get(&name).cloned();
+        if before.as_ref().is_some_and(|m| touched.contains(&(m.dev(), m.ino()))) {
+            before = fs::symlink_metadata(&target).ok().map(|m| Stat::from(&m));
+        }
         let existing = before.as_ref();
         let event_path = scan::join_rel(&rel, &entry.name);
         let link_key = HardLinks::key(entry, features);
@@ -574,11 +600,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 let same = existing.filter(|m| m.is_file()).is_some_and(|m| up_to_date(opts, m, entry, &target));
                 if same {
                     if let (Some(metadata), false) = (existing, opts.dry_run) {
-                        if opts.perms && metadata.mode() & 0o7777 != entry.attrs.mode & 0o7777 {
-                            let _ = fs::set_permissions(&target, fs::Permissions::from_mode(entry.attrs.mode & 0o7777));
-                        }
-                            if opts.times && !same_time(opts, metadata, entry) {
-                            let _ = ffi::set_mtime(&target, entry.attrs.mtime, entry.attrs.mtime_ns as i64, false);
+                        set_perms(opts, &target, T_REG, metadata, entry.attrs.mode);
+                        let mtime = (opts.times && !same_time(opts, metadata, entry))
+                            .then_some((entry.attrs.mtime, entry.attrs.mtime_ns as i64));
+                        let atime = atime_differs(opts, T_REG, metadata, &entry.attrs).then_some(entry.attrs.atime);
+                        if mtime.is_some() || atime.is_some() {
+                            let _ = ffi::set_times(&target, atime, mtime, false);
                         }
                         chown_changed(&target, opts, &entry.attrs, false, Some(metadata));
                     }
@@ -593,6 +620,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     }
                     if let Some(before) = existing {
                         if let Some(code) = metadata_code(opts, T_REG, before, entry) {
+                            touched.insert((before.dev(), before.ino()));
                             let event = taken_event(&code, &event_path, &entry.output_source, T_REG, entry.size, 0);
                             r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                         }
@@ -699,6 +727,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                 } else if let Some(before) = existing {
                     if let Some(code) = metadata_code(opts, T_FIFO, before, entry) {
+                        touched.insert((before.dev(), before.ino()));
                         let event = taken_event(&code, &event_path, &entry.output_source, T_FIFO, entry.size, 0);
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
                     }
@@ -707,14 +736,19 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     existing_entries.push(before);
                     continue;
                 }
-                if opts.times {
-                    let need = match (same, existing) {
-                        (true, Some(metadata)) => metadata.mtime() != entry.attrs.mtime,
-                        _ => true,
-                    };
-                    if need {
-                        let _ = ffi::set_mtime(&target, entry.attrs.mtime, entry.attrs.mtime_ns as i64, false);
+                if let (true, Some(metadata)) = (same, existing) {
+                    set_perms(opts, &target, T_FIFO, metadata, entry.attrs.mode);
+                }
+                let (mtime_needed, atime_needed) = match (same, existing) {
+                    (true, Some(metadata)) => {
+                        (metadata.mtime() != entry.attrs.mtime, atime_differs(opts, T_FIFO, metadata, &entry.attrs))
                     }
+                    _ => (true, opts.atimes > 0),
+                };
+                let mtime = (opts.times && mtime_needed).then_some((entry.attrs.mtime, entry.attrs.mtime_ns as i64));
+                let atime = atime_needed.then_some(entry.attrs.atime);
+                if mtime.is_some() || atime.is_some() {
+                    let _ = ffi::set_times(&target, atime, mtime, false);
                 }
                 chown_changed(&target, opts, &entry.attrs, false, if same { existing } else { None });
                 if opts.xattrs != 0 {
@@ -730,8 +764,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 if let Some(before) = existing {
                     if let Some(code) = metadata_code(opts, entry.kind, before, entry) {
+                        touched.insert((before.dev(), before.ino()));
                         let event = taken_event(&code, &event_path, &entry.output_source, entry.kind, entry.size, 0);
                         r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
+                    }
+                    if !opts.dry_run && before.kind() == entry.kind {
+                        set_perms(opts, &target, entry.kind, before, entry.attrs.mode);
                     }
                 }
                 if opts.xattrs != 0 && !opts.dry_run {

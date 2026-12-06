@@ -31,6 +31,7 @@ pub(super) struct Stat {
     gid: u32,
     dev: u64,
     ino: u64,
+    atime: i64,
 }
 
 const S_IFMT: u32 = 0o170000;
@@ -89,6 +90,9 @@ impl Stat {
     pub(super) fn ino(&self) -> u64 {
         self.ino
     }
+    pub(super) fn atime(&self) -> i64 {
+        self.atime
+    }
 }
 
 impl From<&fs::Metadata> for Stat {
@@ -102,6 +106,7 @@ impl From<&fs::Metadata> for Stat {
             gid: metadata.gid(),
             dev: metadata.dev(),
             ino: metadata.ino(),
+            atime: metadata.atime(),
         }
     }
 }
@@ -200,9 +205,23 @@ pub(super) fn file_mode(opts: &Options, source_mode: u32, before: Option<&Stat>)
         return source_mode & 0o7777;
     }
     match before {
+        Some(existing) if existing.is_file() && opts.executability => {
+            crate::perms::execution_mode(source_mode, existing.mode()) & 0o7777
+        }
         Some(existing) if existing.is_file() => existing.mode() & 0o7777,
         _ => source_mode & 0o777 & !ffi::current_umask(),
     }
+}
+
+/// What `ffi::set_times` is given: an atime, and an mtime with its nanoseconds.
+pub(super) type Times = (Option<i64>, Option<(i64, i64)>);
+
+/// The times to give a written file: the mtime with `-t`, the atime with `-U`; `None`
+/// when there is nothing to set.
+pub(super) fn file_times(opts: &Options, attrs: &Attrs) -> Option<Times> {
+    let atime = (opts.atimes > 0).then_some(attrs.atime);
+    let mtime = opts.times.then_some((attrs.mtime, attrs.mtime_ns as i64));
+    (atime.is_some() || mtime.is_some()).then_some((atime, mtime))
 }
 
 /// The bytes a `--partial` file can keep: the contiguous run from its resumed prefix.
@@ -410,8 +429,8 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
     idmap::chown_file(&infile.file, opts, &attrs);
     // `attrs.mode` is already `file_mode`'s answer.
     let _ = infile.file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
-    if opts.times {
-        let _ = ffi::set_mtime(&infile.temp, attrs.mtime, attrs.mtime_ns as i64, false);
+    if let Some((atime, mtime)) = file_times(opts, &attrs) {
+        let _ = ffi::set_times(&infile.temp, atime, mtime, false);
     }
     if opts.xattrs != 0 {
         let _ = xattr::apply(&attrs.xattrs, &infile.temp, crate::protocol::T_REG, &opts.filters, opts);
@@ -465,8 +484,8 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
         if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
             file.set_permissions(fs::Permissions::from_mode(mode))?;
         }
-        if opts.times {
-            let _ = ffi::set_file_mtime(&file, attrs.mtime, attrs.mtime_ns as i64);
+        if let Some((atime, mtime)) = file_times(opts, attrs) {
+            let _ = ffi::set_file_times(&file, atime, mtime);
         }
         if opts.xattrs != 0 || opts.acls {
             let temp_path = dir.path.join(OsString::from_vec(temp.clone()));
@@ -494,8 +513,8 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
         file.set_len(bytes.len() as u64)?;
         idmap::chown_file(&file, opts, attrs);
         file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777))?;
-        if opts.times {
-            let _ = ffi::set_mtime(&temp, attrs.mtime, attrs.mtime_ns as i64, false);
+        if let Some((atime, mtime)) = file_times(opts, attrs) {
+            let _ = ffi::set_times(&temp, atime, mtime, false);
         }
         if opts.xattrs != 0 {
             let _ = xattr::apply(&attrs.xattrs, &temp, crate::protocol::T_REG, &opts.filters, opts);
@@ -556,6 +575,8 @@ fn bulk_listing(path: &Path) -> Option<BTreeMap<Vec<u8>, Stat>> {
                 gid: entry.gid,
                 dev: entry.dev,
                 ino: entry.ino,
+                // The bulk listing carries no access time; -U compares against 0.
+                atime: 0,
             }
         } else {
             match fs::symlink_metadata(path.join(OsString::from_vec(entry.name.clone()))) {

@@ -69,6 +69,28 @@ pub(super) fn taken_event(code: &[u8], path: &[u8], source: &[u8], kind: u8, siz
     }
 }
 
+/// The permission bits an existing `before` should end with, when this transfer manages
+/// them: the source's with `-p`; with `-E` alone, a regular file's own bits following the
+/// source's executability.
+pub(super) fn wanted_perms(opts: &Options, kind: u8, before: &file::Stat, source_mode: u32) -> Option<u32> {
+    if opts.perms {
+        Some(source_mode & 0o7777)
+    } else if opts.executability && kind == T_REG && before.is_file() {
+        Some(crate::perms::execution_mode(source_mode, before.mode()) & 0o7777)
+    } else {
+        None
+    }
+}
+
+fn perms_differ(opts: &Options, kind: u8, before: &file::Stat, source_mode: u32) -> bool {
+    wanted_perms(opts, kind, before, source_mode).is_some_and(|mode| mode != before.mode() & 0o7777)
+}
+
+/// `-U`: the access time of anything but a directory or symlink (`preserve_atime`).
+pub(super) fn atime_differs(opts: &Options, kind: u8, before: &file::Stat, attrs: &Attrs) -> bool {
+    opts.atimes > 0 && kind != T_DIR && kind != T_LNK && before.atime() != attrs.atime
+}
+
 /// The event for a directory, if the output asks for one.
 pub(super) fn directory_event(
     opts: &Options,
@@ -127,7 +149,7 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         } else if before.mtime() != entry.attrs.mtime {
             code[4] = b't';
         }
-        if opts.perms && before.mode() & 0o7777 != entry.attrs.mode & 0o7777 {
+        if perms_differ(opts, T_REG, before, entry.attrs.mode) {
             code[5] = b'p';
         }
         if opts.owner && before.uid() != entry.attrs.uid {
@@ -135,6 +157,9 @@ pub(super) fn transferred_code(opts: &Options, before: Option<&file::Stat>, entr
         }
         if opts.group && before.gid() != entry.attrs.gid {
             code[7] = b'g';
+        }
+        if atime_differs(opts, T_REG, before, &entry.attrs) {
+            code[8] = b'u';
         }
     }
     code.to_vec()
@@ -173,7 +198,7 @@ pub(super) fn metadata_code(opts: &Options, kind: u8, before: &file::Stat, entry
         code[4] = b't';
         changed = true;
     }
-    if opts.perms && before.mode() & 0o7777 != entry.attrs.mode & 0o7777 {
+    if perms_differ(opts, kind, before, entry.attrs.mode) {
         code[5] = b'p';
         changed = true;
     }
@@ -183,6 +208,10 @@ pub(super) fn metadata_code(opts: &Options, kind: u8, before: &file::Stat, entry
     }
     if opts.group && before.gid() != entry.attrs.gid {
         code[7] = b'g';
+        changed = true;
+    }
+    if atime_differs(opts, kind, before, &entry.attrs) {
+        code[8] = b'u';
         changed = true;
     }
     if changed && opts.output_attrs {

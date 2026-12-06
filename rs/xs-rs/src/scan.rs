@@ -45,10 +45,28 @@ pub struct SourceRoot {
     pub selection: Option<Selection>,
 }
 
+/// `--open-noatime` (or `-UU`) on the sending side: source reads leave atimes alone.
+pub static OPEN_NOATIME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Open a source file for reading: with O_NOATIME under `--open-noatime`, and without it
+/// when the kernel refuses it (EPERM on a file this user does not own), as rsync does.
+pub fn open_source(path: &Path) -> io::Result<fs::File> {
+    #[cfg(target_os = "linux")]
+    if OPEN_NOATIME.load(std::sync::atomic::Ordering::Relaxed) {
+        use std::os::unix::fs::OpenOptionsExt;
+        const O_NOATIME: i32 = 0o1000000;
+        match fs::OpenOptions::new().read(true).custom_flags(O_NOATIME).open(path) {
+            Err(error) if error.raw_os_error() == Some(1) => {}
+            other => return other,
+        }
+    }
+    fs::File::open(path)
+}
+
 /// A file's XXH3-128, as `hash_file` computes it for `-c` (fs.cpp).
 pub fn file_sum(path: &Path) -> io::Result<[u64; 2]> {
     use std::io::Read;
-    let mut file = fs::File::open(path)?;
+    let mut file = open_source(path)?;
     let mut hash = crate::ffi::Xxh3_128::new()?;
     let mut buffer = vec![0u8; 256 << 10];
     loop {
