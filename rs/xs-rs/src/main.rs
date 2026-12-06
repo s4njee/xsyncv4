@@ -13,6 +13,7 @@ mod ffi;
 mod filter;
 mod idmap;
 mod listing;
+mod logfile;
 mod output;
 mod parallel;
 mod perms;
@@ -240,6 +241,7 @@ fn options_from_flags(flags: &[bool; 32], ints: &[i64; 7]) -> Options {
         partial: flags[27],
         jobs: ints[5],
         compress_level: ints[1],
+        announce_created: ints[0] > 0,
         ..Options::default()
     }
 }
@@ -500,7 +502,7 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
         false,
         false,
         o.numeric_ids,
-        o.itemize_level > 0 || o.out_format_set,
+        o.itemize_level > 0 || o.out_format_set || o.log_format.is_some(),
         o.partial,
         false,
         false,
@@ -510,7 +512,10 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
     for flag in flags {
         e.byte(flag as u8);
     }
-    for value in [cli.verbose, o.compress_level, 0, 0, o.modify_window, o.jobs, o.max_delete] {
+    // The level the server sees: -i counts as -v for the "created directory" line, which
+    // -q keeps out of the log too unless this side writes the directory itself.
+    let verbose = if o.announce_created && cli.verbose >= 0 { cli.verbose.max(1) } else { cli.verbose };
+    for value in [verbose, o.compress_level, 0, 0, o.modify_window, o.jobs, o.max_delete] {
         e.svar(value);
     }
     let rules = if o.filters.needs_extended() { Vec::new() } else { o.filters.to_strings() };
@@ -595,6 +600,7 @@ fn listing_summary(cli: &cli::Cli) {
     let mut stdout = io::stdout().lock();
     let _ = stdout.write_all(text.as_bytes());
     let _ = stdout.flush();
+    logfile::totals(&progress::summary(cli.stats, cli.verbose_given, false, cli.human > 0));
 }
 
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
@@ -607,6 +613,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     cli.options.progress = progress_on;
     output::set_human(cli.human);
     output::set_quiet(cli.verbose < 0);
+    // As rsync: a log that cannot be opened is reported, then ignored.
+    if let Some(path) = cli.log_file.clone() {
+        if !logfile::open(&path) {
+            cli.options.log_format = None;
+            cli.options.configure_output();
+        }
+    }
     progress::begin();
     let files_content = load_files_from(cli)?;
     if cli.options.files_from_set {
@@ -621,6 +634,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     if list_only {
         // Every path is a source: listed here, or all of them listed by one remote server.
         if local {
+            logfile::line("building file list");
             let code = listing::local(&cli.paths, &cli.options, &listing_printer(cli))?;
             listing_summary(cli);
             return Ok(code);
@@ -630,6 +644,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
     }
     let push = !list_only && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
+    logfile::line(if push { "building file list" } else { "receiving file list" });
     let (host, remote_paths, local_sources, local_dest): (Vec<u8>, Vec<Vec<u8>>, Vec<OsString>, Vec<u8>) = if local {
         let dest = cli.paths.last().unwrap().as_bytes().to_vec();
         (Vec::new(), vec![dest.clone()], cli.paths[..cli.paths.len() - 1].to_vec(), dest)
@@ -972,6 +987,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = stdout.flush();
     }
     let mut events = output::Output::new(&cli.options, cli.verbose);
+    if !push {
+        events.set_destination(std::path::Path::new(OsStr::from_bytes(&local_dest)));
+    }
     // A push's bar follows what the receiver acknowledges as written.
     progress::STATS.acknowledged.store(push && features & feature::PROGRESS_ACK != 0, std::sync::atomic::Ordering::Relaxed);
     if progress_on {
@@ -998,6 +1016,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let mut stdout = io::stdout().lock();
         let _ = stdout.write_all(text.as_bytes());
         let _ = stdout.flush();
+        logfile::totals(&progress::summary(cli.stats, cli.verbose_given, cli.options.dry_run, cli.human > 0));
     }
     if matches!(result, Ok(0)) {
         // DONE settled it: the receiver has published everything, and its code carries the

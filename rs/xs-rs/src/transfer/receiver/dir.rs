@@ -407,6 +407,12 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     fs::create_dir_all(dest_arg)?;
                 }
                 r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                if opts.announce_created {
+                    // As rsync: the destination as given, without trailing slashes.
+                    let shown = dest_arg.as_os_str().as_bytes();
+                    let end = shown.iter().rposition(|&byte| byte != b'/').map_or(1.min(shown.len()), |last| last + 1);
+                    r.notice(format!("created directory {}", String::from_utf8_lossy(&shown[..end])));
+                }
                 true
             };
             (dest_arg.to_path_buf(), None, flags & protocol::DF_ATTRS != 0, exists.as_ref().map(Stat::from), created)

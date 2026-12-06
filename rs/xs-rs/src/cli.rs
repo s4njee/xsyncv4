@@ -19,7 +19,11 @@ pub struct Cli {
     pub rsync_path: Option<OsString>,
     pub files_from: Option<OsString>,
     pub paths: Vec<OsString>,
+    /// `-v`'s count, or -1 with `-q`.
     pub verbose: i64,
+    /// `-v`'s count even with `-q`: rsync's log file still gets `-v`'s totals.
+    pub verbose_given: i64,
+    pub quiet: bool,
     pub help: bool,
     pub version: bool,
     /// `--install HOST`: put this version on HOST instead of transferring.
@@ -39,6 +43,9 @@ pub struct Cli {
     pub human: u8,
     /// `--no-h`: listing sizes as plain digits, not grouped with commas.
     pub human_ungrouped: bool,
+    /// `--log-file` and `--log-file-format`, on the client only.
+    pub log_file: Option<OsString>,
+    pub log_file_format: Option<Vec<u8>>,
 }
 
 impl Cli {
@@ -222,7 +229,6 @@ const UNSUPPORTED: &[&str] = &[
     "block-size",
     "checksum-choice",
     "cc",
-    "log-file-format",
     "debug",
     "outbuf",
     "inc-recursive",
@@ -389,6 +395,18 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 }
                 continue;
             }
+            if name == "log-file" || name == "log-file-format" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| format!("--{name} needs a value"))?,
+                };
+                if name == "log-file" {
+                    cli.log_file = Some(value);
+                } else {
+                    cli.log_file_format = Some(value.as_bytes().to_vec());
+                }
+                continue;
+            }
             if name == "out-format" || name == "log-format" {
                 let value = match inline {
                     Some(value) => value,
@@ -488,7 +506,6 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 "max-size"
                     | "min-size"
                     | "link-dest"
-                    | "log-file"
             ) {
                 return Err(format!("--{name} is not supported by xs-rs"));
             }
@@ -520,7 +537,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         cli.verbose = 0;
                     }
                 }
-                "quiet" => cli.verbose = -1,
+                "quiet" => cli.quiet = on,
                 "itemize-changes" => {
                     if on {
                         cli.options.itemize_level += 1;
@@ -671,7 +688,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                         cli.human = cli.human.saturating_add(1);
                         cli.human_ungrouped = false;
                     }
-                    'q' => cli.verbose = -1,
+                    'q' => cli.quiet = true,
                     'v' => cli.verbose += 1,
                     'j' => {
                         let value = if index < bytes.len() {
@@ -756,8 +773,36 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
     if cli.options.list_only && !cli.server && !cli.dirs_explicit && !cli.options.recursive {
         cli.options.dir_requested = true;
     }
+    if cli.log_file.is_some() && !cli.server {
+        let format = cli.log_file_format.clone().unwrap_or_else(|| b"%i %n%L".to_vec());
+        cli.options.log_format = (!format.is_empty()).then_some(format);
+    }
+    // As rsync, -q wins over -v whichever comes first.
+    cli.verbose_given = cli.verbose;
+    if cli.quiet {
+        cli.verbose = -1;
+    }
+    let itemized = cli.options.itemize_level > 0 || has_escape(&cli.options.out_format, b'i');
+    cli.options.announce_created = cli.verbose_given > 0 || itemized;
     cli.options.configure_output();
     Ok(cli)
+}
+
+/// Whether `format` has the escape `%[-][width]letter`.
+fn has_escape(format: &[u8], letter: u8) -> bool {
+    let mut index = 0;
+    while let Some(at) = format[index..].iter().position(|&byte| byte == b'%') {
+        index += at + 1;
+        while index < format.len() && (format[index] == b'-' || format[index] == b'\'' || format[index].is_ascii_digit()) {
+            index += 1;
+        }
+        match format.get(index) {
+            Some(&byte) if byte == letter => return true,
+            Some(_) => index += 1,
+            None => return false,
+        }
+    }
+    false
 }
 
 #[derive(Clone, Debug)]
@@ -860,6 +905,22 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn quiet_wins_over_verbose_and_the_log_keeps_its_own_format() {
+        for order in [["-q", "-v"], ["-v", "-q"]] {
+            let cli = parse(args(&[order[0], order[1], "src", "dst"])).unwrap();
+            assert_eq!((cli.verbose, cli.verbose_given), (-1, 1), "{order:?}");
+        }
+        let cli = parse(args(&["--log-file=l", "src", "dst"])).unwrap();
+        assert_eq!(cli.options.log_format.as_deref(), Some(&b"%i %n%L"[..]));
+        assert!(!cli.options.announce_created);
+        let cli = parse(args(&["--log-file=l", "--log-file-format=", "src", "dst"])).unwrap();
+        assert_eq!(cli.options.log_format, None);
+        for (option, announced) in [("-i", true), ("-v", true), ("--out-format=%-10i %n", true), ("--out-format=%n 100%%i", false)] {
+            assert_eq!(parse(args(&[option, "src", "dst"])).unwrap().options.announce_created, announced, "{option}");
+        }
     }
 
     #[test]

@@ -398,6 +398,11 @@ pub struct Options {
     pub list_only: bool,
     /// `-C`/`--cvs-exclude`, which a pulling client asks the sender to apply itself.
     pub cvs_exclude: bool,
+    /// `--log-file-format` while a log file is open: each item is logged in it.
+    pub log_format: Option<Vec<u8>>,
+    /// rsync's "created directory DEST" line, with `-v` or itemized output. `-q` keeps it
+    /// off stdout; a server learns it from HELLO's verbose level, which `-q` makes -1.
+    pub announce_created: bool,
     pub relative: bool,
     pub files_from_set: bool,
     pub from0: bool,
@@ -495,6 +500,8 @@ impl Default for Options {
             dir_requested: false,
             list_only: false,
             cvs_exclude: false,
+            log_format: None,
+            announce_created: false,
             relative: false,
             files_from_set: false,
             from0: false,
@@ -570,12 +577,19 @@ impl Options {
 
     /// `output_enabled` for the flags this client implements.
     pub fn output_enabled(&self, verbose: i64) -> bool {
+        self.stdout_events(verbose) || self.log_format.is_some()
+    }
+
+    /// Whether items are printed on stdout (`-i`, `-v` or `--out-format`).
+    pub fn stdout_events(&self, verbose: i64) -> bool {
         self.itemize_level > 0 || verbose > 0 || self.out_format_set
     }
 
     /// `output_configure`: `-i` and a format with `%i` need attributes, `-ii` unchanged rows.
     pub fn configure_output(&mut self) {
-        self.output_attrs = self.itemize_level > 0 || self.out_format.contains(&b'i');
+        self.output_attrs = self.itemize_level > 0
+            || self.out_format.contains(&b'i')
+            || self.log_format.as_ref().is_some_and(|format| format.contains(&b'i'));
         self.output_unchanged = self.itemize_level > 1;
     }
 }

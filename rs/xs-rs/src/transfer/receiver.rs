@@ -233,6 +233,17 @@ impl Receiving<'_> {
         self.control.request_stop();
     }
 
+    /// A line for the client to print: printed here when this side is the client, sent
+    /// otherwise.
+    fn notice(&self, text: String) {
+        if self.local.lock().unwrap().is_some() {
+            crate::output::info(&text);
+        } else {
+            let message = xs_wire::Message { kind: protocol::msg_kind::OUT, code: 0, text };
+            let _ = self.tx.send(frame_type::MSG, message.encode());
+        }
+    }
+
     fn failure(&self) -> Option<i32> {
         *self.failed.lock().unwrap()
     }

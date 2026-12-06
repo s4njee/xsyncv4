@@ -957,6 +957,14 @@ pub fn ui_write(to_stderr: bool, text: &[u8]) {
 /// A diagnostic line on stderr, above the live region.
 pub fn eprint(line: &str) {
     ui_write(true, format!("{line}\n").as_bytes());
+    crate::logfile::line(line);
+}
+
+/// Bytes sent and received on the wire, and the total size of the files seen: rsync's
+/// closing log line.
+pub fn wire_totals() -> (u64, u64, u64) {
+    let s = &STATS;
+    (s.wire_sent.load(Relaxed), s.wire_recv.load(Relaxed), s.bytes_seen.load(Relaxed))
 }
 
 /// A `file` record for each regular file sent (or that would be) in JSON mode.

@@ -232,15 +232,15 @@ pub struct Printer {
 impl Printer {
     pub fn print(&self, item: &Item) {
         crate::progress::seen(item.kind, if item.kind == T_DIR { 0 } else { item.size });
-        if self.quiet {
-            return;
-        }
-        if let Some(text) = line(item, self.links, self.ungrouped, self.raw_names) {
+        let Some(text) = line(item, self.links, self.ungrouped, self.raw_names) else { return };
+        crate::logfile::line_bytes(&text[..text.len() - 1]);
+        if !self.quiet {
             crate::progress::ui_write(false, &text);
         }
     }
 
     pub fn note(&self, text: &str) {
+        crate::logfile::line(text);
         if !self.quiet {
             crate::progress::ui_write(false, format!("{text}\n").as_bytes());
         }

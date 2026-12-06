@@ -224,6 +224,7 @@ xs-rs -r host:/srv/www/                      # one path and no destination lists
 | `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
 | `--list-only`, or one path and no destination | list the sources as rsync does, here or on a server, opening no file; `--no-h` prints sizes ungrouped |
 | `-v`, `-i`, `-q`, `--out-format`, `-8` | output; `-v` ends with rsync's `sent … received …` summary |
+| `--log-file=FILE`, `--log-file-format=FMT` | rsync's log: stamped lines for each changed item (`%i %n%L` by default), every diagnostic and the totals, whatever `-q` says |
 | `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
 | `--install HOST`, `--force` | install this version on a host (`--force` replaces a newer one) |
 | `--no-fallback` | fail, rather than run rsync, when the remote has no xs-rs |
@@ -246,7 +247,7 @@ yet have:
   `--max-size`/`--min-size` and `--exclude-from` are refused.
 - **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
   are refused.
-- **Other C++-only features:** `--link-dest`, `--log-file`, copy-on-write clones, disk-image
+- **Other C++-only features:** `--link-dest`, copy-on-write clones, disk-image
   writing, HTTP downloads and archive packing.
 
 All `--delete-WHEN` timings delete at the end, once every file is in place, as the C++ engine does.

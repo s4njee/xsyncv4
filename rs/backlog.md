@@ -467,8 +467,21 @@ Real but less common uses, roughly in order:
   `dirs` slot is now sent and read, as the C++ engine does. Left: with an explicit `--rsync-path`, a
   server without `PF_LIST` is an error rather than a fallback to rsync (`list_wire_test`), as for a missing
   program.
-- **P2-4 Logging.** `--log-file`, `--log-file-format`, and the complete `--out-format` escape set
-  (`%i %n %L %l %b %c %f %M %o %p %t %u %g`, with widths).
+- **P2-4 Logging.** Done (2026-12-06): `--log-file` and `--log-file-format` write rsync's log, not the C++
+  mirror of stdout (`src/logfile.rs`, `tests/logfile.rs`). Lines are stamped `YYYY/MM/DD HH:MM:SS [pid] `:
+  "building file list" or "receiving file list", each changed item in the log's format, every diagnostic,
+  and rsync's one-line totals (or `-v`/`--stats`'s summary, even under `-q`). As rsync: a dry run logs no
+  regular file and no deletion; a deletion on the far side is logged only with `-v`/`-i`; a log that cannot
+  be opened is reported and ignored. `--out-format` gains `%p %M %B %U %G %C %c`, and keeps daemon-only and
+  unknown escapes as written. `-v` (or itemized output) prints and logs rsync's "created directory DEST",
+  and `-q` now wins over `-v` in either order. A comparison of the logs against rsync's matches locally,
+  pushing and pulling (new, unchanged, `--delete`, `-n`, `-q`, `-avq`, `-i`, every escape).
+  Approximations: `%b` is the file's size, not the bytes on the wire; `%c` is 16 for a pushed file, else 0;
+  on a pull `%M %B %U %G` read the destination copy, so a dry run leaves them empty (rsync takes them from
+  the file list). Left: deletions print and log in path order after the items, where rsync's delete-during
+  lists each directory's first; `-vv`'s debug lines; `--mkpath`'s "created N directories for PATH", and
+  without `--mkpath` a missing parent should fail (rsync exits 11; xs-rs creates it). The C++ oracle's
+  `output_test`/`error_test` still expect the C++ log and error summary, as before this change.
 - **P2-5 Devices.** `--copy-devices`, `--write-devices`, and creating device nodes as root (`-D` currently
   only covers metadata of existing nodes). `--specials` and `--devices` apart, and rsync's
   `skipping non-regular file "NAME"` for whatever is left out (the sender's, relayed on a pull).
