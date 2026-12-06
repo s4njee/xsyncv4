@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
+use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
@@ -445,6 +445,12 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
     }
     infile.finished = true;
     infile.file.set_len(total as u64)?;
+    if opts.sparse {
+        crate::sparse::compact(&infile.file)?;
+    }
+    if opts.fsync {
+        infile.file.sync_all()?;
+    }
     let attrs = infile.attrs.clone().unwrap_or_default();
     idmap::chown_file(&infile.file, opts, &attrs);
     // `attrs.mode` is already `file_mode`'s answer.
@@ -465,6 +471,23 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
             Err(error)
         }
     }
+}
+
+/// A whole new file's contents: reserved first with `--preallocate`, holes left with
+/// `--sparse`, on disk before it is published with `--fsync`.
+fn write_contents(file: &File, bytes: &[u8], opts: &Options) -> io::Result<()> {
+    if opts.preallocate {
+        crate::sparse::preallocate(file, bytes.len() as u64);
+    }
+    crate::sparse::write_at(file, bytes, 0)?;
+    if opts.sparse {
+        // Trailing zeros were skipped: the length must still be the source's.
+        file.set_len(bytes.len() as u64)?;
+    }
+    if opts.fsync {
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Write a small file under a temporary name in `dir` and rename it into place, with the
@@ -488,12 +511,12 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
             Err(error) => return Err(error),
         }
     }
-    let Some((temp, mut file)) = made else {
+    let Some((temp, file)) = made else {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a temporary file"));
     };
     let _guard = TempGuard::new(&dir.path.join(OsString::from_vec(temp.clone())), &dir.path.join(OsStr::from_bytes(name)), None);
     let result = (|| {
-        file.write_all(bytes)?;
+        write_contents(&file, bytes, opts)?;
         let uid = (opts.owner && ffi::is_root() && attrs.uid != ffi::effective_uid()).then_some(attrs.uid);
         let gid = (opts.group && ffi::can_set_gid(attrs.gid) && Some(attrs.gid) != dir.new_gid).then_some(attrs.gid);
         if uid.is_some() || gid.is_some() {
@@ -526,11 +549,10 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
 }
 
 fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {
-    let (temp, mut file) = create_temp(path_dir, name)?;
+    let (temp, file) = create_temp(path_dir, name)?;
     let _guard = TempGuard::new(&temp, final_path, None);
     let result = (|| {
-        file.write_all(bytes)?;
-        file.set_len(bytes.len() as u64)?;
+        write_contents(&file, bytes, opts)?;
         idmap::chown_file(&file, opts, attrs);
         file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777))?;
         if let Some((atime, mtime)) = file_times(opts, attrs) {

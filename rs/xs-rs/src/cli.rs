@@ -107,7 +107,7 @@ impl Cli {
             "human-readable" => self.human = if on { self.human.saturating_add(1) } else { 0 },
             "dry-run" => self.options.dry_run = on,
             "partial" => self.options.partial = on,
-            "whole-file" => self.options.whole_file = on,
+            "whole-file" | "W" => self.options.whole_file = on,
             "ignore-times" => self.options.ignore_times = on,
             "8-bit-output" => self.options.raw_names = on,
             "local-peer" => self.options.local_peer = on,
@@ -141,6 +141,9 @@ impl Cli {
                 }
             }
             "open-noatime" => self.options.open_noatime = on,
+            "sparse" | "S" => self.options.sparse = on,
+            "fsync" => self.options.fsync = on,
+            "preallocate" => self.options.preallocate = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -210,8 +213,6 @@ const UNSUPPORTED: &[&str] = &[
     "early-input",
     "remote-option",
     "contimeout",
-    "fsync",
-    "preallocate",
     "block-size",
     "checksum-choice",
     "cc",
@@ -552,11 +553,16 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "8-bit-output"
                 | "local-peer"
                 | "whole-file"
+                | "W"
+                | "S"
                 | "ignore-times"
                 | "protect-args"
                 | "secluded-args"
                 | "blocking-io"
                 | "open-noatime"
+                | "sparse"
+                | "fsync"
+                | "preallocate"
                 | "executability"
                 | "atimes"
                 | "U"
@@ -635,7 +641,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     'x' => cli.options.one_fs = cli.options.one_fs.saturating_add(1),
                     'O' => return Err("-O/--omit-dir-times is not supported by xs-rs yet".into()),
                     'J' => return Err("-J/--omit-link-times is not supported by xs-rs yet".into()),
-                    'S' => return Err("-S/--sparse is not supported by xs-rs yet".into()),
+                    'S' => cli.options.sparse = true,
                     'm' => return Err("-m/--prune-empty-dirs is not supported by xs-rs yet".into()),
                     'A' => {
                         cli.options.acls = true;
@@ -851,11 +857,11 @@ mod tests {
 
     #[test]
     fn flags_that_change_a_transfer_are_refused_until_implemented() {
-        for option in ["-O", "-J", "-S", "-m", "-axhPO", "-avuJ"] {
+        for option in ["-O", "-J", "-m", "-axhPO", "-avuJ"] {
             let error = parse(args(&[option, "src", "dst"])).unwrap_err();
             assert!(error.contains("not supported by xs-rs"), "{option}: {error}");
         }
-        for option in ["-ah", "-u", "-c", "-x", "-xx", "-avuc"] {
+        for option in ["-ah", "-u", "-c", "-x", "-xx", "-avuc", "-aS", "--no-W"] {
             assert!(parse(args(&[option, "src", "dst"])).is_ok(), "{option}");
         }
         assert_eq!(parse(args(&["-axx", "src", "dst"])).unwrap().options.one_fs, 2);

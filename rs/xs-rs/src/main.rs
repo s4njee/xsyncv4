@@ -21,6 +21,7 @@ mod resume;
 mod scan;
 mod remote;
 mod signals;
+mod sparse;
 mod transfer;
 mod xattr;
 
@@ -65,6 +66,9 @@ const SUPPORTED: u64 = feature::CORE
     | feature::EXECUTABILITY
     | feature::ATIMES
     | feature::OPEN_NOATIME
+    | feature::SPARSE
+    | feature::FSYNC
+    | feature::PREALLOCATE
     | feature::DRY_RUN;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
@@ -127,17 +131,33 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.open_noatime {
         features &= !feature::OPEN_NOATIME;
     }
+    // The receiver's layout: asked of a receiving peer only. A pulling client writes itself.
+    if !options.sparse || role != b'R' {
+        features &= !feature::SPARSE;
+    }
+    if !options.fsync || role != b'R' {
+        features &= !feature::FSYNC;
+    }
+    if !options.preallocate || role != b'R' {
+        features &= !feature::PREALLOCATE;
+    }
     features
 }
 
 /// The first attribute option the client asked for that the negotiated set lacks.
-fn missing_attribute_feature(options: &Options, features: u64) -> Option<&'static str> {
+fn missing_attribute_feature(options: &Options, features: u64, role: u8) -> Option<&'static str> {
     if options.executability && !options.perms && features & feature::EXECUTABILITY == 0 {
         Some("--executability")
     } else if options.atimes > 0 && features & feature::ATIMES == 0 {
         Some("--atimes")
     } else if options.open_noatime && features & feature::OPEN_NOATIME == 0 {
         Some("--open-noatime")
+    } else if options.sparse && role == b'R' && features & feature::SPARSE == 0 {
+        Some("--sparse")
+    } else if options.fsync && role == b'R' && features & feature::FSYNC == 0 {
+        Some("--fsync")
+    } else if options.preallocate && role == b'R' && features & feature::PREALLOCATE == 0 {
+        Some("--preallocate")
     } else {
         None
     }
@@ -362,6 +382,8 @@ fn server<R: Read, W: Write + Send + 'static>(
     hello.options.executability = features & feature::EXECUTABILITY != 0;
     hello.options.atimes = u8::from(features & feature::ATIMES != 0);
     hello.options.open_noatime = features & feature::OPEN_NOATIME != 0;
+    hello.options.fsync = features & feature::FSYNC != 0;
+    hello.options.preallocate = features & feature::PREALLOCATE != 0;
     // As the C++ server keeps its own: rules given on the server's command line (an
     // explicitly configured --rsync-path), since the client's never travel.
     hello.options.chmod_rules = server_options.chmod_rules.clone();
@@ -642,7 +664,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.wait();
         return Ok(4);
     }
-    if let Some(option) = missing_attribute_feature(&cli.options, features) {
+    if let Some(option) = missing_attribute_feature(&cli.options, features, role) {
         eprintln!("xs-rs: peer does not support {option}");
         let _ = child.kill();
         let _ = child.wait();
@@ -763,6 +785,12 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             (Vec::new(), Vec::new())
         };
         let config = Config::Chown { user, group }.encode();
+        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::SPARSE != 0 {
+        let config = Config::Sparse.encode();
         xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
         output.flush()?;
         control.note_write(true);
@@ -900,6 +928,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
 fn main() {
     // Before any thread starts, so that every thread inherits the blocked signals.
     signals::install(std::env::args_os().any(|arg| arg == "--server"));
+    // Reading the umask sets it for a moment: done here, no other thread can create a file
+    // under the wrong mask meanwhile.
+    ffi::current_umask();
     let mut cli = match cli::parse(std::env::args_os().skip(1).collect()) {
         Ok(cli) => cli,
         Err(message) => {

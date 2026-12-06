@@ -446,6 +446,11 @@ pub struct Options {
     pub atimes: u8,
     /// `--open-noatime`, negotiated with `PF_OPEN_NOATIME`: the sender reads with O_NOATIME.
     pub open_noatime: bool,
+    /// `-S`: the receiver leaves runs of zeros as holes (`PF_SPARSE`, then `F_SPARSE_CONFIG`).
+    pub sparse: bool,
+    /// `--fsync` and `--preallocate`, on the receiver (xs-rs-only feature bits).
+    pub fsync: bool,
+    pub preallocate: bool,
     pub am_server: bool,
     pub pushing: bool,
     pub local_peer: bool,
@@ -527,6 +532,9 @@ impl Default for Options {
             executability: false,
             atimes: 0,
             open_noatime: false,
+            sparse: false,
+            fsync: false,
+            preallocate: false,
             am_server: false,
             pushing: false,
             local_peer: false,

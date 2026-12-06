@@ -129,6 +129,10 @@ pub mod feature {
     /// honours HELLO's `dry_run` option. xs-rs 0.1.0 ignored that option and wrote, so a
     /// pushing dry run requires this bit before anything is sent.
     pub const DRY_RUN: u64 = 1 << 40;
+    /// xs-rs only: the receiver fsyncs each file before publishing it (`--fsync`).
+    pub const FSYNC: u64 = 1 << 41;
+    /// xs-rs only: the receiver reserves each file's space before writing it (`--preallocate`).
+    pub const PREALLOCATE: u64 = 1 << 42;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

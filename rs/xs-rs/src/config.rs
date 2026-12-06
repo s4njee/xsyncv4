@@ -51,6 +51,9 @@ fn read_config_frame<R: Read>(reader: &mut R, allow_keepalive: bool) -> io::Resu
         if kind == frame_type::ACL_CONFIG && len != 1 {
             return protocol::bad("protocol error: malformed or unnegotiated ACL configuration");
         }
+        if kind == frame_type::SPARSE_CONFIG && len != 1 {
+            return protocol::bad("protocol error: malformed or unnegotiated sparse configuration");
+        }
         let mut payload = vec![0u8; len as usize];
         reader.read_exact(&mut payload).map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => io::Error::new(io::ErrorKind::InvalidData, "connection closed inside a frame"),
@@ -170,6 +173,16 @@ pub(crate) fn read_configuration<R: Read, W: Write>(
             options.ownership.group = group;
             options.ownership.group_set = true;
         }
+    }
+    if features & feature::SPARSE != 0 {
+        let frame = config_frame(reader, control.keepalive_enabled())?;
+        let config = Config::decode(frame.kind, &frame.payload, features)
+            .map_err(|error| (2, format!("protocol error: {error}")))?;
+        if frame.kind != frame_type::SPARSE_CONFIG || config != Config::Sparse {
+            return Err((2, "protocol error: malformed sparse configuration".into()));
+        }
+        // Only a receiving server writes; a sender has nothing to lay out.
+        options.sparse = role == b'R';
     }
     if features & feature::RELATIVE != 0 {
         let frame = config_frame(reader, control.keepalive_enabled())?;

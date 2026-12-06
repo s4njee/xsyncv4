@@ -7,7 +7,6 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -118,11 +117,15 @@ pub(super) fn open_infile(
     link_key: Option<crate::protocol::HardlinkKey>,
     prefix: ResumePrefix,
     delta: bool,
-    partial: bool,
+    opts: &Options,
 ) -> io::Result<InFile> {
+    let partial = opts.partial;
     let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
     let final_path = dir.dest.join(OsStr::from_bytes(&name));
     let (temp, file) = create_temp(&dir.dest, &name)?;
+    if opts.preallocate {
+        crate::sparse::preallocate(&file, u64::try_from(total).unwrap_or(0));
+    }
     let prefix_ok = prefix.is_empty() || resume::restore_prefix(&file, &final_path, &prefix).is_ok();
     let kept = (partial && prefix_ok).then(|| Arc::new(AtomicI64::new(prefix.size.max(0))));
     let guard = TempGuard::new(&temp, &final_path, kept.clone());
@@ -336,7 +339,7 @@ pub(super) fn process_data(
                             added_bytes += prefix.size as u64;
                         }
                         let restore = if prefix.size > 0 { offered.copied().unwrap_or_default() } else { ResumePrefix::default() };
-                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts.partial)?)
+                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts)?)
                     }
                 };
                 if infile.total != Some(total) {
@@ -367,7 +370,7 @@ pub(super) fn process_data(
                                     written = Err(error);
                                     break;
                                 }
-                                if let Err(error) = infile.file.write_all_at(&scratch, at as u64) {
+                                if let Err(error) = crate::sparse::write_at(&infile.file, &scratch, at as u64) {
                                     written = Err(error);
                                     break;
                                 }
@@ -375,7 +378,7 @@ pub(super) fn process_data(
                             }
                             written
                         } else {
-                            infile.file.write_all_at(bytes, offset as u64)
+                            crate::sparse::write_at(&infile.file, bytes, offset as u64)
                         };
                         if written.is_err() {
                             infile.ok = false;
@@ -440,7 +443,7 @@ pub(super) fn process_data(
                             added_bytes += prefix.size as u64;
                         }
                         let restore = if prefix.size > 0 { offered.copied().unwrap_or_default() } else { ResumePrefix::default() };
-                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts.partial)?)
+                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts)?)
                     }
                 };
                 if infile.prefix != prefix.size || infile.delta != is_delta {

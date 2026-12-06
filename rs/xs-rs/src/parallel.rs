@@ -162,6 +162,13 @@ pub struct WriteDone {
 }
 
 fn write_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
+    if crate::sparse::enabled() {
+        return crate::sparse::write_runs(bytes, offset as u64, |run, at| write_all_at(fd, run, at as i64));
+    }
+    write_all_at(fd, bytes, offset)
+}
+
+fn write_all_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
     let mut done = 0usize;
     while done < bytes.len() {
         let count = unsafe {

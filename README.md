@@ -212,6 +212,7 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `-z`, `--compress-level=N`, `--skip-compress=LIST`, `--compress-choice=zstd\|none` | compression |
 | `--no-auto-compress` | never compress a push unless `-z` is given |
 | `-P`, `--partial`, `-W`, `-I` | resume, whole-file, ignore times |
+| `-S`, `--preallocate`, `--fsync` | leave runs of zeros as holes, reserve space first, flush each file before it is published |
 | `--delete`, `--delete-before`/`-during`/`-delay`/`-after`, `--delete-excluded`, `--force`, `--max-delete=N`, `--ignore-errors` | deletion, with protect (`P`) and perishable rules; skipped after a source I/O error |
 | `-u`, `-c`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window=N`, `-x`/`-xx` | what to compare and where to stop |
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal), statistics, size units |
@@ -239,7 +240,7 @@ anything.
 xs-rs covers the everyday rsync options. Compared with rsync and the C++ engine, it does **not**
 yet have:
 
-- **Some selection and write modes.** `--inplace`, `--safe-links`, `-S`, `-m`, `-O`, `-J`,
+- **Some selection and write modes.** `--inplace`, `--safe-links`, `-m`, `-O`, `-J`,
   `--max-size`/`--min-size` and `--exclude-from` are refused.
 - **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
   are refused.

@@ -300,6 +300,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
 ) -> io::Result<i32> {
+    crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
     let mut identity = Encoder::new();

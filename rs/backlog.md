@@ -438,8 +438,13 @@ Real but less common uses, roughly in order:
     extension (a feature bit at 41+ and a config frame), because a local copy's receiver is a server child.
   - `skipping non-regular file "NAME"` is not printed for a link without `-l` or a special without `-D`
     (`executability_test`, `-rU` in `times_test`); see P2-5.
-- **P2-2 Sparse and allocation.** `-S`/`--sparse` (the wire has `SPARSE_CONFIG`; reference `src/sparse.cpp`),
-  `--preallocate`, `--fsync`.
+- **P2-2 Sparse and allocation.** Done (2026-12-06): `-S`/`--sparse` is negotiated with `PF_SPARSE` and
+  `F_SPARSE_CONFIG`, as the C++ engine does, so it works with either engine receiving. The receiver skips
+  zero blocks as it writes and punches out the zeros a delta or resume prefix copied (`sparse_compact`).
+  `--preallocate` and `--fsync` are xs-rs-only feature bits (41 and 42): a receiving C++ xs refuses them
+  with exit 4; a pull needs nothing of the sender (`tests/layout.rs`). On the way: `--no-W` and `--no-S`
+  are accepted, and the umask is read before any thread starts (reading it sets it for a moment, which
+  could leave a file written meanwhile at 0600).
 - **P2-3 Listing.** `--list-only`, and rsync's "one source, no destination lists it" form. Wire: `PF_LIST`.
   Reference: `src/listing.cpp`.
 - **P2-4 Logging.** `--log-file`, `--log-file-format`, and the complete `--out-format` escape set

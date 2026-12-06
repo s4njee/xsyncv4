@@ -455,7 +455,8 @@ pub fn can_set_gid(gid: u32) -> bool {
     ids.uid == 0 || gid == ids.gid || ids.groups.contains(&gid)
 }
 
-/// The process umask, read once.
+/// The process umask, read once. Reading it means setting it, so `main` calls this before
+/// any thread starts.
 pub fn current_umask() -> u32 {
     static UMASK: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *UMASK.get_or_init(|| {
