@@ -7,6 +7,7 @@ mod cli;
 mod compression;
 mod config;
 mod delta;
+mod errors;
 mod ffi;
 mod filter;
 mod idmap;

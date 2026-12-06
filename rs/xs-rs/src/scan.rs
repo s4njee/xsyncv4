@@ -168,7 +168,10 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
             }
             _ => match entry_for(&child, item.name, opts) {
                 Ok(entry) => entry,
-                Err(_) => continue,
+                Err(error) => {
+                    crate::errors::stat_failed(&child, &error, opts.copy_links);
+                    continue;
+                }
             },
         };
         let keep = match entry.meta.kind {
@@ -193,7 +196,10 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
     for item in fs::read_dir(path)? {
         let item = match item {
             Ok(item) => item,
-            Err(_) => continue,
+            Err(error) => {
+                crate::errors::opendir_failed(path, &error);
+                continue;
+            }
         };
         let name = item.file_name().as_bytes().to_vec();
         if name.is_empty() || name == b"." || name == b".." {
@@ -204,7 +210,10 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
         // the directory's fd, as linux_scan.cpp does, rather than a walk of the whole path.
         let entry = match if opts.copy_links { entry_for(&child, name, opts) } else { item.metadata().and_then(|m| entry_from(&child, name, &m)) } {
             Ok(entry) => entry,
-            Err(_) => continue,
+            Err(error) => {
+                crate::errors::stat_failed(&child, &error, opts.copy_links);
+                continue;
+            }
         };
         let keep = match entry.meta.kind {
             T_LNK => opts.links || opts.copy_links,

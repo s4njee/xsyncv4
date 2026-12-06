@@ -249,7 +249,11 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         ),
         (None, None) => {
             let own = Arc::new(filters.in_directory(&path, false));
-            (scan::scan_dir_filtered(&path, opts, &own, &rel).unwrap_or_default(), own)
+            let entries = scan::scan_dir_filtered(&path, opts, &own, &rel).unwrap_or_else(|error| {
+                crate::errors::opendir_failed(&path, &error);
+                Vec::new()
+            });
+            (entries, own)
         }
     };
     let rel = &rel[..];
@@ -482,6 +486,11 @@ fn send_large(
         }
     }
     if ranges && prefix.is_empty() && planned >= crate::parallel::RANGE_MIN {
+        if let Err(error) = File::open(&entry.path) {
+            crate::errors::open_failed(&entry.path, &error);
+            record(fail_record(id, idx), block);
+            return flush_data(s, block, compress);
+        }
         let jobs = crate::parallel::effective_jobs(opts.jobs);
         let complete = crate::parallel::read_ranges(
             &entry.path,
@@ -499,6 +508,12 @@ fn send_large(
                 Ok(())
             },
         )?;
+        if !complete {
+            crate::errors::report(
+                crate::errors::PARTIAL,
+                &format!("read errors mapping \"{}\": the file shrank or could not be read", entry.path.display()),
+            );
+        }
         flush_data(s, block, compress)?;
         let mut e = Encoder::new();
         e.var(id as u64).var(idx as u64).byte(rec::END);
@@ -513,7 +528,12 @@ fn send_large(
     }
     let mut file = match File::open(&entry.path) {
         Ok(file) => file,
-        Err(_) => return flush_data(s, block, compress),
+        Err(error) => {
+            // The receiver is told, so it does not wait for the file.
+            crate::errors::open_failed(&entry.path, &error);
+            record(fail_record(id, idx), block);
+            return flush_data(s, block, compress);
+        }
     };
     let mut buffer = vec![0u8; protocol::BLOCK_TARGET];
     let mut offset = prefix.size.max(0) as u64;
@@ -533,7 +553,8 @@ fn send_large(
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+                Err(error) => {
+                    crate::errors::read_failed(&entry.path, &error);
                     failed = true;
                     break;
                 }
@@ -603,7 +624,10 @@ fn send_delta(
     let (processed, status, sum) = match matched {
         Ok(result) if result.ok => (result.processed, 0u8, result.sum),
         Ok(result) => (result.processed, 2u8, result.sum),
-        Err(_) => (0, 2u8, [0u64; 2]),
+        Err(error) => {
+            crate::errors::open_failed(&entry.path, &error);
+            (0, 2u8, [0u64; 2])
+        }
     };
     flush_data(s, block, compress)?;
     let mut e = Encoder::new();
@@ -651,7 +675,10 @@ fn send_task(s: &Sending, task: &ReadTask, block: &mut Vec<u8>, contents: &mut V
                         flush_data(s, block, s.compress && !block_skip)?;
                     }
                 }
-                Err(_) => record(fail_record(id, idx), block),
+                Err(error) => {
+                    crate::errors::open_failed(&entry.path, &error);
+                    record(fail_record(id, idx), block)
+                }
             }
         } else {
             flush_data(s, block, s.compress && !block_skip)?;
@@ -740,8 +767,9 @@ fn send_worker(s: &Sending, prefers_walk: bool) {
                 state.flushed == state.workers
             };
             if last {
+                // The worst per-file error, which the receiver returns in DONE.
                 let mut end = Encoder::new();
-                end.var(0);
+                end.var(crate::errors::code() as u64);
                 if let Err(error) = s.tx.send_bounded(frame_type::DATA_END, end.bytes) {
                     s.fail(&error);
                 }
