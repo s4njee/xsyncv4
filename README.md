@@ -973,3 +973,38 @@ including IDs present on only one machine and real sudo elevation on both ends.
 | `src/pool.h` | two-queue worker pool |
 | `src/progress.cpp` | live progress display |
 | `src/filter.cpp` | rsync include/exclude rules |
+
+## Changelog
+
+### 2026-10-22
+
+- Packed small DATA records across directory NEEDs instead of one tiny DATA frame per NEED, and stopped automatic compression from spending zstd on listings below 16 KiB; explicit `-z` still compresses every listing.
+- Flushed a worker's partial DATA block when it goes idle, and capped automatic compression at level 3 so a transient writer stall cannot escalate to level 6; explicit `-z` keeps the adaptive rule.
+- Split `transfer.rs` into `transfer/sender.rs` for the sender engine, `transfer/outbox.rs` for the writer thread and frame queue, and `transfer/event.rs` for receiver output events and progress acknowledgments.
+- Shared the CHUNK record encoding between the ranged and sequential read paths.
+
+### 2026-10-21
+
+- Added parallel workers: `-j/--jobs` with a default of 4, explicit `-jN` splitting one large file into 4 MiB ranges, and refusal of unknown or unsupported options.
+- Added `PF_RESUME` for resuming partial files after verifying and re-hashing the destination prefix.
+- Added `PF_DELTA` for transferring changed files from destination signatures with block matching and final verification.
+- Made the no-op receiver reuse the destination listing and write only attributes that differ, beating xs-c++ on congress-sample noop.
+- Added filters, relative paths and files-from (`PF_FILTERS`, `PF_RELATIVE`, `PF_FILES_FROM`).
+- Added extended attributes (`PF_XATTRS`, `PF_XATTR_STREAM`) with streamed large values and receiver-side set/remove.
+- Added POSIX ACLs (`PF_ACL_POSIX`) with configuration negotiation, access/default records and application on receipt.
+- Split the receiver into `transfer/receiver.rs` for coordination plus `transfer/receiver/dir.rs` for listing comparison and `transfer/receiver/data.rs` for DATA records and file publication.
+- Removed the unused `FileRequests.dirs` field and its dead-code suppression.
+
+### 2026-10-20
+
+- Added the post-HELLO configuration frames for IO, compression, xattrs, ACLs, ownership, sparse files, link destinations, relative and files-from paths, filters, deletion, pruning and output.
+- Added the xs-rs Linux client and server, which copy trees to and from the C++ xs in both directions.
+- Added zstd-compressed directory listings and data blocks with the C++ suffix policy and adaptive levels.
+- Added user and group name mapping and `--chown` overrides.
+- Added keepalives, bandwidth limits and idle timeouts.
+- Added itemized output, directory output metadata and progress acknowledgments.
+- Added hard-link preservation on DIR entries, DATA records and the receiver.
+- Split the transfer engine into `transfer.rs` for the sender and shared helpers, with the receiver, hard links and destination files in `transfer/receiver.rs`, `transfer/hardlink.rs` and `transfer/file.rs`.
+- Moved the post-HELLO configuration reader from `main.rs` into `config.rs`.
+- Reused `scan::kind_of` instead of keeping a second metadata-kind mapping.
+- Shared partial-file creation between the CHUNK and END paths.
