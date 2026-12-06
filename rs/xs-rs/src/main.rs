@@ -16,6 +16,7 @@ mod parallel;
 mod protocol;
 mod resume;
 mod scan;
+mod signals;
 mod transfer;
 mod xattr;
 
@@ -821,6 +822,8 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
 }
 
 fn main() {
+    // Before any thread starts, so that every thread inherits the blocked signals.
+    signals::install(std::env::args_os().any(|arg| arg == "--server"));
     let mut cli = match cli::parse(std::env::args_os().skip(1).collect()) {
         Ok(cli) => cli,
         Err(message) => {

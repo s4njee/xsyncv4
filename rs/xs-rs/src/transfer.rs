@@ -60,3 +60,4 @@ mod sender;
 
 pub use receiver::run_receiver;
 pub use sender::run_sender;
+pub(crate) use file::abandon_temps;

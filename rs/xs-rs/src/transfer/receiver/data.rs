@@ -9,7 +9,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileExt;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use xs_wire::resume::ResumePrefix;
@@ -27,7 +27,8 @@ use crate::xattr;
 use crate::parallel::{WriteDone, WritePool};
 
 use crate::transfer::file::{
-    add_range, contiguous, covered_from, create_temp, finish_infile, reserve_chunk, write_whole, DestDir, InFile, Stat,
+    add_range, contiguous, covered_from, create_temp, finish_infile, reserve_chunk, write_whole, DestDir, InFile,
+    Stat, TempGuard,
 };
 use crate::transfer::hardlink::HardLinks;
 use crate::transfer::event::{taken_event, transferred_code};
@@ -104,6 +105,7 @@ pub(super) fn data_prefix(d: &mut Decoder<'_>) -> io::Result<ResumePrefix> {
     Ok(ResumePrefix { size, ..ResumePrefix::default() })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn open_infile(
     dir: &RecvDir,
     entry: &EntryMeta,
@@ -112,13 +114,18 @@ pub(super) fn open_infile(
     link_key: Option<crate::protocol::HardlinkKey>,
     prefix: ResumePrefix,
     delta: bool,
+    partial: bool,
 ) -> io::Result<InFile> {
     let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
     let final_path = dir.dest.join(OsStr::from_bytes(&name));
     let (temp, file) = create_temp(&dir.dest, &name)?;
     let prefix_ok = prefix.is_empty() || resume::restore_prefix(&file, &final_path, &prefix).is_ok();
+    let kept = (partial && prefix_ok).then(|| Arc::new(AtomicI64::new(prefix.size.max(0))));
+    let guard = TempGuard::new(&temp, &final_path, kept.clone());
     Ok(InFile {
         temp,
+        _guard: guard,
+        kept,
         file,
         final_path,
         ranges: Vec::new(),
@@ -322,7 +329,7 @@ pub(super) fn process_data(
                             added_bytes += prefix.size as u64;
                         }
                         let restore = if prefix.size > 0 { offered.copied().unwrap_or_default() } else { ResumePrefix::default() };
-                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta)?)
+                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts.partial)?)
                     }
                 };
                 if infile.total != Some(total) {
@@ -368,6 +375,7 @@ pub(super) fn process_data(
                         }
                     }
                     add_range(&mut infile.ranges, offset, end);
+                    infile.note_kept();
                     added_bytes += length as u64;
                 } else {
                     infile.pending += 1;
@@ -419,7 +427,7 @@ pub(super) fn process_data(
                             added_bytes += prefix.size as u64;
                         }
                         let restore = if prefix.size > 0 { offered.copied().unwrap_or_default() } else { ResumePrefix::default() };
-                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta)?)
+                        vacant.insert(open_infile(dir, &entry, total, before, link_key.clone(), restore, is_delta, opts.partial)?)
                     }
                 };
                 if infile.prefix != prefix.size || infile.delta != is_delta {
@@ -458,6 +466,7 @@ pub(super) fn apply_write(done: WriteDone, infiles: &mut HashMap<(u32, u32, u32)
     };
     infile.pending = infile.pending.saturating_sub(1);
     add_range(&mut infile.ranges, done.start, done.end);
+    infile.note_kept();
     Ok(Some(done.key))
 }
 

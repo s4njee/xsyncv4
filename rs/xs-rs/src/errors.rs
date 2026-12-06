@@ -95,7 +95,7 @@ mod tests {
     #[test]
     fn os_errors_read_as_rsync_prints_them() {
         assert_eq!(describe(&io::Error::from_raw_os_error(13)), "Permission denied (13)");
-        assert_eq!(rank(PARTIAL) > rank(VANISHED), true);
+        assert!(rank(PARTIAL) > rank(VANISHED));
         assert!(rank(12) > rank(PARTIAL));
     }
 }

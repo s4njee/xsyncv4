@@ -2,15 +2,15 @@
 //! publication, directory creation, and the before/after listing used to compare.
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::acls;
 use crate::ffi;
@@ -108,6 +108,10 @@ impl From<&fs::Metadata> for Stat {
 
 pub(super) struct InFile {
     pub(super) temp: PathBuf,
+    /// Keeps the temporary file registered for signal cleanup while this exists.
+    pub(super) _guard: TempGuard,
+    /// With --partial: the verified prefix a signal may keep (`kept_prefix`).
+    pub(super) kept: Option<Arc<AtomicI64>>,
     pub(super) file: File,
     pub(super) final_path: PathBuf,
     pub(super) ranges: Vec<(i64, i64)>,
@@ -132,6 +136,15 @@ pub(super) struct InFile {
     pub(super) delta_sum: [u64; 2],
     /// A basis block or temp write failed; the attempt drains but never publishes.
     pub(super) ok: bool,
+}
+
+impl InFile {
+    /// After a range is written: what a signal may keep under --partial.
+    pub(super) fn note_kept(&self) {
+        if let Some(kept) = &self.kept {
+            kept.store(kept_prefix(&self.ranges, self.prefix, self.total.unwrap_or(0)), Ordering::Relaxed);
+        }
+    }
 }
 
 pub(super) fn add_range(ranges: &mut Vec<(i64, i64)>, start: i64, end: i64) {
@@ -175,6 +188,69 @@ pub(super) fn contiguous(ranges: &[(i64, i64)], total: i64) -> i64 {
         }
     }
     position.min(total)
+}
+
+/// The bytes a `--partial` file can keep: the contiguous run from its resumed prefix.
+pub(super) fn kept_prefix(ranges: &[(i64, i64)], prefix: i64, total: i64) -> i64 {
+    let mut position = prefix.max(0);
+    for &(start, end) in ranges {
+        if start > position {
+            break;
+        }
+        position = position.max(end);
+    }
+    position.min(total)
+}
+
+/// A temporary file being written, so that a signal can clean it up.
+struct OpenTemp {
+    temp: PathBuf,
+    final_path: PathBuf,
+    /// With --partial: the prefix worth keeping (less than 1: none).
+    keep: Option<Arc<AtomicI64>>,
+}
+
+static OPEN_TEMPS: Mutex<Vec<(u64, OpenTemp)>> = Mutex::new(Vec::new());
+static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+/// Registers a temporary file until dropped, which is after it was renamed into place or
+/// removed.
+pub(super) struct TempGuard(u64);
+
+impl TempGuard {
+    pub(super) fn new(temp: &Path, final_path: &Path, keep: Option<Arc<AtomicI64>>) -> Self {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let entry = OpenTemp { temp: temp.to_path_buf(), final_path: final_path.to_path_buf(), keep };
+        OPEN_TEMPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push((id, entry));
+        Self(id)
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        let mut temps = OPEN_TEMPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(at) = temps.iter().position(|(id, _)| *id == self.0) {
+            temps.swap_remove(at);
+        }
+    }
+}
+
+/// The process is stopping on a signal: remove every temporary file, or with --partial
+/// truncate it to its verified prefix and put that in place, as `cleanup_open_outputs`
+/// does. The registry stays locked, so nothing is published after this.
+pub(crate) fn abandon_temps() {
+    let temps = OPEN_TEMPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (_, open) in temps.iter() {
+        let keep = open.keep.as_ref().map_or(0, |keep| keep.load(Ordering::Relaxed));
+        if keep > 0 {
+            let trimmed = OpenOptions::new().write(true).open(&open.temp).and_then(|file| file.set_len(keep as u64));
+            if trimmed.is_ok() && fs::rename(&open.temp, &open.final_path).is_ok() {
+                continue;
+            }
+        }
+        let _ = fs::remove_file(&open.temp);
+    }
+    std::mem::forget(temps);
 }
 
 /// Reserve a chunk before its write is queued. The C++ `std::map<i64,i64>`
@@ -361,6 +437,7 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
     let Some((temp, mut file)) = made else {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a temporary file"));
     };
+    let _guard = TempGuard::new(&dir.path.join(OsString::from_vec(temp.clone())), &dir.path.join(OsStr::from_bytes(name)), None);
     let result = (|| {
         file.write_all(bytes)?;
         let uid = (opts.owner && ffi::is_root() && attrs.uid != ffi::effective_uid()).then_some(attrs.uid);
@@ -398,6 +475,7 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
 
 fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {
     let (temp, mut file) = create_temp(path_dir, name)?;
+    let _guard = TempGuard::new(&temp, final_path, None);
     let result = (|| {
         file.write_all(bytes)?;
         file.set_len(bytes.len() as u64)?;
