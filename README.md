@@ -212,11 +212,14 @@ xs-rs -a -j 8 src/ dst/                      # pin the worker count
 | `-z`, `--compress-level=N`, `--skip-compress=LIST`, `--compress-choice=zstd\|none` | compression |
 | `--no-auto-compress` | never compress a push unless `-z` is given |
 | `-P`, `--partial`, `-W`, `-I` | resume, whole-file, ignore times |
+| `--delete`, `--delete-before`/`-during`/`-delay`/`-after`, `--delete-excluded`, `--force`, `--max-delete=N`, `--ignore-errors` | deletion, with protect (`P`) and perishable rules; skipped after a source I/O error |
+| `-u`, `-c`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window=N`, `-x`/`-xx` | what to compare and where to stop |
+| `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
 | `--chown`, `--numeric-ids` | ownership mapping |
 | `--bwlimit`, `--timeout` | pacing and idle timeouts |
 | `-n`, `--dry-run` | report what would change and write nothing, ending with `would transfer N files (SIZE), delete M` |
-| `-v`, `-i`, `-q`, `--out-format`, `-8` | output |
+| `-v`, `-i`, `-q`, `--out-format`, `-8` | output; `-v` ends with rsync's `sent … received …` summary |
 | `-j N`, `-e CMD`, `--rsync-path=PROG` | workers, remote shell, remote program |
 | `--install HOST`, `--force` | install this version on a host (`--force` replaces a newer one) |
 | `--no-fallback` | fail, rather than run rsync, when the remote has no xs-rs |
@@ -232,18 +235,16 @@ anything.
 
 ## Current limitations
 
-xs-rs 0.1.0 covers the core transfer path. Compared with rsync and the C++ engine, it does **not**
+xs-rs covers the everyday rsync options. Compared with rsync and the C++ engine, it does **not**
 yet have:
 
-- **Deletion.** `--delete` and its variants are refused.
-- **Other comparison and selection modes.** `-c`, `-u`, `--size-only`, `--existing`,
-  `--ignore-existing`, `-x`, `-S`, `-m`, `-O` and `-J` are refused: files are compared by size and
-  modification time.
-- **A progress display.** xs-rs prints only `-v`/`-i` output; there is no live progress bar and no
-  `--progress=json`.
-- **Other C++-only features:** `--link-dest`, `--chmod`, `--max-size`/`--min-size`,
-  `--modify-window`, `--log-file`, listing mode, copy-on-write clones, disk-image writing, HTTP
-  downloads and archive packing.
+- **Some selection and write modes.** `--inplace`, `--safe-links`, `-S`, `-m`, `-O`, `-J`,
+  `--max-size`/`--min-size` and `--exclude-from` are refused.
+- **Other C++-only features:** `--link-dest`, `--chmod`, `--log-file`, listing mode, copy-on-write
+  clones, disk-image writing, HTTP downloads and archive packing.
+
+All `--delete-WHEN` timings delete at the end, once every file is in place, as the C++ engine does.
+`-xx` needs xs-rs as the sender: the C++ wire carries `-x` as a single flag.
 
 ## How it works
 

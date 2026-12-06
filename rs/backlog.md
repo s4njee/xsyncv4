@@ -33,13 +33,15 @@ python3 tests/difftest.py --rsync "$(command -v rsync)" --xsync rs/target/releas
 | binary | difftest (rsync 3.5.2) |
 |---|---|
 | C++ `xs` (deprecated) | **228 / 228** |
-| `xs-rs` | **118 / 228** (97 before P0) |
+| `xs-rs` | **183 / 228** (118 after P0, 97 before) |
 
 Before P0, of xs-rs's 131 failures, 79 were options it refuses (mostly `--delete` and its variants), and **52
-were wrong behaviour in features it claims to have**. P0 (done 2026-12-06) fixed that second group; of the 110
-failures left, all but a handful are options xs-rs refuses with exit 1 or 4. The rest are tracked in P1:
-`no_r_dir_skipped` and `no_r_files_and_dir` (P1-7), the error codes of P1-7, and `dirs_no_recursion_no_slash`
-(a directory's mtime under `-d` without `-r`; see P0-4).
+were wrong behaviour in features it claims to have**. P0 (done 2026-12-06) fixed that second group, and the
+everyday-behaviour step (P1-1 to P1-4, done 2026-12-06) the deletion and comparison options. Of the 45
+failures left, most are options xs-rs refuses (`--inplace`, `--safe-links`, `-O`/`-J`, `--max-size`/`--min-size`,
+`-m`, `--exclude-from`); the rest are tracked in P1-7 (`no_args`, `no_r_*`), P1-8 (remote wildcards), P1-10
+(`hardlinks_H_existing_*`, `hardlinks_H_repeat_itemize`) and P1-11 (`nested_dest_*`, `a_mkpath`,
+`a_dest_parent_missing`).
 
 ## How to read this
 
@@ -190,7 +192,10 @@ Done on 2026-12-06 (86731513). Listed here so P0-3 does not undo it: a pushing `
 
 In priority order. Sizes assume the C++ reference is ported, not redesigned.
 
-### P1-1 `--delete` and its family. **L**, 79 difftest cases
+### P1-1 `--delete` and its family. **L**, 79 difftest cases. Done
+Done on 2026-12-06 (a1db1ba5). Every `--delete-WHEN` deletes at the end, after every file is in place, as the
+C++ engine does. `tests/everyday.rs` runs each case locally, xs-rs to xs-rs, and with the C++ xs in both roles.
+
 **Options:**
 - `--delete`, `--delete-before`, `--delete-during` / `--del`, `--delete-delay`, `--delete-after`,
   `--delete-excluded`.
@@ -214,7 +219,10 @@ In priority order. Sizes assume the C++ reference is ported, not redesigned.
 - Every `*delete*` and `max_delete_*` difftest case passes, in all three interop directions.
 - `-n --delete` previews the deletions in the summary's `delete M`.
 
-### P1-2 `-x` / `--one-file-system` (and `-xx`). **S**
+### P1-2 `-x` / `--one-file-system` (and `-xx`). **S**. Done
+Done on 2026-12-06 (a1db1ba5). The test reaches a tmpfs (`/dev/shm` or `/run`) through `-L`, so it needs no
+mount. `-xx` works only with xs-rs as the sender, since HELLO carries `one_fs` as a flag.
+
 **Spec:**
 - `-x` does not descend into a directory on another device. It still creates the mount-point directory, as
   rsync does.
@@ -226,7 +234,9 @@ In priority order. Sizes assume the C++ reference is ported, not redesigned.
 
 **Reference:** `src/local.cpp`.
 
-### P1-3 Comparison modes. **M**
+### P1-3 Comparison modes. **M**. Done
+Done on 2026-12-06 (a1db1ba5).
+
 **Options:**
 - `-u`/`--update`: skip files that are newer on the receiver.
 - `-c`/`--checksum`: compare contents; C++ already has the wire form, so match its frames.
@@ -242,7 +252,11 @@ In priority order. Sizes assume the C++ reference is ported, not redesigned.
 - `same_second_different_nsec_checksum`, `remote_pull_checksum`;
 - the `hardlinks_H_*` variants of each.
 
-### P1-4 A progress display, `--stats`, `-h`. **M–L**, confirmed missing
+### P1-4 A progress display, `--stats`, `-h`. **M–L**. Done
+Done on 2026-12-06 (889b4af6). Checked by hand in a pty (pushes and pulls, the live rows and the completion
+line); `tests/progress.rs` covers the pipe forms, `--stats` against rsync's counts, `-h`/`-hh` and `--info`.
+`-v` now ends with rsync's `sent … received …` summary.
+
 **Problem:**
 - `--progress`, `-P` and `--stats` are accepted and print nothing.
 - `--info=progress2` is refused, though scripts here use it.
@@ -299,8 +313,8 @@ line has an option it does not support; xs-rs does not (see P1-1).
 ### P1-7 Exit codes and argument errors. **S**
 **Problem:** xs-rs's codes differ from rsync's:
 - No arguments gives 12; rsync gives 1.
-- A missing source gives 12; rsync gives 23 (`missing_source`, `missing_source_partial`,
-  `remote_pull_missing_source`, `remote_pull_wildcard_no_match`).
+- Done in a1db1ba5: a missing or unreadable source is reported, skipped and gives 23 (`missing_source`,
+  `missing_source_partial`, `remote_pull_missing_source`, `remote_pull_wildcard_no_match`).
 
 **Spec:**
 - Map errors to rsync's table: 1 (syntax), 2 (protocol), 3 (selection), 4 (unsupported), 5 (start), 10
@@ -453,8 +467,8 @@ Each of these should give a clear refusal that suggests rsync:
 2. **P0-4, P0-5, P0-6**: what it supports now works. Done: the difftest score went from 97 to 118/228. The
    estimate of about 150 was high, because most remaining cases use `--delete`.
 3. **P1-14, P1-5, P1-6** (done 2026-12-06): xs-rs gets onto (or around) every remote.
-4. **P1-1, P1-2, P1-3, P1-4**: `-axhP`, `-az --delete` and `--info=progress2` all work. This is the
-   `alias rsync=xs-rs` milestone.
+4. **P1-1, P1-2, P1-3, P1-4** (done 2026-12-06; difftest 118 → 183/228): `-axhP`, `-az --delete` and
+   `--info=progress2` all work. This is the `alias rsync=xs-rs` milestone.
 5. The rest of P1, which should bring difftest to 228/228; then P2 as needed.
 
 Keep the difftest score and the interop suites in CI from step 1 onward, so no step quietly loses ground.
