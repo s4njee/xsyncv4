@@ -131,7 +131,7 @@ fn stat_for(path: &Path, opts: &Options) -> io::Result<fs::Metadata> {
 /// Whether a sender lists an entry of this type: every type for a listing or a receiver
 /// that skips them itself (`ALL_TYPES`), else only what `-l`, `--specials` and `--devices`
 /// keep.
-fn listed(opts: &Options, kind: u8) -> bool {
+fn type_listed(opts: &Options, kind: u8) -> bool {
     opts.list_only
         || opts.all_types
         || match kind {
@@ -243,7 +243,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                 }
             },
         };
-        let keep = listed(opts, entry.meta.kind);
+        let keep = type_listed(opts, entry.meta.kind);
         if keep {
             entries.push(entry);
         }
@@ -280,7 +280,7 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
                 continue;
             }
         };
-        let keep = listed(opts, entry.meta.kind);
+        let keep = type_listed(opts, entry.meta.kind);
         if !keep {
             continue;
         }
