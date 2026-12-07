@@ -2734,7 +2734,8 @@
        "xs-cpp": {
         "attempt": 0,
         "sum": 9398674048,
-        "count": 16
+        "count": 16,
+        "done": true
        }
       }
      },
@@ -2745,12 +2746,7 @@
      ]
     }
    },
-   "current": {
-    "run": "20261025T115549Z-FS1-sentinel-apollo",
-    "block": "real-congress.fresh.apollo-mac.receiver.warm 0",
-    "tool": "xs-cpp",
-    "attempt": 0
-   }
+   "current": null
   }
  },
  "neo": {
