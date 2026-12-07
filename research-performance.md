@@ -1,0 +1,537 @@
+# Performance research: memory and CPU in xs-rs
+
+This document covers two targets that pull the same way.
+
+- **Part I: many small files on the LAN.** The many-small-files benchmark in [benchmarks.md](benchmarks.md) sends `~/Projects/csearchv3` from freya to the MacBook Pro over 5 Gb/s Ethernet. The tree holds 1,345,908 files and 472,330 directories, 1.82M entries in all, 10.5 GiB. xs-rs is about three times faster than rsync there, but its sender holds 6 to 60 times rsync's memory, its receiver holds 1.4 GB, and both grow with the tree.
+- **Part II: a Raspberry Pi Zero 2 W over Wi-Fi.** It has 512 MB of RAM, four 1 GHz Cortex-A53 cores, a 2.4 GHz radio and a microSD card. There, memory decides whether a transfer finishes at all, and CPU decides how close it comes to the link's rate. Part II sets out the Pi as a target. It describes real-world scenarios sampled from `/mnt/raid6` and ends with epics for benchmarking and for tuning CPU and memory.
+
+Rust is the only implementation under development, so everything here is about `rs/xs-rs`.
+
+**Contents**
+
+- Part I: Memory on the LAN
+  - §1. What was measured
+  - §2. The sender
+  - §3. The receiver
+  - §4. How rsync stays small
+  - §5. Measured time series
+  - §6. Changes S1–A2
+  - §7. Guarding against regressions
+  - §8. Suggested order
+- Part II: The Pi Zero 2 W over Wi-Fi
+  - §9. The target
+  - §10. Where the Pi spends CPU
+  - §11. Real-world scenarios from `/mnt/raid6`
+  - §12. Epics PI-0 to PI-9
+  - §13. Order of work
+
+# Part I: Memory on the LAN
+
+On the csearchv3 runs the xs-rs sender peaked at **0.3 to 1.8 GB** of resident memory, and the receiver on the Mac at **1.4 to 1.5 GB**. rsync peaked at **26 to 64 MB**. xs-rs is about three times faster, but its memory grows with the size of the tree rather than the size of a window. This part explains where the memory goes, using the code and measurements, and lists the changes that would bring xs-rs down to rsync's order of magnitude without giving up speed.
+
+## 1. What was measured
+
+The sender's peak RSS is `ru_maxrss` of the child processes, recorded by `run.py` (`benchmarks.md` has the full table).
+
+| run | xs-rs -az | rsync -az |
+|---|---|---|
+| initial copy, -j4 (2 runs) | 1507–1648 MiB | 29–49 MiB |
+| initial copy, -j8 | 1568 MiB | |
+| initial copy, -j16 | 1797 MiB | |
+| no-op (3 runs) | 1162–1380 MiB | 60 MiB |
+| delta, 13,459 changed files (2 runs) | 449–1122 MiB | 64 MiB |
+
+The no-op and delta runs vary widely: 449 MiB against 1122 MiB on identical inputs. That spread is the first clue. Peak memory depends on a race between the sender's walk and the receiver's replies, not on any fixed cost.
+
+The receiver on the Mac was measured later, by sampling `ps` every 2 s during the first old-vs-new receiver comparison (§5). It peaks at **1.4–1.5 GB** and never comes down.
+
+## 2. The sender: every listing is kept until the receiver asks for it
+
+### How a directory's entries live
+
+`send_dir` (`transfer/sender.rs`) scans a directory, encodes its listing into a DIR frame, and then stores the scanned entries:
+
+```rust
+let sent = Arc::new(SentDir { dest_entries: entries, rel: rel.to_vec() });
+dirs[id as usize] = Some(sent.clone());
+```
+
+The entry stays in `Sending::dirs` until the receiver's NEED for that directory arrives. `queue_need` then `take()`s it and hands it to the read tasks, which hold it until the needed files have been read. The receiver always sends a NEED, even an empty one, so nothing leaks. The question is how long entries wait.
+
+The walk is far faster than the receiver. freya lists the tree from the ZFS ARC in a few seconds. The Mac generates (lstat, mkdir, compare) at fseventsd-limited speed for the whole run. The only brake on the walk is the 48 MiB outbox (`MAX_QUEUED`), and DIR frames are small and compressed. The receiver's reader also drains them without limit (§3). So the walk finishes long before the receiver has generated most directories, and nearly every `SentDir` in the tree is alive at once. In the no-op run the receiver is faster, NEEDs come back sooner, and fewer are alive at the peak. That is why those numbers vary.
+
+### What one entry costs
+
+`SourceEntry` (scan.rs) and its parts, measured with `size_of` on x86-64:
+
+| type | inline bytes |
+|---|---|
+| `Attrs` | 168 (of which `XattrSet` 32 and `AclSet` 56, present even without `-X`/`-A`) |
+| `EntryMeta` | 296 |
+| `SourceEntry` | 344 |
+
+Each entry also makes heap allocations:
+
+| field | content | csearchv3 mean | malloc chunk |
+|---|---|---|---|
+| `meta.name` | the file name | 13 B | 32 B |
+| `path` | full source path | 78 B | 96 B |
+| `meta.output_source` | **the same full path again** | 78 B | 96 B |
+| `meta.filter_source` | **the same full path a third time** | 78 B | 96 B |
+
+`entry_from` fills all three path fields from the same `path` for every entry, whether or not `PF_OUTPUT` or filters were negotiated:
+
+```rust
+output_source: path.as_os_str().as_bytes().to_vec(),
+filter_source: path.as_os_str().as_bytes().to_vec(),
+...
+let mut entry = SourceEntry { meta, path: path.to_path_buf(), also: Vec::new() };
+```
+
+That makes about **660 bytes per entry**, and 1.82M entries × 660 B ≈ **1.2 GB**. This matches the no-op peaks. On an initial copy, the 48 MiB outbox, per-worker read buffers and zstd contexts come on top, and with -j16 more of each. That accounts for 1.5–1.8 GB.
+
+After the listing is encoded, the NEED path uses only `path`, `meta.size`, `meta.kind`, `meta.sum`, and `meta.attrs` for xattrs, ACLs and hard links. Encoding uses the rest, and that has already happened.
+
+## 3. The receiver: listings are parsed eagerly and never freed
+
+On the Mac the receiver's RSS climbs steadily for the whole run, to 1.4–1.5 GB (§5). The code shows three places where it grows with the tree.
+
+**3a. The reader queues every DIR frame it reads, without limit.** `Lanes::dirs` is a plain `VecDeque<ParsedDir>`. The reader blocks only on DATA (`write_bytes <= QUEUE_MAX`, 16 MiB). DIR frames arrive before any DATA, because the sender sends data only after a NEED. So early in the run the reader parses the sender's whole walk into `ParsedDir { entries: Vec<EntryMeta>, .. }`, at 296 B plus the name for each entry, and it waits in memory for a worker to generate it. Children whose parent has not been generated go into `DirTable::waiting` instead. That map is unbounded too.
+
+**3b. `RecvDir` is never dropped.** After generate, each directory's state goes into `DirTable::dirs[id]`. That state holds:
+
+- `entries: Vec<EntryMeta>`;
+- `existing: Vec<Option<Stat>>`, at about 80 B per entry;
+- `dir_created`, `skipped`, `need`, `prefixes`, `delta_candidates`, `bases`.
+
+`RecvDir::received` drops only the open directory handle when the last needed file lands:
+
+```rust
+self.need.remove(&idx);
+if self.need.is_empty() {
+    self.out = None;
+}
+```
+
+The entry itself stays until the end. Two things keep it alive:
+
+- **Arrival check.** `dir_arrived` uses "is `dirs[parent]` Some" to mean "the parent's generator has run".
+- **Final completeness check.** The end-of-run check scans every `RecvDir` for a non-empty `need`.
+
+So the receiver ends every run holding every listing in the tree, at roughly 420 B per entry, or about **750 MB** for csearchv3.
+
+**3c. Directory finals are kept until the end.** Each directory pushes a `FinalDir { path: PathBuf, attrs: Attrs, .. }` so its mode and times can be set after everything inside it. That is about 470k × (168 + full destination path ≈ 128 + bookkeeping) ≈ **150 MB**, sorted and applied in one pass at the end.
+
+## 4. How rsync stays at 30–60 MB
+
+rsync 3.x (protocol ≥ 30) uses *incremental recursion*:
+
+- The sender sends the file list in per-directory segments as it walks.
+- It stays only a bounded number of segments ahead of the receiver's generator: the receiver tells it when to continue.
+- Each segment is freed on both sides (`flist_free`) once all of its files are done.
+- A `file_struct` is packed: about 40–80 bytes plus the basename, with optional fields (link target, rdev, checksum) present only when used. Directory names are stored once and shared.
+- Directory mtimes are fixed when each directory's segment finishes, not in one pass at the end.
+
+The memory is therefore O(window), not O(tree), and the window is a few thousand files.
+
+xs-rs already has the right shape:
+
+- per-directory listings;
+- NEED as an explicit "done with this listing" signal;
+- generation in parallel workers.
+
+It lacks two things: a bound on how far ahead the listings may run, and a compact form for an entry once its listing is encoded or parsed.
+
+## 5. Measured time series
+
+Resident memory sampled every 2 s:
+
+- freya: `VmRSS`/`VmHWM` from `/proc`;
+- the Mac: `ps -o rss`.
+
+The time series below are initial copies at -j4, with the old receiver and then the new one (direct creation and per-directory write batches; see benchmarks.md). Each row gives RSS in MiB at each tenth of the run.
+
+| run | wall | host | peak | 10% | 20% | 30% | 40% | 50% | 60% | 70% | 80% | 90% | 100% |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| old receiver | 153 s | freya sender | 957 | 288 | 425 | 198 | 225 | 926 | 875 | 605 | 451 | 422 | 345 |
+| | | Mac receiver | 1378 | 319 | 553 | 713 | 860 | 1298 | 1303 | 1223 | 1223 | 1333 | 1333 |
+| new receiver | 133 s | freya sender | 380 | 195 | 197 | 184 | 136 | 130 | 171 | 173 | 250 | 209 | — |
+| | | Mac receiver | 1480 | 288 | 390 | 505 | 618 | 742 | 976 | 1068 | 1227 | 1480 | 1224 |
+
+Peaks over all 12 comparison runs, two rounds of -j2, -j4 and -j8 with each receiver, in MiB:
+
+| | -j2 | -j4 | -j8 |
+|---|---|---|---|
+| sender, old receiver | 1102, 1073 | 956, 1324 | 1557, 1474 |
+| sender, new receiver | 301, 945 | 379, 1285 | 1645, 1376 |
+| Mac receiver, old | 1453, 1445 | 1378, 1408 | 1502, 1456 |
+| Mac receiver, new | 1393, 1402 | 1480, 1485 | 1433, 1447 |
+
+What this shows:
+
+- **The receiver grows with the tree, not with time or bytes.** It rises nearly linearly as listings are generated and stays at its peak until the process exits. Its peak is 1.38–1.50 GB in every run, whichever receiver and worker count is used, because both keep every `RecvDir` (§3b) and every `FinalDir` (§3c). That is about 800 B per entry, more than the ~500 B estimated from struct sizes in §3b and §3c. The extra is likely the per-directory `HashSet`/`HashMap`s and the allocator's per-allocation overhead on macOS.
+- **The sender's peak is a race, and it varies from run to run.** On identical inputs it ranged from 301 MiB to 1.65 GB, and more workers tend to push it up. The first new-receiver run (380 MiB) looked like a gain from faster NEEDs, but the second round reached 1285 MiB with the same setup. Within a run the sender's RSS also falls, from 926 MiB to 345 MiB. So `SentDir`s really are freed once NEEDed, and glibc returns the space. The problem is how many are alive at once, and nothing bounds that.
+- **Neither number is bounded.** A tree twice the size doubles the receiver, and doubles the sender's worst case. On a 64 GB Mac this is harmless. On a NAS or a small VM receiving tens of millions of files, it is not.
+
+## 6. Changes, in order of payoff for effort
+
+Estimates are for csearchv3 (1.82M entries). The measurement for each is the sender's `ru_maxrss` and the receiver's peak `ps` RSS on the same matrix.
+
+### S1. Stop storing the path three times (sender, small change)
+
+- Keep `path` only.
+- Fill `output_source` with the path's bytes only when `PF_OUTPUT` is negotiated, and `filter_source` only when filters, `--relative` or `--files-from` are in use. Otherwise leave them as empty `Vec`s, which allocate nothing.
+- Better still, make them `Option<Box<[u8]>>` or derive them on demand from `path` at encode time, since `entry_from` builds them from `path` anyway.
+
+**Saves about 190 B per entry: ~350 MB.** No protocol change.
+
+### S2. Keep a compact record after encoding (sender, medium change)
+
+Once the DIR frame is built, `SentDir` needs only what NEED and the read tasks use. Store a `SentEntry` instead of `SourceEntry`:
+
+```rust
+struct SentEntry {
+    name: Box<[u8]>,  // 16 B + name; the path is the SentDir's path + name
+    size: i64,
+    kind: u8,
+    extra: Option<Box<SentExtra>>, // sum, xattr/ACL/hard-link data: only when negotiated
+}
+struct SentDir { path: PathBuf, rel: Vec<u8>, entries: Box<[SentEntry]> }
+```
+
+Directories, symlinks and devices are never NEEDed for data. They can be dropped from `entries` (keeping an index map), or kept as name-only records.
+
+**About 50 B per entry instead of 660: ~1.1 GB down to ~90 MB** even with no other change. No protocol change.
+
+### S3. Bound the walk-ahead (sender, medium change; the real fix)
+
+Count the entries in `SentDir`s that have been sent but not yet NEEDed. When the count passes a window, the walk workers wait on a condvar that `queue_need` signals; something like 256k entries or 32 MiB of `SentEntry`s would do. This turns the sender's memory into O(window).
+
+- **Deadlock check.** The receiver sends a NEED for a directory once that directory is generated. Generation needs only the parent generated, and the sender walks parents first. The receiver's reader never waits on the sender's walk. So a bounded walk cannot deadlock, as long as the window is at least one directory's listing. A directory bigger than the window must be let through alone.
+- **Speed check.** The receiver generates on the order of 10k entries/s here. A 256k-entry window is tens of seconds of lead, far more than it needs to keep its workers fed. The metric to watch is wall time on the no-op run, which is the run most sensitive to listing lead.
+
+With S2 and S3 together, the sender lands around 50 MB here.
+
+### R1. Bound the reader's DIR intake (receiver, small change)
+
+Charge each queued `ParsedDir` its entry count, as DATA is charged by `data_charge`. The reader then waits in `wait_lanes` when parsed-but-ungenerated entries pass a limit, for example 128k, just as it already waits on `QUEUE_MAX` for DATA.
+
+The backpressure then flows through TCP to the sender's outbox, and from there (with S3) to the walk. It needs no protocol change.
+
+There is one caveat. The reader also carries DATA, so a reader blocked on listings must not starve the writes the generator is waiting on. DATA only follows NEEDs, which follow generation, so the generator always makes progress. Even so, the limit should apply only to DIR frames, never block a DATA frame, and be tested with `-j1`.
+
+### R2. Free a `RecvDir` when it is finished (receiver, medium change)
+
+A directory is finished when both hold:
+
+- `need` is empty;
+- every child directory listed in it has been generated, which requires counting `T_DIR` entries and decrementing as each child's generate runs.
+
+When it is finished:
+
+- replace `dirs[id]` with a tombstone, for example a bit in a `Vec<u64>` bitset, so `dir_arrived` still knows that the parent was generated;
+- keep a counter of outstanding needs, so the end-of-run "incomplete file data" check no longer scans the table.
+
+Child generation (`dir.rs`, the `parent_plus1 != 0` branch) reads these from the parent:
+
+- `dest` and `rel`;
+- the child's own row: `entries[pidx]` (kind and name), `dir_created[pidx]`, `existing[pidx]` and `skipped[pidx]`.
+
+The parent's generator can save that row per child directory in a small map until the child's DIR is generated. That removes the remaining reason to keep the whole parent, and with it every file row.
+
+**~750 MB down to a window.**
+
+### R3. Apply directory finals as subtrees finish (receiver, medium change)
+
+With the child counter from R2, a directory's subtree is complete when its own needs and all its children's subtrees are done. Apply its mode and times then, as rsync does at the end of each segment, and drop the `FinalDir`.
+
+The ordering guarantee stays the same: a directory's time is set after everything inside it. If R3 is postponed, at least store the destination-relative bytes and a 32-byte attribute record (mode, mtime, mtime_ns, uid, gid) instead of `PathBuf` + `Attrs`. That alone is ~150 MB → ~60 MB.
+
+### A1. Slim `Attrs` (both sides, mechanical)
+
+- `XattrSet` (32 B) and `AclSet` (56 B) sit inline in every `Attrs`, including every entry, even without `-X`/`-A`. Make them `Option<Box<..>>`, which is 8 B each.
+- `atime` is `dead_code` on the send path.
+- `hdev`/`ino`/`nlink`/`ctime`/`ctime_ns` are needed only with `PF_HLINK` or `--checksum` races. Move them into the same optional box.
+
+`Attrs` then drops from 168 B to about 40 B. It helps everywhere entries live: `EntryMeta` on both sides, `FinalDir`, and the scan.
+
+### A2. Allocator behaviour (both sides, measure first)
+
+- glibc malloc on freya keeps per-thread arenas. With 8+ sender threads, freed listing memory may not return to the OS. `MALLOC_ARENA_MAX=2` is a free experiment. mimalloc is a larger one.
+- The Mac's default zone allocator returns memory differently. Measure there with `footprint` or `vmmap --summary`, not only RSS.
+
+A1 and A2 only pay off once S1 to R3 have removed tree-sized retention. Do them after.
+
+## 7. Guarding against regressions
+
+- Add the sender's `ru_maxrss` and the receiver's peak RSS to `--stats` output, or behind `--debug=mem`, so every benchmark records them without an external sampler.
+- Add a test that sends a synthetic wide tree to a local receiver and checks that `VmHWM` stays under a bound that does not grow with entry count. Use, for example, 200k empty files in 50k directories, run twice at 2× the size; peak memory must not double.
+- Keep the csearchv3 no-op run in the benchmark matrix. It is the most sensitive to listing retention and takes 17 s.
+
+## 8. Suggested order
+
+1. **S1.** A tiny, safe change, ~30% off the sender.
+2. **R2 and R1.** The receiver's whole-tree retention: 1.4–1.5 GB measured on the Mac, growing with the tree.
+3. **S2 and S3.** The sender's walk window.
+4. **R3.**
+5. **A1.**
+6. **A2**, measured on both hosts.
+
+Each step is measured on the csearchv3 initial and no-op runs. Wall time must not regress by more than run-to-run noise (±2 s on the initial copy, ±1 s on no-op).
+
+# Part II: The Pi Zero 2 W over Wi-Fi
+
+## 9. The target, and why it changes the priorities
+
+| | Pi Zero 2 W | freya (sender) |
+|---|---|---|
+| CPU | 4× Cortex-A53 at 1 GHz, no ARMv8 crypto extensions | Ryzen 9 7950X, 16 cores |
+| RAM | 512 MB, shared with the GPU and the OS | 64 GB |
+| Network | 2.4 GHz 802.11n, single stream | 10 GbE (5 Gb/s on the current adapter) |
+| Storage | microSD (or USB 2.0 through the one OTG port) | ZFS |
+
+On the Mac, the link was idle at 21 MB/s, and the only scarce resource was the receiver's per-file cost. On the Pi, every resource is scarce at once.
+
+- **Memory.** Part I measured about 800 B per entry on the receiver. Linux and sshd leave the Pi roughly 400 MB, so today's receiver fits about half a million entries before the OOM killer ends the run. csearchv3 would need 1.4 GB. The backup dataset surveyed in §11, with 2.81M files, would need about 2.2 GB. **A Pi cannot receive these trees at all today.** Bounded memory (Part I, S1–R3) is a precondition here, not an optimization.
+- **Link.** A single-stream 2.4 GHz link usually carries a few megabytes per second of TCP, and the rate moves with signal, interference and the radio's power saving. At those rates every byte matters, and freya has CPU to spare to remove bytes. The trade-off reverses from the LAN, where xs-rs drops compression above 256 MiB/s.
+- **CPU.** Every byte that arrives is decrypted by sshd, copied through a pipe, decoded, decompressed and checked by xs-rs, then written. The A53 has no AES instructions, so the ssh cipher matters: chacha20-poly1305, OpenSSH's default, is the cheap one. With four slow cores, sshd, the frame reader and the workers compete, and context switches and copies that are invisible on a 7950X take a real share of the budget.
+- **Storage.** microSD cards are slow at small random writes and at metadata. ext4's journal turns every create into several small writes, and 512 MB cannot cache the inodes of a million-file tree, so a no-op run's `lstat`s go to the card.
+- **Heat.** The Zero 2 W throttles under sustained load. CPU saved is sustained throughput gained.
+
+Earlier evidence points the same way. On the Wi-Fi pair in `benchmarks/results/wifi/W1-baseline` (a Pi 4 and a desktop, October, the C++ xs), xs used **0.94 to 4.1× rsync's CPU** and **1.0 to 7.9× its RSS**, cell by cell. Its wall time was mostly no better than rsync's on fresh copies. A Pi Zero 2 W has a quarter of a Pi 4's memory and a slower CPU.
+
+### What "maximize the transfer rate" means here
+
+The rate that counts is **source bytes per second of wall time**. Its ceiling, for a given scenario, is the lowest of three limits:
+
+1. the measured link rate (iperf3, Pi as the receiver, at the start of each block) × the compression ratio the sender achieved;
+2. the card's write ceiling for that scenario's size mix: MB/s for large files, and creates per second for small ones, measured locally on the Pi;
+3. the Pi's CPU ceiling: how fast sshd + xs-rs can take bytes off the link with all four cores, measured by sending from a RAM disk to `/dev/shm` on the Pi.
+
+The epics in §12 report every result as **a fraction of that ceiling**, and as Pi CPU-seconds per GB and per 10k files. A change that raises the rate must say which ceiling it moved, or how much closer it came to it.
+
+## 10. Where the Pi spends CPU today
+
+The receive path, per byte:
+
+| step | where | cost driver |
+|---|---|---|
+| decrypt and MAC | sshd | the cipher: chacha20-poly1305 (no AES on the A53) |
+| pipe into xs-rs | kernel | one copy; pipe size (64 KiB by default) sets the wakeup rate |
+| frame read and decode | reader thread | one more copy into the frame buffer |
+| zstd decompress | worker | about constant per output byte, whatever level the sender chose; window size sets cache pressure and memory |
+| XXH3-64 check of each DATA frame | worker (`receiver/data.rs`) | NEON-friendly, but a second pass over every byte |
+| `write(2)` | worker | page cache, then the card |
+
+Per file:
+
+- **generate:** `lstat` against the destination, `mkdir` for new directories, the NEED.
+- **write:** `openat` (creating new files under their final name since the direct-create change), `write`, `fchown`/`fchmod` only when needed, `futimens`, `close`.
+- **directories:** times and modes are set at the end.
+
+The receiver runs `DEFAULT_JOBS` = 4 workers, and the sender `DEFAULT_SENDER_JOBS` = 8.
+
+What already helps the Pi:
+
+- **Adaptive compression level** (`compression.rs`). The level comes from the measured writer rate: 1 above 64 MiB/s, 3 between, 6 below 8 MiB/s. It is capped by how fast this machine's workers compress (constants from the Pi 4 and Pi 5 compression study). On Wi-Fi that means level 6, which is far below what freya could afford.
+- **Skip-compress list.** This is rsync's list. It lacks several container formats that dominate the surveyed bytes (§11): `cbz`, `cbr`, `epub`, `avif`, `rvz`, `chd`, `cia`, `pbp`.
+- **Delta transfer** above 1 MiB (`DELTA_THRESHOLD`). The receiver reads the basis file and builds the signature, so the Pi pays card reads and hashing for every candidate.
+
+## 11. Real-world scenarios from `/mnt/raid6`
+
+### How they were sampled
+
+`/mnt/raid6` is a 17 TB raidz2 pool, `tank`, with 14 datasets and about 33M inodes; `df -i` counts 28.7M of them in the root dataset alone. A time-boxed survey (`benchmarks/lab/survey.py`) walked each top-level area for 60 s at idle I/O priority, popping a random pending directory each time so that a truncated walk still samples across the tree. One flat area needed 120 s.
+
+The survey records only aggregates:
+
+- size quantiles and histogram;
+- files per directory and depth;
+- extensions by count and by bytes;
+- hard links and symlinks;
+- mtime age;
+- zstd -3 ratio on the first MiB of up to 40 sampled files.
+
+Folders of private adult content, the trash and the benchmark folders were skipped. No file or folder names appear here.
+
+The survey reached 363k files and 51 TiB across 29 areas. The walks were truncated in the largest small-file areas, so their counts are samples, not totals. The root dataset's 28.7M inodes are mostly in areas the walk could only sample. A full inventory is part of PI-1.
+
+### What the data holds
+
+By bytes it is overwhelmingly **large, already compressed media**:
+
+- **Video:** mkv, mp4 and m2ts make up more than 38 TiB of what was seen.
+- **Compressed archives and disc images:** 7z, zst, rvz and chd make up about 7.4 TiB.
+
+By file count, the small-file areas are backups, working trees, unpacked ebooks and a flat cache directory. On those, both memory and per-file cost bind.
+
+| | scenario | from (kind of area) | sampled | size p50 / p90 | files per dir p50 / p90 | zstd -3 | what it stresses on the Pi |
+|---|---|---|---|---|---|---|---|
+| **W1** | Video library | movies, series, anime, documentaries, lectures, recordings | 39k files, 39 TiB | ~180 MB for films, series and anime / 0.6–33 GB | 2–13 / 3–48 | 1.0–1.5 | Link-bound streaming. Per-byte Pi CPU (sshd, copies, check, write) and sequential card writes. Resuming a multi-GB file after a Wi-Fi drop. 12–25% of the files are tiny sidecars (nfo, srt, jpg). The documentaries carry Blu-ray folder trees, with tiny mpls/clpi/bdmv files beside 10+ GB m2ts streams. |
+| **W2** | Comic and ebook library | a reading-server library, comics, ebooks and audiobooks, a downloads folder | 117k files, 2.2 TiB | 2–12 MB / 26–46 MB | 1–99 / 29–3,057 | 1.0–1.1 | Compressed containers (cbz, cbr, epub, pdf, avif) that the skip-compress list misses: wasted compression attempts. Flat directories of up to ~3,000 files. Unpacked epubs (xhtml, png) as small files. One folder of 10.9k mostly **zero-length** placeholders, which is pure metadata. |
+| **W3** | ROM and disc-image collection | ROM sets, an emulator-frontend tree, a disc-image set | 44k files, 7.6 TiB | 0.6–2 MB (283 MB for the disc set) / 33 MB–1 GB | 2–1,717 / 2–1,717 | 1.0–1.3 | GB-scale rvz, chd, 7z and zst (incompressible; rvz and chd are not on the list). Thousands of small raw cartridge ROMs (smc, gba, z64) that do compress. Flat folders of ~900–1,700 files with png/mp4 media. **87% of the frontend tree changed within 30 days**: an incremental case. |
+| **W4** | Music library | music | 4.6k files, 78 GiB | 15.6 MB / 36 MB | 11 / 21 | 9.6 (see note) | Album directories of FLAC with cue, m3u and cover art: medium files with a per-file cost. Note: FLAC should not compress, but the probe reached 9.6×. That points to files that are mostly zeros (preallocated or incomplete), so sparse handling (`-S`) and zero-run detection matter. To be confirmed in PI-1. |
+| **W5** | Photo collection | an image archive | 14.6k files, 8.4 GiB | 360 KB / 1.3 MB | 15 / 32 | 1.0 | Mid-size incompressible files, where per-file and per-byte costs are both visible. |
+| **W6** | Backups and working trees | the backup dataset (2.81M files), dated backup folders, a temp tree (1.24M files), a build tree, a code-search index | 17k files, 1.0 TiB | 2.7–9.8 KB / 33 KB–27 MB | 0–5 / 1–298 | 1.0–18 | Millions of entries, which means **memory**. Per-file CPU and card metadata. json, xml and source that compress well. Nesting 7–8 deep, with directory chains that are nearly empty. Hard links and symlinks in the build tree. **Disk images in the same trees** (283 GiB of img, plus qcow2), which want delta. The build tree changed entirely within 30 days. |
+| **W7** | Flat cache directory | one cache or object store | 123k files, 145 GiB | 3.2 KB / 175 KB | one directory of **102,089** | 1.06 | One huge listing: DIR frame size, per-directory state on the receiver, and the S3 window rule for a directory bigger than the window. An ext4 htree on the card. Small incompressible files that each cost a compression attempt. |
+| **W8** | Time Machine sparsebundle | a Time Machine backup | 2.5k files, 622 GiB | 16 KB / 512 MiB | 1,244 | 1.2 | Incremental runs where only a few 512 MiB band files change. Delta on big files: the **Pi reads the basis** from the card. Sending a band whole at 4 MB/s takes about two minutes, while reading it from the card takes 10–30 s. So delta should win, but the cost lands on the weakest CPU. |
+
+Each scenario runs in three shapes: **fresh** (empty destination), **no-op** (nothing changed) and **incremental** (the survey's mtime ages say what fraction changes: 0–1% for libraries, 12–87% for ROMs and the frontend tree, 100% for build trees). Each also runs in two directions: freya → Pi, and Pi → freya (§12, PI-9).
+
+## 12. Epics
+
+Each epic says what it is for, what work it contains, and when it is done. "Ceiling" and "fraction of ceiling" are defined in §9. Every result records:
+
+- the Pi's user and system CPU for xs-rs and sshd;
+- the Pi's peak RSS (`VmHWM`);
+- the iperf3 rate and Wi-Fi signal (RSSI) at the start of the block;
+- the throttle flags and temperature (`vcgencmd get_throttled`, `measure_temp`).
+
+### PI-0 · Testbed and ceilings
+
+**Goal:** a Pi Zero 2 W in the lab harness, with each scenario's three ceilings measured before any tuning.
+
+Work:
+
+- **Hardware and OS.** Raspberry Pi OS Lite 64-bit. A named A1/A2 microSD card, with its model recorded. A 2.5 A supply and a heatsink. Wi-Fi power saving recorded, and later a factor (PI-7).
+- **Lab entries.** Add a host `zero` and a link `wifi-zero` to `benchmarks/lab/hosts.toml`. Install the static aarch64 xs-rs (`xs-rs --install zero`; `rs/backlog.md` notes this has only been checked against a fake aarch64 host).
+- **Ceiling probes.** iperf3 in both directions. Card ceilings: sequential write MB/s, and creates per second for 4 KiB and 64 KiB files, run locally with fio or a small script. Pi CPU ceiling: freya → Pi into `/dev/shm`, with the card out of the path.
+- **Baselines** for every scenario: `rsync -a`, `rsync -az`, `tar | zstd | ssh` (a streaming ceiling with no per-file protocol), and xs-rs at its defaults.
+
+**Done when:** a report gives each scenario's three ceilings and each tool's fraction of ceiling, CPU-seconds per GB, CPU-seconds per 10k files and peak RSS on the Pi.
+
+### PI-1 · Scenario corpora from the survey
+
+**Goal:** reproducible W1–W8 corpora that can be shared without private data.
+
+Work:
+
+- **Synthetic corpora.** Turn the §11 statistics into `benchmarks/lab/corpora.json` specs: size quantiles, files per directory, depth, extension mix, compressible fraction, zero-length fraction, plus one flat 100k directory. The lab's generators make content with the right compressibility; real media bytes are never copied.
+- **Real subsets.** Each kept to 2–20 GB, so a Wi-Fi block fits in minutes. Their manifests stay on freya and out of the repo.
+- **Full inventory.** Run the survey without a time limit, at night, to replace the truncated counts. Confirm W4's zero-filled files.
+
+**Done when:** each scenario has a synthetic corpus pinned by digest, and a real subset with a local manifest.
+
+### PI-2 · Fit in 512 MB
+
+**Goal:** the Pi's xs-rs peak RSS stays under **64 MiB** at any tree size, as receiver and as sender.
+
+Work:
+
+- **Part I's changes.** R1, R2 and R3 on the receiver. S1, S2 and S3 for when the Pi sends. A1 on both.
+- **Size buffers by link rate, not by constants.**
+  - The outbox's `MAX_QUEUED` is 48 MiB, a tenth of the Pi's RAM. Make it about 2 s of the measured rate, between 1 and 48 MiB.
+  - The receiver's 16 MiB `QUEUE_MAX`, the 256 KiB batches and the per-worker buffers should come from one memory budget.
+- **Cap the zstd window the Pi must hold.** The receiver advertises a memory budget at handshake. The sender clamps `windowLog` so that decompression state × workers fits.
+- **Thread stacks.** Worker threads should ask for small stacks rather than the 2 MiB default.
+
+**Done when:** W6 (backup dataset size) and W7 complete on the Pi with peak RSS under 64 MiB. Peak RSS also stays flat between a 100k-entry and a 1M-entry synthetic tree.
+
+### PI-3 · Spend freya's CPU to save Wi-Fi bytes
+
+**Goal:** when the link is the ceiling, send fewer bytes, without adding Pi CPU per source byte.
+
+Work:
+
+- **Raise the adaptive ladder above 6.** Add levels 9, 12, 15 and 19. The existing capacity rule (a level pays while this machine compresses faster than the link carries the lower level's output) already decides correctly. It only lacks rungs and their measured speeds.
+  - On a 4 MB/s link, freya's 8 sender workers can afford level 19 on small text files.
+  - zstd decompression speed barely depends on the level, so the Pi's cost per source byte stays flat, apart from the window cap in PI-2.
+- **Dictionaries for small files.** W6's small json, xml and source files compress far worse alone than in context. Train a zstd dictionary on freya from a sample of the listing's small files, send it once, and compress small-file batches with it. Measure the gain against today's 256 KiB batches, which already give some cross-file context.
+- **Extend the skip-compress list** from §11: cbz, cbr, cb7, epub, avif, heic, heif, jxl, rvz, chd, cia, nsp, xci, pbp, wbfs.
+- **Check the sample probe.** Unknown extensions are already probed before compressing. Measure what the probe costs on W7's 100k incompressible files.
+
+**Done when:** on W6 and W2, bytes on the wire are at or below `rsync -az`. Pi CPU-seconds per source GB do not rise. W6's fraction of ceiling improves by the compression gain.
+
+### PI-4 · Cheapen the Pi's per-byte path
+
+**Goal:** the Pi's CPU ceiling is well above the link × ratio on W1 and W3, and its CPU per GB is at or below rsync's.
+
+Work:
+
+- **Profile first.** Run `perf record -g` on xs-rs and sshd on the Pi, streaming W1 into `/dev/shm`, and produce a cycles-per-byte breakdown by the steps in §10.
+- **Fewer copies.**
+  - Read the pipe in large chunks, and raise the pipe size with `F_SETPIPE_SZ`.
+  - Decompress straight into the write buffer.
+  - Write a whole small-file batch with one `pwritev` where the layout allows.
+- **Fewer thread hops.** On four slow cores the reader → worker hand-off costs wakeups. Measure context switches per MB. Try a fast path where the reader thread decodes and writes small batches itself when the workers are idle.
+- **The XXH3-64 frame check.** Measure its share. If it is material, look at a cheaper fold, or at checking only frames the sender marks as uncompressed. ssh's MAC already covers the wire, but not the decompressor.
+- **The ssh cipher.** Confirm chacha20-poly1305 is chosen. Measure `aes128-gcm` for contrast. Record sshd's share of Pi CPU per GB.
+- **An experiment, not a default:** a direct TCP transport on a trusted LAN, to measure how much of the Pi's budget sshd takes.
+
+**Done when:** W1 runs at ≥ 95% of the link ceiling with the Pi's total CPU (xs-rs + sshd) at or below rsync's on the same run.
+
+### PI-5 · Cheapen the Pi's per-file path
+
+**Goal:** on W6, W7 and W2, Pi CPU-seconds per 10k files at or below rsync's, and creates per second near the card's ceiling.
+
+Work:
+
+- **Choose the worker count from the machine.** The receiver's 4 workers were tuned on a Mac with 10 fast cores, and there -j8 was already worse than -j4. Sweep -j1 to -j4 on the Pi. Then size the default from the core count and measured write latency: add workers while files per second still rises.
+- **Cheaper stats.** Use `statx` with only the fields the comparison needs. Read directories with `getdents64` into large buffers.
+- **Sort `lstat` by inode number** for no-op and incremental runs. On ext4 the inode table is laid out by inode number, so stat order sets how many card reads a directory costs. Measure W6 no-op with and without.
+- **Keep the direct-create path** (new files created under their final name). Confirm the per-directory write batching helps on ext4 as well as APFS.
+- **No fsync by default.** Record the card's write cache and the mount's commit interval with every result.
+- **Zero-length files** (the W2 placeholder folder) should cost one `openat` + `futimens` + `close`, and no data frame.
+
+**Done when:** W6 fresh and no-op reach the fraction-of-ceiling targets set in PI-0, and the j-sweep's best setting is the default on the Pi.
+
+### PI-6 · Delta on a weak receiver
+
+**Goal:** use delta only when it pays, given that the Pi pays for it.
+
+Work:
+
+- **A cost model per candidate file.** Delta pays when the time to send the bytes it saves, at the measured link rate, exceeds the basis read time at the card's measured read rate plus the signature CPU time. Choose per file instead of the fixed 1 MiB threshold.
+- **W8 (512 MiB bands, few changed)** is the test. Also the disk images in W6.
+- **Measure signature cost on the A53.** Try a coarser block size for big files on slow receivers, so there are fewer strong hashes.
+- **Never hash whole files on the Pi** unless `-c` is asked for. The quick check (size + mtime) remains the default.
+
+**Done when:** W8 incremental beats both whole-file xs-rs and `rsync -a` on the Pi, and W1 (no delta wanted) is unchanged.
+
+### PI-7 · Wi-Fi behaviour
+
+**Goal:** throughput that tracks the link as it changes, and no rework after a drop.
+
+Work:
+
+- **Queue depth.** A fixed 48 MiB outbox on a 4 MB/s link is 12 s of queue. That delays the level controller's view of the link, and it delays cancellation and progress. PI-2's rate-scaled outbox fixes both. Measure the controller's level changes against iperf3 under a moving rate.
+- **Power saving.** Run each scenario with the radio's power saving on and off (`iw dev wlan0 set power_save off`). Document the difference rather than change the system.
+- **Drops.** Take the Wi-Fi down for 10 s during W1 and W6. Measure how long until resume and how many bytes are re-sent. They should be bounded by what was in flight, using the resume prefixes in `resume.rs`.
+- **RTT jitter.** Wi-Fi RTT spikes should not empty the Pi's queues. NEEDs are per directory and asynchronous, so check with W6's deep trees.
+
+**Done when:** a drop mid-file costs at most the in-flight window plus reconnect time, and power-save on and off are both documented with numbers.
+
+### PI-8 · Sustained throughput and heat
+
+**Goal:** the rate at 30 minutes is the rate at 1 minute.
+
+Work:
+
+- Run W1 and W6 for 30 minutes.
+- Log temperature, clock and throttle flags each second.
+- Report the rate in 1-minute windows.
+- Compare xs-rs with rsync at matched work.
+
+**Done when:** no throttling with the reference heatsink, or the CPU saved by PI-4 and PI-5 shown to remove it.
+
+### PI-9 · The Pi as sender
+
+**Goal:** backups from the Pi to freya are link-bound, not CPU- or memory-bound.
+
+Work:
+
+- **Memory.** Sender memory (S1–S3) is what fits the Pi's own tree in RAM.
+- **Compression capacity.** The adaptive level must measure the A53's compression speed quickly. It starts at level 1 and should step to 3 or 6 only if four A53 cores keep up with the link. Check the controller on W6 from the Pi.
+- **Sender jobs.** The sender's 8 jobs exceed the Pi's 4 cores. Measure 2 and 4.
+- **Scanning.** Large `getdents64` buffers, and `statx` with only the fields needed.
+
+**Done when:** W6 from the Pi runs at ≥ 90% of the link × ratio ceiling, with peak RSS under 64 MiB.
+
+## 13. Order of work
+
+1. **PI-0 and PI-1.** Without ceilings and corpora, no result can be judged.
+2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. Part I's S1, R1 and R2 come first.
+3. **PI-3.** The biggest lever on a slow link, and its CPU is spent on freya.
+4. **PI-4 and PI-5.** Profile-driven. Their order is set by the PI-0 breakdown.
+5. **PI-7 and PI-6.**
+6. **PI-8 and PI-9.**
