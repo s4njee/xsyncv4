@@ -3,9 +3,11 @@
 //!
 //! Counters are process-wide and only the client draws them. On a terminal a live region on
 //! stderr shows up to four files in flight, a `small files` row and a bar for the whole
-//! transfer; with `--progress` on a pipe a plain line a second; `--info=progress2` on a pipe
-//! rsync's one-line form; `--progress=json` newline-delimited JSON. Lines printed while the
-//! region is drawn go through `ui_write`, which erases it first.
+//! transfer, drawn like pip's but in Evangelion's NERV colors: red bars on a crimson track
+//! that turn green when full, sizes amber, times purple, in 24-bit color where `COLORTERM`
+//! says so and not at all under `NO_COLOR`. With `--progress` on a pipe a plain line a second;
+//! `--info=progress2` on a pipe rsync's one-line form; `--progress=json` newline-delimited
+//! JSON. Lines printed while the region is drawn go through `ui_write`, which erases it first.
 
 use std::cell::Cell;
 use std::io::{self, IsTerminal, Read, Write};
@@ -404,6 +406,213 @@ fn rate_size(rate: f64) -> String {
     fmt_size(rate.max(0.0) as u64)
 }
 
+/// `done/total` with one unit when both share it, as pip shows `12.3/45.6 MB`.
+fn size_pair(done: u64, total: u64) -> String {
+    let (done, total) = (fmt_size(done), fmt_size(total));
+    match (done.chars().last(), total.chars().last()) {
+        (Some(a), Some(b)) if a == b && a.is_ascii_alphabetic() && a != 'B' => {
+            format!("{}/{total}", &done[..done.len() - 1])
+        }
+        _ => format!("{done}/{total}"),
+    }
+}
+
+// ---------------------------------------------------------------- color
+
+/// The colors a terminal takes: none (`NO_COLOR`, a pipe, `TERM=dumb`), the 16 basic ones,
+/// the 256 of xterm-256color, or 24-bit (`COLORTERM=truecolor`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Palette {
+    None,
+    Basic,
+    Ansi256,
+    TrueColor,
+}
+
+impl Palette {
+    fn detect(tty: bool, term: &str) -> Palette {
+        if !tty || std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            return Palette::None;
+        }
+        let colorterm = std::env::var("COLORTERM").unwrap_or_default().to_ascii_lowercase();
+        if colorterm == "truecolor" || colorterm == "24bit" {
+            Palette::TrueColor
+        } else if term.contains("256") || term.contains("direct") {
+            Palette::Ansi256
+        } else {
+            Palette::Basic
+        }
+    }
+}
+
+/// The colors, after NERV's screens in Evangelion: a hot red bar on a dark crimson track
+/// that turns EVA-01 green when complete, sizes in warning amber, speeds red, times in
+/// Unit-01 purple.
+const NERV_RED: (u8, u8, u8) = (255, 28, 52);
+const EVA_GREEN: (u8, u8, u8) = (140, 255, 46);
+const CRIMSON: (u8, u8, u8) = (72, 10, 24);
+const AMBER: (u8, u8, u8) = (255, 140, 0);
+const ALERT_RED: (u8, u8, u8) = (255, 82, 82);
+const UNIT01_PURPLE: (u8, u8, u8) = (176, 112, 255);
+const BAR_COMPLETE: (u8, u8, u8) = NERV_RED;
+const BAR_FINISHED: (u8, u8, u8) = EVA_GREEN;
+const BAR_BACK: (u8, u8, u8) = CRIMSON;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Ink {
+    Plain,
+    Dim,
+    Complete,
+    Finished,
+    Back,
+    Size,
+    Speed,
+    Eta,
+    Percent,
+    Spinner,
+    Ok,
+    Failed,
+    /// A step of the pulse that runs along the bar while the total is unknown: 0 is the
+    /// track's color, 1 the bar's.
+    Pulse(f32),
+}
+
+fn rgb_sgr(palette: Palette, (r, g, b): (u8, u8, u8)) -> String {
+    match palette {
+        Palette::TrueColor => format!("38;2;{r};{g};{b}"),
+        _ => format!("38;5;{}", nearest_256(r, g, b)),
+    }
+}
+
+/// The xterm-256 color nearest `r g b`: from the 6x6x6 cube or the grey ramp.
+fn nearest_256(r: u8, g: u8, b: u8) -> u8 {
+    const LEVELS: [i32; 6] = [0, 95, 135, 175, 215, 255];
+    let level = |v: u8| (0..6).min_by_key(|&i| (LEVELS[i] - v as i32).abs()).unwrap();
+    let (ri, gi, bi) = (level(r), level(g), level(b));
+    let cube = (LEVELS[ri], LEVELS[gi], LEVELS[bi]);
+    let average = (r as i32 + g as i32 + b as i32) / 3;
+    let grey_index = ((average - 8).max(0) / 10).min(23);
+    let grey = 8 + grey_index * 10;
+    let distance = |(cr, cg, cb): (i32, i32, i32)| {
+        (cr - r as i32).pow(2) + (cg - g as i32).pow(2) + (cb - b as i32).pow(2)
+    };
+    if distance((grey, grey, grey)) < distance(cube) {
+        232 + grey_index as u8
+    } else {
+        16 + 36 * ri as u8 + 6 * gi as u8 + bi as u8
+    }
+}
+
+fn blend(from: (u8, u8, u8), to: (u8, u8, u8), amount: f32) -> (u8, u8, u8) {
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount).round() as u8;
+    (mix(from.0, to.0), mix(from.1, to.1), mix(from.2, to.2))
+}
+
+impl Ink {
+    fn sgr(self, palette: Palette) -> Option<String> {
+        if palette == Palette::None {
+            return None;
+        }
+        // Each ink's 24-bit color, and its nearest of the 16 basic ones.
+        let (rgb, basic, bold) = match self {
+            Ink::Plain => return None,
+            Ink::Dim => return Some("2".into()),
+            Ink::Complete | Ink::Percent => (BAR_COMPLETE, "91", false),
+            Ink::Finished => (BAR_FINISHED, "92", false),
+            Ink::Back => (BAR_BACK, "31", false),
+            Ink::Size => (AMBER, "33", false),
+            Ink::Speed => (ALERT_RED, "31", false),
+            Ink::Eta => (UNIT01_PURPLE, "35", false),
+            Ink::Spinner => (NERV_RED, "91", false),
+            Ink::Ok => (EVA_GREEN, "92", true),
+            Ink::Failed => (NERV_RED, "91", true),
+            Ink::Pulse(amount) => (blend(BAR_BACK, BAR_COMPLETE, amount), if amount >= 0.5 { "91" } else { "31" }, false),
+        };
+        let color = if palette == Palette::Basic { basic.to_string() } else { rgb_sgr(palette, rgb) };
+        Some(if bold { format!("1;{color}") } else { color })
+    }
+}
+
+/// A line of the display as colored runs, measured and clipped by its text alone.
+#[derive(Default)]
+struct Line(Vec<(Ink, String)>);
+
+impl Line {
+    fn push(&mut self, ink: Ink, text: impl Into<String>) {
+        let text = text.into();
+        if text.is_empty() {
+            return;
+        }
+        match self.0.last_mut() {
+            Some((last, run)) if *last == ink => run.push_str(&text),
+            _ => self.0.push((ink, text)),
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.0.iter().map(|(_, text)| width(text)).sum()
+    }
+
+    /// The line in `palette`, cut to `columns`, and the columns it takes.
+    fn render(&self, palette: Palette, columns: usize) -> (String, usize) {
+        let mut out = String::new();
+        let mut used = 0;
+        for (ink, text) in &self.0 {
+            let room = columns - used;
+            let text = if width(text) > room { clip(text, room) } else { text.clone() };
+            if text.is_empty() {
+                break;
+            }
+            used += width(&text);
+            match ink.sgr(palette) {
+                Some(sgr) => out.push_str(&format!("\x1b[{sgr}m{text}\x1b[0m")),
+                None => out.push_str(&text),
+            }
+            if used >= columns {
+                break;
+            }
+        }
+        (out, used)
+    }
+}
+
+/// The bar for `frac` done, `w` columns. In color it is rich's: `━` runs, pink then green
+/// when full, on a grey track, with a half cell (`╸` / `╺`) at the edge. Without color the
+/// track needs other characters to show: `━━╸───`, or `##>--` in ASCII.
+fn push_bar(line: &mut Line, frac: f64, w: usize, unicode: bool, palette: Palette) {
+    if palette == Palette::None || !unicode {
+        line.push(Ink::Plain, bar(frac, w, unicode));
+        return;
+    }
+    let frac = frac.clamp(0.0, 1.0);
+    let halves = (frac * w as f64 * 2.0) as usize;
+    let (full, half) = (halves / 2, halves % 2);
+    let ink = if frac >= 1.0 { Ink::Finished } else { Ink::Complete };
+    line.push(ink, "━".repeat(full));
+    if half == 1 {
+        line.push(ink, "╸");
+    }
+    let mut rest = w.saturating_sub(full + half);
+    if rest > 0 && half == 0 && full > 0 {
+        line.push(Ink::Back, "╺");
+        rest -= 1;
+    }
+    line.push(Ink::Back, "━".repeat(rest));
+}
+
+/// While the size is unknown, a soft pink pulse runs along the track (rich's pulse: a
+/// cosine fade 20 cells long, moving 15 cells a second).
+fn push_pulse(line: &mut Line, w: usize, now: u64) {
+    const SIZE: usize = 20;
+    let offset = ((now as f64 / 1e9) * 15.0) as usize % SIZE;
+    for i in 0..w {
+        let position = ((i + SIZE - offset) % SIZE) as f32 / SIZE as f32;
+        let amount = 0.5 - (position * std::f32::consts::TAU).cos() / 2.0;
+        // Quantized, so neighbouring cells share a run and the frame stays small.
+        line.push(Ink::Pulse((amount * 8.0).round() / 8.0), "━");
+    }
+}
+
 // ---------------------------------------------------------------- the display
 
 #[derive(Clone, Copy, Default)]
@@ -476,7 +685,7 @@ struct Ui {
     tty: bool,
     live: bool,
     unicode: bool,
-    color: bool,
+    palette: Palette,
     pushing: bool,
     compress: bool,
     dry_run: bool,
@@ -639,56 +848,94 @@ impl Ui {
         }
         let (term_cols, term_rows) = terminal_size();
         let columns = if self.tty { term_cols.saturating_sub(1) } else { 99 };
-        let sep = self.separator();
-        let total = if STATS.deleting.load(Relaxed) {
+        let palette = self.palette;
+        let sep = if palette == Palette::None { self.separator() } else { "  " };
+        let mut total = Line::default();
+        if STATS.deleting.load(Relaxed) {
             let spin = self.spinner();
-            clip(&format!(" {spin} deleting  {}", fmt_num(STATS.deleted.load(Relaxed))), columns)
+            total.push(Ink::Plain, " ");
+            total.push(Ink::Speed, spin);
+            total.push(Ink::Plain, format!(" deleting  {}", fmt_num(STATS.deleted.load(Relaxed))));
         } else if t.scanning && t.files == 0 && t.bytes == 0 {
             let spin = self.spinner();
-            let mut line = format!(" {spin} scanning  {} files", fmt_num(t.seen));
-            if t.files_total > 0 {
-                line.push_str(&format!("{sep}{} to transfer ({})", fmt_num(t.files_total), fmt_size(t.bytes_total)));
+            total.push(Ink::Plain, " ");
+            total.push(Ink::Spinner, spin);
+            total.push(Ink::Plain, " ");
+            if palette != Palette::None && self.unicode && columns >= 60 {
+                push_pulse(&mut total, 20, now);
+                total.push(Ink::Plain, "  ");
             }
-            clip(&line, columns)
+            total.push(Ink::Plain, format!("scanning  {} files", fmt_num(t.seen)));
+            if t.files_total > 0 {
+                total.push(Ink::Plain, format!("{sep}{} to transfer (", fmt_num(t.files_total)));
+                total.push(Ink::Size, fmt_size(t.bytes_total));
+                total.push(Ink::Plain, ")");
+            }
         } else {
             let pct = (t.frac.clamp(0.0, 1.0) * 100.0) as u32;
+            let done = t.frac >= 1.0 && !t.scanning;
             let mut fields = vec![
-                format!("{}/{} files", fmt_num(t.files), fmt_num(t.files_total)),
-                format!("{}/{}", fmt_size(t.bytes), fmt_size(t.bytes_total)),
+                (if done { Ink::Finished } else { Ink::Percent }, if self.tty { format!("{pct:>3}%") } else { format!("{pct}%") }),
+                (Ink::Plain, format!("{}/{} files", fmt_num(t.files), fmt_num(t.files_total))),
+                (
+                    Ink::Size,
+                    if palette == Palette::None {
+                        format!("{}/{}", fmt_size(t.bytes), fmt_size(t.bytes_total))
+                    } else {
+                        size_pair(t.bytes, t.bytes_total)
+                    },
+                ),
             ];
             if self.compress {
-                fields.push(format!("wire {}/s", rate_size(self.rate_wire)));
+                fields.push((Ink::Dim, format!("wire {}/s", rate_size(self.rate_wire))));
             }
             if self.pushing {
-                fields.push(format!("sent {} wire", fmt_size(STATS.wire_sent.load(Relaxed))));
+                fields.push((Ink::Dim, format!("sent {} wire", fmt_size(STATS.wire_sent.load(Relaxed)))));
             }
-            fields.push(format!("{}/s", rate_size(self.rate_b)));
-            fields.push(format!("{} files/s", fmt_count(self.rate_f)));
+            fields.push((Ink::Speed, format!("{}/s", rate_size(self.rate_b))));
+            fields.push((Ink::Speed, format!("{} files/s", fmt_count(self.rate_f))));
             if t.scanning {
-                fields.push(if self.unicode { "scanning…" } else { "scanning..." }.to_string());
+                fields.push((Ink::Dim, if self.unicode { "scanning…" } else { "scanning..." }.to_string()));
             } else if self.rate_b > 1.0 && t.bytes_total > t.bytes {
-                fields.push(format!("ETA {}", fmt_eta((t.bytes_total - t.bytes) as f64 / self.rate_b)));
+                fields.push((Ink::Eta, format!("ETA {}", fmt_eta((t.bytes_total - t.bytes) as f64 / self.rate_b))));
             }
-            let bar_width = if self.tty && columns >= 32 { columns.saturating_sub(70).clamp(8, 30) } else { 0 };
-            let mut line = if bar_width > 0 {
-                format!(" {} {pct}%", bar(t.frac, bar_width, self.unicode))
-            } else {
-                format!("{pct}%")
+            let between = |i: usize| match i {
+                0 => "",
+                1 => "  ",
+                _ => sep,
             };
-            for (i, field) in fields.iter().enumerate() {
-                let between = if i == 0 { "  " } else { sep };
-                if width(&line) + width(between) + width(field) > columns {
+            // The bar takes what the fields leave, 10 to 40 columns, as pip's is 40.
+            let bar_width = if self.tty && columns >= 32 {
+                let mut used = 0;
+                for (i, (_, field)) in fields.iter().enumerate() {
+                    let need = width(between(i)) + width(field);
+                    if 2 + 10 + used + need > columns {
+                        fields.truncate(i.max(1));
+                        break;
+                    }
+                    used += need;
+                }
+                columns.saturating_sub(2 + used).clamp(10, 40)
+            } else {
+                0
+            };
+            if bar_width > 0 {
+                total.push(Ink::Plain, " ");
+                push_bar(&mut total, t.frac, bar_width, self.unicode, palette);
+                total.push(Ink::Plain, " ");
+            }
+            for (i, (ink, field)) in fields.iter().enumerate() {
+                if i > 0 && total.width() + width(between(i)) + width(field) > columns {
                     break;
                 }
-                line.push_str(between);
-                line.push_str(field);
+                total.push(Ink::Plain, between(i));
+                total.push(*ink, field.as_str());
             }
-            clip(&line, columns)
-        };
+        }
         if !self.tty {
             if now.saturating_sub(self.t_plain) >= 1_000_000_000 {
                 self.t_plain = now;
-                raw(&format!("{total}\n"));
+                raw(&format!("{}\n", total.render(Palette::None, columns).0));
             }
             return;
         }
@@ -755,42 +1002,72 @@ impl Ui {
             };
             let snap = &snaps[index];
             let frac = if snap.size > 0 { snap.done as f64 / snap.size as f64 } else { 1.0 };
-            let mut tail = format!(" {}%", (frac.clamp(0.0, 1.0) * 100.0) as u32);
+            let pct = format!("{:>3}%", (frac.clamp(0.0, 1.0) * 100.0) as u32);
+            // Fields keep their widths, so the bar holds still while the numbers change.
+            let mut tail = Line::default();
+            if columns >= 95 {
+                tail.push(Ink::Plain, " ");
+                push_bar(&mut tail, frac, (columns / 6).clamp(16, 30), self.unicode, palette);
+                tail.push(Ink::Plain, " ");
+                tail.push(Ink::Percent, pct);
+                let size = snap.size.max(0) as u64;
+                let sizes = if palette == Palette::None {
+                    fmt_size(size)
+                } else {
+                    size_pair(snap.done.clamp(0, snap.size.max(0)) as u64, size)
+                };
+                tail.push(Ink::Plain, "  ");
+                tail.push(Ink::Size, format!("{sizes:>12}"));
+            } else {
+                tail.push(Ink::Plain, " ");
+                tail.push(Ink::Percent, pct);
+            }
             if columns >= 55 {
                 let rate = self.file_rates[index].rate;
-                tail.push_str(&format!(" {}/s", rate_size(rate)));
-                if rate > 1.0 && snap.size > snap.done {
-                    tail.push_str(&format!(" ETA {}", fmt_eta((snap.size - snap.done) as f64 / rate)));
-                }
+                tail.push(Ink::Plain, "  ");
+                tail.push(Ink::Speed, format!("{:>8}", format!("{}/s", rate_size(rate))));
+                let eta = if rate > 1.0 && snap.size > snap.done {
+                    format!("ETA {}", fmt_eta((snap.size - snap.done) as f64 / rate))
+                } else {
+                    String::new()
+                };
+                tail.push(Ink::Plain, "  ");
+                tail.push(Ink::Eta, format!("{eta:<11}"));
             }
-            if columns >= 95 {
-                tail = format!(" {:>7} {}{tail}", fmt_size(snap.size.max(0) as u64), bar(frac, 12, self.unicode));
-            }
-            let name_width = columns.saturating_sub(2 + width(&tail));
-            let line = clip(&format!("  {}{tail}", fit_left(&display_name(&snap.name, self.unicode), name_width, self.unicode)), columns);
-            self.drawn_widths.push(width(&line));
-            out.push_str(&line);
+            let name_width = columns.saturating_sub(2 + tail.width());
+            let mut line = Line::default();
+            line.push(Ink::Plain, format!("  {}", fit_left(&display_name(&snap.name, self.unicode), name_width, self.unicode)));
+            line.0.extend(tail.0);
+            let (text, used) = line.render(palette, columns);
+            self.drawn_widths.push(used);
+            out.push_str(&text);
             out.push('\n');
         }
         if show_small {
-            let line = clip(&format!("  small files  {}{sep}{} files/s", fmt_num(small), fmt_count(self.rate_small)), columns);
-            self.drawn_widths.push(width(&line));
-            out.push_str(&line);
+            let mut line = Line::default();
+            line.push(Ink::Plain, format!("  small files  {}{sep}", fmt_num(small)));
+            line.push(Ink::Speed, format!("{} files/s", fmt_count(self.rate_small)));
+            let (text, used) = line.render(palette, columns);
+            self.drawn_widths.push(used);
+            out.push_str(&text);
             out.push('\n');
         }
-        let (bold, plain) = if self.color { ("\x1b[1m", "\x1b[0m") } else { ("", "") };
-        out.push_str(&format!("{bold}{total}{plain}"));
-        self.drawn_widths.push(width(&total));
+        let (text, used) = total.render(palette, columns);
+        out.push_str(&text);
+        self.drawn_widths.push(used);
         out.push_str("\x1b[?2026l");
         raw(&out);
     }
 
-    fn completion(&self, failed: bool) -> String {
+    fn completion(&self, failed: bool) -> Line {
         let t = totals(self.pushing);
         let elapsed = (now_ns() as f64 / 1e9).max(1e-9);
         let seconds = format!("{elapsed:.2}s");
         let sep = self.separator();
-        let mut line = String::from(if self.unicode { " ✓ " } else { " OK " });
+        let mut line = Line::default();
+        line.push(Ink::Plain, " ");
+        line.push(if failed { Ink::Failed } else { Ink::Ok }, if self.unicode { "✓" } else { "OK" });
+        line.push(Ink::Plain, " ");
         if t.files == 0 {
             let result = if failed {
                 if self.pushing {
@@ -801,22 +1078,26 @@ impl Ui {
             } else {
                 "up to date"
             };
-            line.push_str(&format!("{result}{sep}{} files checked in {seconds}", fmt_num(t.seen)));
+            line.push(Ink::Plain, format!("{result}{sep}{} files checked in ", fmt_num(t.seen)));
+            line.push(Ink::Eta, seconds);
         } else {
-            line.push_str(&format!("{} {}{sep}", fmt_num(t.files), if t.files == 1 { "file" } else { "files" }));
+            line.push(Ink::Plain, format!("{} {}{sep}", fmt_num(t.files), if t.files == 1 { "file" } else { "files" }));
             if self.compress {
                 let wire = if self.pushing { STATS.wire_sent.load(Relaxed) } else { STATS.wire_recv.load(Relaxed) };
-                line.push_str(&format!("wire {}/s{sep}", rate_size(wire as f64 / elapsed)));
+                line.push(Ink::Plain, "wire ");
+                line.push(Ink::Speed, format!("{}/s", rate_size(wire as f64 / elapsed)));
+                line.push(Ink::Plain, sep);
             }
-            line.push_str(&format!(
-                "{} in {seconds}{sep}{}/s{sep}{} files/s",
-                fmt_size(t.bytes),
-                rate_size(t.bytes as f64 / elapsed),
-                fmt_count(t.files as f64 / elapsed)
-            ));
+            line.push(Ink::Size, fmt_size(t.bytes));
+            line.push(Ink::Plain, " in ");
+            line.push(Ink::Eta, seconds);
+            line.push(Ink::Plain, sep);
+            line.push(Ink::Speed, format!("{}/s", rate_size(t.bytes as f64 / elapsed)));
+            line.push(Ink::Plain, sep);
+            line.push(Ink::Speed, format!("{} files/s", fmt_count(t.files as f64 / elapsed)));
         }
         if self.dry_run {
-            line.push_str("  (dry run)");
+            line.push(Ink::Dim, "  (dry run)");
         }
         line
     }
@@ -852,7 +1133,7 @@ pub fn start(settings: Settings) {
         tty,
         live: tty,
         unicode,
-        color: tty && std::env::var_os("NO_COLOR").is_none(),
+        palette: Palette::detect(tty, &term),
         pushing: settings.pushing,
         compress: settings.compress,
         dry_run: settings.dry_run,
@@ -920,9 +1201,8 @@ pub fn stop(ok: bool, code: i32) {
         CURSOR_HIDDEN.store(false, Relaxed);
     }
     if ok {
-        let line = ui.completion(code != 0);
-        let line = if ui.tty { clip(&line, terminal_size().0.saturating_sub(1)) } else { line };
-        out.push_str(&line);
+        let columns = if ui.tty { terminal_size().0.saturating_sub(1) } else { usize::MAX };
+        out.push_str(&ui.completion(code != 0).render(ui.palette, columns).0);
         out.push('\n');
     }
     raw(&out);
@@ -1099,5 +1379,50 @@ mod tests {
         assert_eq!(clip("日本語", 5), "日本");
         assert_eq!(display_name(b"a\tb\xff", true), "a\\#011b\\#377");
         assert_eq!(json_string(b"q\"\n\xfe"), "\"q\\\"\\u000a\\u00fe\"");
+    }
+
+    fn runs(line: &Line) -> Vec<(Ink, &str)> {
+        line.0.iter().map(|(ink, text)| (*ink, text.as_str())).collect()
+    }
+
+    #[test]
+    fn colored_bars_are_red_on_crimson_then_green() {
+        let mut line = Line::default();
+        push_bar(&mut line, 0.5, 4, true, Palette::TrueColor);
+        assert_eq!(runs(&line), [(Ink::Complete, "━━"), (Ink::Back, "╺━")]);
+        let mut line = Line::default();
+        push_bar(&mut line, 0.375, 4, true, Palette::Ansi256);
+        assert_eq!(runs(&line), [(Ink::Complete, "━╸"), (Ink::Back, "━━")]);
+        let mut line = Line::default();
+        push_bar(&mut line, 1.0, 3, true, Palette::Basic);
+        assert_eq!(runs(&line), [(Ink::Finished, "━━━")]);
+        // Without color the track must show by its characters.
+        let mut line = Line::default();
+        push_bar(&mut line, 0.5, 4, true, Palette::None);
+        assert_eq!(runs(&line), [(Ink::Plain, "━━──")]);
+
+        let mut pulse = Line::default();
+        push_pulse(&mut pulse, 30, 0);
+        assert_eq!(pulse.width(), 30);
+        assert!(pulse.0.iter().all(|(ink, _)| matches!(ink, Ink::Pulse(_))));
+
+        assert_eq!(Ink::Complete.sgr(Palette::TrueColor).unwrap(), "38;2;255;28;52");
+        assert_eq!(Ink::Complete.sgr(Palette::Ansi256).unwrap(), "38;5;197");
+        assert_eq!(Ink::Back.sgr(Palette::Ansi256).unwrap(), "38;5;52");
+        assert_eq!(Ink::Finished.sgr(Palette::Ansi256).unwrap(), "38;5;118");
+        assert_eq!(Ink::Ok.sgr(Palette::Basic).unwrap(), "1;92");
+        assert_eq!(Ink::Size.sgr(Palette::None), None);
+    }
+
+    #[test]
+    fn styled_lines_measure_and_clip_by_their_text() {
+        let mut line = Line::default();
+        line.push(Ink::Plain, "ab");
+        line.push(Ink::Speed, "cdef");
+        assert_eq!(line.width(), 6);
+        assert_eq!(line.render(Palette::None, 4), ("abcd".to_string(), 4));
+        assert_eq!(line.render(Palette::Basic, 3), ("ab\x1b[31mc\x1b[0m".to_string(), 3));
+        assert_eq!(size_pair(1_500_000, 4_000_000), "1.50/4.00M");
+        assert_eq!(size_pair(10, 4_000_000), "10B/4.00M");
     }
 }
