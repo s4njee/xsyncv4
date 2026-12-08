@@ -221,6 +221,7 @@ xs-rs -r host:/srv/www/                      # one path and no destination lists
 | `--dest-index` | keep the destination's directory listings between runs, so an unchanged directory costs one stat; only for destinations nothing else writes into; see [docs/zfs.md](docs/zfs.md#dest-index) |
 | `--watch`, `--watch-delay=SECONDS` | copy once, then keep copying what changes in the source until stopped (Linux, inotify); see [docs/watch.md](docs/watch.md) |
 | `--direct`, `--direct-port=N` | over ssh, send the file data on several encrypted TCP connections of its own, so one ssh encryption thread is no longer the limit; falls back to ssh if they cannot connect; see [docs/transports.md](docs/transports.md#direct-tcp-beside-ssh) |
+| `--require-pq` | refuse a connection whose key exchange is not post-quantum (ssh's ML-KEM or NTRU Prime hybrids, iroh's X25519MLKEM768), instead of using it when both ends happen to have it; see [docs/transports.md](docs/transports.md#post-quantum-key-exchange) |
 | `iroh:ID/PATH`, `iroh:ID:PATH` | reach a machine by its public key over iroh (QUIC, through NAT or a relay) with `xs-helper` on both ends; see [docs/transports.md](docs/transports.md) |
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal: pip-style bars in Evangelion NERV colors, per file and for the whole transfer; `NO_COLOR` turns color off), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |

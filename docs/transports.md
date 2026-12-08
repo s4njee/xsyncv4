@@ -16,6 +16,7 @@ how xs works inside.
 | Setting up a machine to receive over iroh | [Setting up iroh](#setting-up-iroh) |
 | `iroh:` addresses | [Copying over iroh](#copying-over-iroh) |
 | Who can connect, and what they can do | [Security](#security) |
+| Post-quantum key exchange, and requiring it (`--require-pq`) | [Post-quantum key exchange](#post-quantum-key-exchange) |
 | Several streams at once, and parallel TCP | [Going faster](#going-faster) |
 | What has been measured | [Measurements](#measurements) |
 | What it cannot do yet | [Limits](#limits) |
@@ -292,6 +293,54 @@ xs-helper: path direct Ip(192.168.1.20:47123) rtt 1.67ms
   on a network you trust. `aes` encrypts it (see below).
 - **`--direct` over ssh** has its own notes: [How safe it is](#how-safe-it-is).
 
+### Post-quantum key exchange
+
+Someone who records your traffic today could decrypt it years from now, if a large enough
+quantum computer is ever built and the key exchange was classical (X25519, ECDH). A
+*post-quantum* key exchange closes that gap. Each transport uses a hybrid: a classical
+exchange and a post-quantum one together, so the session is safe if either holds.
+
+| Transport | What it uses | Needs |
+|---|---|---|
+| ssh | `mlkem768x25519-sha256` (ML-KEM), or `sntrup761x25519-sha512` (NTRU Prime) | OpenSSH 10.0 or later uses ML-KEM by default; 9.0 to 9.9 use NTRU Prime. Both ends must have it |
+| iroh (`xs-helper`) | `X25519MLKEM768` in TLS 1.3 | `xs-helper` from this branch on both ends. It offers X25519MLKEM768 first and falls back to X25519 with an older peer |
+| `--direct` | The key comes inside ssh, so it is as safe as ssh's exchange. The data is sealed with AES-256, which quantum computers do not break | ssh as above |
+| `XS_HELPER_TCP=aes` | The key comes inside the iroh connection | iroh as above |
+
+**By default you get post-quantum when both ends support it,** and a classical exchange when
+one does not. To refuse a classical exchange instead, add `--require-pq`:
+
+```bash
+xs-rs -a --require-pq src/ host:dst/          # ssh: fails if either end lacks a PQ exchange
+xs-rs -a --require-pq src/ iroh:ID/dst/       # iroh: fails if the listener is older
+xs-helper listen --allow ID --require-pq      # the listener refuses classical clients
+```
+
+- **Over ssh,** xs-rs asks your ssh which post-quantum exchanges it knows (`ssh -Q kex`) and
+  passes only those: `-o KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512`. A server
+  without one of them fails to connect with ssh's own "no matching key exchange method" error.
+  If your own ssh has none (older than OpenSSH 9.0), xs-rs stops before connecting. An
+  `-o KexAlgorithms=` in your `-e` command comes first and wins.
+- **With `-e` another program,** xs-rs cannot pass the requirement on, so it refuses. Set it in
+  that program's own configuration and leave out `--require-pq`. `-e 'xs-helper connect'` is
+  understood.
+- **Over iroh,** `xs-helper` checks the exchange each connection agreed on as soon as the
+  handshake is done, before any byte of the transfer crosses it. It closes a classical one
+  with "a post-quantum key exchange is required".
+- **The rsync fallback is off with `--require-pq`,** because rsync would start an ssh
+  connection of its own without the requirement.
+- **Through a jump host (`ProxyJump`),** the requirement covers the connection to the far
+  machine, which is tunnelled end to end through the jump host's. The jump connection uses its
+  own settings from `~/.ssh/config`.
+
+**To see what you got:** `ssh -v host true 2>&1 | grep 'kex: algorithm'` for ssh, or
+`XS_HELPER_VERBOSE=1` for iroh, which prints `xs-helper: key exchange with ID: X25519MLKEM768`.
+
+**What stays classical:** identities and signatures. ssh host keys and user keys, and iroh
+IDs, are ed25519 (or RSA, ECDSA). A quantum computer could one day forge them, but only to
+impersonate a machine at that time, not to read what was recorded before. xs-rs does not
+use post-quantum signatures anywhere.
+
 ---
 
 ## Going faster
@@ -372,6 +421,8 @@ and up. The helper's TCP streams above are the same idea and beat ssh on the pul
 - **QUIC through iroh is slower than ssh on a fast LAN.** For speed there, use ssh, or the
   helper's parallel TCP streams.
 - **With the C++ `xs` as `--program`** it works, without data streams.
+- **`--require-pq` needs ssh or `xs-helper` as the remote shell,** and turns off the rsync
+  fallback. Identities and signatures stay classical (ed25519).
 - **`--direct` needs a route from the client to the address sshd sees** (no jump host, no NAT
   in between) and xs-rs on both ends. Otherwise it falls back to ssh. It does nothing for
   `--list-only`, local copies or `iroh:` addresses.
@@ -388,6 +439,9 @@ and up. The helper's TCP streams above are the same idea and beat ssh on the pul
 | The helper: keys, listener, connect, TCP streams | `rs/xs-helper/src/main.rs` (its header comment has the wire format) |
 | `--direct`: listening, the key check, sealed records | `rs/xs-rs/src/direct.rs` (its header comment has the wire format) |
 | `--direct`: when it is asked for and settled | `serve_direct`, `request_direct` and `data_streams` in `rs/xs-rs/src/main.rs` |
+| Post-quantum: ssh's `KexAlgorithms`, the helper's environment | `require_pq` in `rs/xs-rs/src/remote.rs`; `require_pq_of_helper` in `rs/xs-rs/src/main.rs` |
+| Post-quantum in the helper: group order, the check after each handshake | `crypto_provider` and `KeyExchange` in `rs/xs-helper/src/main.rs`; its tests run two endpoints on loopback |
+| `--require-pq` tests | `rs/xs-rs/tests/post_quantum.rs` (a fake `ssh` that answers `-Q kex`) |
 | `--direct` tests | `rs/xs-rs/tests/direct.rs` (through `tests/fakessh.sh`, with `SSH_CONNECTION` set) and the unit tests in `direct.rs` |
 | The UDP prototype | `rs/xs-blast/` |
 | Benchmarks | `rs/xs-helper/bench.sh`, `quic-bench.sh`, `tcp-bench.sh`, `linux-bench.sh`; `rs/xs-blast/compare.sh` |
@@ -410,6 +464,13 @@ the direction, the index and a counter. From there, DATA frames flow as with `DA
 one stream per sending worker. When both bits are negotiated and the direct connections came
 up, they are used instead of the transport's pipes. The cipher is `ring`, pinned in
 `rs/xs-rs/Cargo.toml`.
+
+**Crypto libraries.** `xs-helper` and `xs-blast` use aws-lc-rs: iroh with its `tls-aws-lc-rs`
+feature in place of `tls-ring`, and aws-lc-rs's `aead` for their own AES-256-GCM. aws-lc-rs has
+the ML-KEM that rustls's ring provider lacks. It is C underneath, so building them needs a C
+compiler (and cmake on some targets); `cargo zigbuild` covers the Linux cross builds. xs-rs
+itself keeps `ring` for `--direct`, whose AES-GCM needs no key exchange of its own.
+`cargo tree -i ring --target all` shows that only xs-rs pulls in ring.
 
 **Data streams on the wire.** With the bit agreed, each sending worker puts its DATA frames on
 its own stream. Listings, NEEDs, xattr value streams, any DATA block that uses one, and the end
