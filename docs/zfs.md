@@ -11,6 +11,7 @@ You need to know the basics of ZFS for this page: pools, datasets, snapshots, an
 |---|---|
 | Fast repeat runs from a ZFS source (`--journal`) | [Fast repeat runs with --journal](#fast-repeat-runs-with---journal) |
 | Letting a normal user take snapshots | [One-time setup](#one-time-setup) |
+| How long a run takes, and when it pays | [What a run costs](#what-a-run-costs) |
 | What the snapshots are and when they go away | [The snapshots it keeps](#the-snapshots-it-keeps) |
 | Why a run listed everything | [When a run lists everything](#when-a-run-lists-everything) |
 | How it stays safe | [Why it is safe, and the one rule you must follow](#why-it-is-safe-and-the-one-rule-you-must-follow) |
@@ -20,10 +21,11 @@ You need to know the basics of ZFS for this page: pools, datasets, snapshots, an
 
 > [!NOTE]
 > **Status.** `--journal` is on branch `features/f1-zfs-journal` and not in a release yet. It
-> is tested against a stand-in for the `zfs` command (see [For developers](#for-developers)).
-> On a real pool it has been checked as far as an unprivileged user can go: it finds the
-> dataset, reads its GUID, and falls back cleanly when it may not take a snapshot. It has
-> not yet run a full incremental cycle on a real pool.
+> is tested against a stand-in for the `zfs` command (see [For developers](#for-developers)),
+> and on a real pool. The real-pool test used OpenZFS 2.4.4 and a raidz2 of hard disks, with a
+> user given `zfs allow`. It made a full run, then partial runs after edits, new files,
+> deletions, renamed directories and a new tree. Each partial run left the destination
+> identical to the source.
 
 ---
 
@@ -142,6 +144,20 @@ gave the permissions to. Nothing else is needed: each run picks up from the last
 A dry run (`-n`) compares the mark's snapshot with the live dataset and shows what a real
 run would copy. It takes no snapshot and leaves the mark as it is.
 
+### What a run costs
+
+Every `--journal` run takes one snapshot and destroys one. Both wait for the pool to write
+out a transaction group. On a raidz2 of hard disks with a scrub running, that measured 2 to
+6 seconds each. `zfs diff` took between 15 ms and 1.5 s. The old snapshot is destroyed
+while the files are being copied, so on a long run that time is hidden. On a run with
+nothing to copy, it is the run's length.
+
+So a run costs a few seconds whatever changed, and saves the time it takes to look through
+the whole tree. On that pool, 20,000 small files took 2.7 s to check without `--journal`,
+and 7 to 9 s with it. A tree whose full check takes a minute or an hour is where it pays.
+To find out for your tree, time one run without `--journal` and two with it, and compare
+the third with the first.
+
 ### The snapshots it keeps
 
 Snapshots are named `DATASET@xs-KEY-DATE-TIME`, for example
@@ -158,7 +174,8 @@ zfs list -t snapshot -o name,creation,used -s creation | grep '@xs-'
 How many there are:
 
 - **Between runs:** one per destination.
-- **During a run:** two per destination, the old one and the new one.
+- **During a run:** two per destination, the old one and the new one, until `zfs diff`
+  has run. Then the old one is destroyed.
 - **After a failed run:** none for that destination. Its next run lists everything.
 
 A snapshot keeps the space of files that were deleted or overwritten after it was taken.

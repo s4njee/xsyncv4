@@ -413,14 +413,12 @@ fn user_name() -> String {
 /// One journal run on the sending side, from the receiver's mark to the new one.
 #[derive(Debug)]
 pub struct Run {
-    dataset: String,
-    destkey: String,
-    /// The last clean run's snapshot, destroyed once this one is the destination's.
-    base: Option<String>,
     /// This run's snapshot; none on a dry run.
     snapshot: Option<String>,
     changes: Option<Changes>,
     begin: Option<Vec<u8>>,
+    /// Destroying the snapshots before this run's, while the transfer goes on.
+    cleanup: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Run {
@@ -480,7 +478,7 @@ impl Run {
             if changes.is_some() {
                 note(&format!("listing what changed since {}", base.as_deref().unwrap_or_default()));
             }
-            return Some(Run { dataset: dataset.name, destkey, base: None, snapshot: None, changes, begin: None });
+            return Some(Run { snapshot: None, changes, begin: None, cleanup: None });
         }
         let snapshot = match take_snapshot(&dataset.name, &destkey) {
             Ok(snapshot) => snapshot,
@@ -507,7 +505,24 @@ impl Run {
         note(&format!("took snapshot {snapshot}"));
         let changes = base.as_ref().and_then(|base| Self::diff(base, &snapshot, &source, opts));
         let begin = Mark { snapshot: snapshot.clone(), guid: snapshot_guid, fingerprint }.encode();
-        Some(Run { dataset: dataset.name, destkey, base, snapshot: Some(snapshot), changes, begin: Some(begin) })
+        // Once diffed, the last run's snapshot is of no use whatever this run's outcome:
+        // the receiver has already removed the mark that named it. Destroying a snapshot
+        // waits for the pool to sync, seconds on a busy pool of disks, so it goes on while
+        // the transfer does, with any this destination's earlier runs left behind.
+        let cleanup = {
+            let (dataset, keep) = (dataset.name.clone(), snapshot.clone());
+            std::thread::spawn(move || {
+                if let Some(base) = &base {
+                    destroy(base);
+                }
+                for stale in own_snapshots(&dataset, &destkey) {
+                    if stale != keep && Some(&stale) != base.as_ref() {
+                        destroy(&stale);
+                    }
+                }
+            })
+        };
+        Some(Run { snapshot: Some(snapshot), changes, begin: Some(begin), cleanup: Some(cleanup) })
     }
 
     /// The receiver's mark, if it names a snapshot of this dataset that is still there
@@ -588,27 +603,19 @@ impl Run {
         self.begin.as_deref()
     }
 
-    /// After the receiver's DONE: on 0 the new snapshot is the destination's mark and the
-    /// older ones go; otherwise the destination has no mark, and neither is worth keeping.
+    /// After the receiver's DONE: on 0 the new snapshot is the destination's mark;
+    /// otherwise the destination has no mark, and the snapshot is not worth keeping.
     pub fn finish(self, code: i32) {
+        if let Some(cleanup) = self.cleanup {
+            let _ = cleanup.join();
+        }
         let Some(snapshot) = self.snapshot else {
             return;
         };
         if code == 0 {
-            if let Some(base) = &self.base {
-                destroy(base);
-            }
-            for stale in own_snapshots(&self.dataset, &self.destkey) {
-                if stale != snapshot && Some(&stale) != self.base.as_ref() {
-                    destroy(&stale);
-                }
-            }
             note(&format!("the destination now matches {snapshot}"));
         } else {
             destroy(&snapshot);
-            if let Some(base) = &self.base {
-                destroy(base);
-            }
             note("the run did not finish cleanly: the next one lists everything");
         }
     }
@@ -678,8 +685,20 @@ pub fn receiver_store(dest: &Path, mark: &[u8]) -> Result<(), String> {
 /// already there, as given otherwise.
 pub fn destination_key(host: &[u8], path: &[u8]) -> Vec<u8> {
     if host.is_empty() {
-        if let Ok(canonical) = std::fs::canonicalize(OsStr::from_bytes(path)) {
-            return canonical.into_os_string().into_vec();
+        // A destination made by its first run must have the same key on its second: its
+        // nearest existing directory canonical, and the rest as given.
+        let mut existing = PathBuf::from(OsStr::from_bytes(path));
+        let mut rest = Vec::new();
+        loop {
+            if let Ok(mut canonical) = std::fs::canonicalize(&existing) {
+                canonical.extend(rest.iter().rev());
+                return canonical.into_os_string().into_vec();
+            }
+            let Some(name) = existing.file_name().map(OsStr::to_os_string) else { break };
+            rest.push(name);
+            if !existing.pop() || existing.as_os_str().is_empty() {
+                existing = PathBuf::from(".");
+            }
         }
     }
     let mut key = host.to_vec();
