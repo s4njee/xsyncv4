@@ -192,6 +192,7 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | Feature | Use | Status | Notes |
 |---|---|---|---|
 | ssh as the transport | `-e CMD`, `$XSYNC_RSH`, `$RSYNC_RSH` | Available | |
+| ssh cipher by hardware | automatic | Available (branch rs/ssh-cipher) | AES-128-GCM first when both ends have AES instructions, learned per host; never when `-e` or `~/.ssh/config` names a cipher |
 | Finding the remote program | default; `--rsync-path=PROG`, `$XSYNC_REMOTE_PATH` | Available | `xs-rs` on `PATH`, `~/.local/bin/xs-rs`, then the C++ `xs` |
 | Install on a host | `xs-rs --install HOST`, `--force` | Available | Linux x86-64, Linux ARM64 and macOS; checked against the release's `SHA256SUMS` |
 | Fall back to rsync | default; `--no-fallback`, `XSYNC_FALLBACK=0` | Available | When the remote has no xs-rs |

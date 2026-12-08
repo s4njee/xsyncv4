@@ -143,6 +143,10 @@ pub mod feature {
     /// xs-rs only: the receiver writes a file into an existing device at its name rather
     /// than replacing the device (`--write-devices`).
     pub const WRITE_DEVICES: u64 = 1 << 45;
+    /// xs-rs only: this end has AES instructions. A server keeps the client's bit only when
+    /// it has them too, so the negotiated bit means both ends do; the client then puts
+    /// AES-GCM ahead of ChaCha20 in ssh's cipher list on later runs to that host.
+    pub const AES_HARDWARE: u64 = 1 << 50;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

@@ -4,6 +4,7 @@
 
 mod acls;
 mod buffers;
+mod ciphers;
 mod cli;
 mod compression;
 mod config;
@@ -83,7 +84,7 @@ const SUPPORTED: u64 = feature::CORE
 /// for file events, and progress acknowledgments only for a pushing `--progress` or a
 /// pushing dry run whose summary needs the receiver's totals (`remote.cpp:2987`).
 fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
-    let mut features = SUPPORTED;
+    let mut features = SUPPORTED | ciphers::feature_bit();
     if !options.compress {
         features &= !feature::COMPRESS_POLICY;
     }
@@ -388,7 +389,7 @@ fn server<R: Read, W: Write + Send + 'static>(
         writer.flush()?;
         return Ok(4);
     }
-    let features = hello.features & SUPPORTED;
+    let features = hello.features & (SUPPORTED | ciphers::feature_bit());
     if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
         write_message(&mut writer, msg_kind::FATAL, 2, "protocol error: xattr streaming requires xattr metadata")?;
         writer.flush()?;
@@ -565,7 +566,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let mut command = remote::shell_command(cli, host)?;
+    let mut command = remote::shell_command(cli, host, true)?;
     match &cli.rsync_path {
         Some(program) => {
             command.arg(program);
@@ -746,6 +747,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let features = d.var().map_err(protocol::decode_err)? & client_advertised(&cli.options, cli.verbose, role);
     if !d.is_empty() {
         return protocol::bad("protocol error: malformed server hello");
+    }
+    if !local && ciphers::is_ssh(&remote::shell_words(cli)) {
+        ciphers::remember(&host, features & feature::AES_HARDWARE != 0);
     }
     if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
         // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one

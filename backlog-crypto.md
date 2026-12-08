@@ -47,6 +47,19 @@ ssh carries every remote transfer today, and the key exchange is already post-qu
   - On a Pi 4, AES-GCM is 4.6× slower, so a blanket switch would be wrong.
 - **Links.** backlog-optimize C8, PI-4, F-03.
 - **Size.** S to document; M to choose automatically.
+- **Status.** Done on branch rs/ssh-cipher (2026-12-08), learning from HELLO rather than `uname`.
+  - Each end sets feature bit 50 (`AES_HARDWARE`) when it has AES instructions. The server keeps the bit only when it has them too, so the negotiated bit means both ends do.
+  - The client stores the answer per host in `~/.cache/xs-rs/ssh-aes`, as `HOST yes` or `HOST no`.
+  - From the next run on, it passes `-c` with AES-128-GCM first and then the rest of OpenSSH's default list. It does this only when:
+    - the remote shell is `ssh`;
+    - `-e` names no cipher;
+    - `ssh -G HOST` shows the cipher list is still OpenSSH's default.
+  - `-vv` says when it does.
+  - Checked freya→orion:
+    - the first run negotiated ChaCha20 and stored `orion.local no`;
+    - a cache seeded with `yes` gave `aes128-gcm`, and that run corrected the entry to `no`;
+    - a cipher named in `-e` or in an ssh config was left alone.
+  - Not yet measured: an AES pair end to end, because neo was unreachable that day. K2 is still open.
 
 ### K2. Measure the cipher's cost in xs-rs
 

@@ -55,13 +55,25 @@ xs-rs runs the remote end as `ssh HOST xs-rs --server …`, or with rsync's `-e`
 
 The C++ app protocol's askpass broker (G-06) brings host-key prompts and password prompts to the GUI without xs-rs ever seeing a secret.
 
-To choose a cipher today, pass it through `-e`:
+xs-rs chooses the cipher by hardware (backlog-crypto K1; branch rs/ssh-cipher, not yet merged):
+
+- Each end says in HELLO whether it has AES instructions, using feature bit 50, `AES_HARDWARE`. The negotiated bit means both ends do.
+- The client remembers the answer per host in `~/.cache/xs-rs/ssh-aes`.
+- From the second run on, it passes `-c` with `aes128-gcm@openssh.com` ahead of ChaCha20. The list keeps the same ciphers as OpenSSH's default, so any server that accepted the default still finds one.
+- It does this only when:
+  - the remote shell is `ssh`;
+  - `-e` names no cipher;
+  - `ssh -G HOST` shows the user's config leaves the cipher list at the default.
+- A host without AES (a Pi 4, a Pi Zero 2 W), the first run to any host, and the C++ `xs`, which never sets the bit, keep ssh's own choice, ChaCha20.
+- `-vv` says when the AES list is used.
+
+To choose a cipher yourself, pass it through `-e`:
 
 ```bash
 xs-rs -a -e 'ssh -c aes128-gcm@openssh.com' src/ host:dst/
 ```
 
-or set it per host in `~/.ssh/config`. The lab forces `chacha20-poly1305@openssh.com` on the A53 runs (`benchmarks/lab/README.md`).
+or set it per host in `~/.ssh/config`. Either way, xs-rs leaves the choice alone. The lab forces `chacha20-poly1305@openssh.com` on the A53 runs (`benchmarks/lab/README.md`).
 
 ### What the lab negotiates
 

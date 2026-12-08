@@ -35,20 +35,33 @@ pub fn shell_quote(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh; split into words, then the host.
-pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
+/// The remote shell's words: `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh.
+pub fn shell_words(cli: &Cli) -> Vec<OsString> {
     let rsh = cli
         .rsh
         .clone()
         .or_else(|| std::env::var_os("XSYNC_RSH"))
         .or_else(|| std::env::var_os("RSYNC_RSH"))
         .unwrap_or_else(|| OsString::from("ssh"));
-    let words = cli::split_words(&rsh);
+    cli::split_words(&rsh)
+}
+
+/// The remote shell's words, then the host. The command that carries a `transfer` may get
+/// a cipher list first (`ciphers::choose`).
+pub fn shell_command(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<Command> {
+    let words = shell_words(cli);
     if words.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty remote shell command"));
     }
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
+    if transfer {
+        let cipher = crate::ciphers::choose(&words, host);
+        if cli.verbose >= 2 && !cipher.is_empty() {
+            eprintln!("xs-rs: both ends have AES instructions; asking ssh for aes128-gcm first");
+        }
+        command.args(cipher);
+    }
     command.arg(OsStr::from_bytes(host));
     Ok(command)
 }
@@ -141,7 +154,7 @@ fn elf_is_static(path: &Path) -> bool {
 /// Run a remote shell command, feeding it `input`, and keep what it prints (at most 64 KiB:
 /// more means shell startup output is in the way).
 fn remote(cli: &Cli, host: &[u8], script: &[u8], input: Option<File>) -> io::Result<(i32, String)> {
-    let mut command = shell_command(cli, host)?;
+    let mut command = shell_command(cli, host, false)?;
     let mut remote_command = b"sh -c ".to_vec();
     remote_command.extend_from_slice(&shell_quote(script));
     command.arg(OsStr::from_bytes(&remote_command));
