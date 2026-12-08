@@ -7,6 +7,7 @@ mod cli;
 mod compression;
 mod config;
 mod delta;
+mod device;
 mod errors;
 mod fallback;
 mod ffi;

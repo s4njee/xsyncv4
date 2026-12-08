@@ -209,10 +209,22 @@ extern "C" {
     fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> c_int;
 }
 
+/// Start writing `len` bytes of `fd` from `offset` out to the device, without waiting
+/// (`sync_file_range` with WRITE). Linux only; elsewhere nothing.
+pub fn start_writeback(fd: c_int, offset: i64, len: i64) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain syscall on a descriptor the caller holds open.
+    unsafe {
+        sync_file_range(fd, offset, len, 2);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, offset, len);
+}
+
 /// Write `len` bytes of `fd` from `offset` out to the device and wait for them
-/// (`sync_file_range` with WAIT_BEFORE | WRITE | WAIT_AFTER). It flushes no metadata and
-/// no drive cache: the file's fsync before publishing still does that. Elsewhere it does
-/// nothing, and the fsync at the end does all of it.
+/// (`sync_file_range` with WAIT_BEFORE | WRITE | WAIT_AFTER), reporting a write error. It
+/// flushes no metadata and no drive cache: an fsync, or the destination's final check,
+/// still does that. Elsewhere it does nothing, and that final step does all of it.
 pub fn sync_range(fd: c_int, offset: i64, len: i64) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     loop {

@@ -13,7 +13,8 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
-use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
+use std::collections::VecDeque;
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -203,6 +204,27 @@ fn write_all_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
 /// what is on disk.
 const QUEUED_WRITES: usize = 8;
 
+/// With `sync`, how many bytes one writer leaves in flight to the device before it waits
+/// for the oldest: enough to keep a USB SSD busy, and a bound on how far the device is
+/// behind what this writer has written (none of it is counted as done until it lands).
+const SYNC_WINDOW: i64 = 8 << 20;
+
+/// A range written with `sync` whose writeback has started: done once it is on the device.
+struct InFlight {
+    done: WriteDone,
+    fd: c_int,
+    offset: i64,
+    len: i64,
+}
+
+fn land(done_tx: &Sender<WriteDone>, flight: InFlight) {
+    let mut done = flight.done;
+    if done.result.is_ok() {
+        done.result = crate::ffi::sync_range(flight.fd, flight.offset, flight.len);
+    }
+    let _ = done_tx.send(done);
+}
+
 /// A pool of receiving writers. Files are only published after every queued
 /// write has completed, so the event loop can keep parsing DATA frames while
 /// several ranges of one file are written at once.
@@ -214,8 +236,11 @@ pub struct WritePool {
 }
 
 impl WritePool {
-    /// `sync`: write each range out to the device before reporting it done (`--fsync`),
-    /// so progress counts bytes on the device rather than in the page cache.
+    /// `sync`: write each range out to the device before reporting it done (`--fsync`, or a
+    /// removable destination), so progress counts bytes on the device rather than in the
+    /// page cache, and a write error is seen. Writeback of each range starts as soon as it
+    /// is written; the writer waits for the oldest only past `SYNC_WINDOW` in flight, or
+    /// when it has nothing else to do, so the device always has work queued.
     pub fn new(count: usize, sync: bool) -> Self {
         let count = count.clamp(1, MAX_WORKERS);
         // Unbounded: a writer must never wait to report, since `submit` may be waiting on it.
@@ -227,13 +252,45 @@ impl WritePool {
             jobs.push(tx);
             let done_tx = done_tx.clone();
             workers.push(std::thread::spawn(move || {
-                while let Ok(job) = rx.recv() {
+                let mut flight = VecDeque::new();
+                let mut in_flight = 0i64;
+                loop {
+                    let job = if flight.is_empty() {
+                        match rx.recv() {
+                            Ok(job) => job,
+                            Err(_) => break,
+                        }
+                    } else {
+                        match rx.try_recv() {
+                            Ok(job) => job,
+                            Err(empty_or_closed) => {
+                                // Nothing queued: land what is in flight, so its file can be
+                                // published and its bytes counted.
+                                flight.drain(..).for_each(|f| land(&done_tx, f));
+                                in_flight = 0;
+                                if empty_or_closed == TryRecvError::Disconnected {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    };
                     let bytes = &job.records[job.bytes.clone()];
-                    let mut result = write_at(job.fd, bytes, job.offset);
-                    if sync && result.is_ok() {
-                        result = crate::ffi::sync_range(job.fd, job.offset, bytes.len() as i64);
+                    let result = write_at(job.fd, bytes, job.offset);
+                    let done = WriteDone { key: job.key, start: job.offset, end: job.end, result };
+                    if !sync || done.result.is_err() {
+                        let _ = done_tx.send(done);
+                        continue;
                     }
-                    let _ = done_tx.send(WriteDone { key: job.key, start: job.offset, end: job.end, result });
+                    let len = bytes.len() as i64;
+                    crate::ffi::start_writeback(job.fd, job.offset, len);
+                    flight.push_back(InFlight { done, fd: job.fd, offset: job.offset, len });
+                    in_flight += len;
+                    while in_flight > SYNC_WINDOW {
+                        let oldest = flight.pop_front().unwrap();
+                        in_flight -= oldest.len;
+                        land(&done_tx, oldest);
+                    }
                 }
             }));
         }
