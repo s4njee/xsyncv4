@@ -1018,6 +1018,8 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         scan::build_selection(sources, names, opts, &opts.filters)?
     } else if let Some(changes) = journal.as_ref().and_then(|run| run.changes()) {
         scan::build_partial(std::path::Path::new(&sources[0]), &changes.complete, &changes.walk, opts, &opts.filters)?
+    } else if let Some(batch) = opts.watch_changes.as_ref().filter(|_| local_output.is_some()) {
+        scan::build_partial(std::path::Path::new(&sources[0]), &batch.complete, &batch.walk, opts, &opts.filters)?
     } else {
         scan::build_root(sources, opts)?
     };

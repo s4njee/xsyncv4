@@ -27,6 +27,7 @@ mod remote;
 mod signals;
 mod sparse;
 mod transfer;
+mod watch;
 mod xattr;
 
 use std::ffi::{OsStr, OsString};
@@ -653,6 +654,14 @@ fn listing_summary(cli: &cli::Cli) {
 }
 
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
+    if cli.watch && !cli.watch_child {
+        return watch::run(cli);
+    }
+    if cli.watch_child {
+        // rsync knows neither --watch nor a run of only some directories: a watch's run
+        // fails instead, and its first run says how to install xs-rs on the peer.
+        cli.fallback = Some(false);
+    }
     let list_only = cli.options.list_only;
     if cli.paths.len() < 2 && !(list_only && !cli.paths.is_empty()) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "usage: xs-rs [options] SRC... DEST"));
@@ -721,6 +730,16 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
         cli.options.journal_dest = journal::destination_key(&host, remote_paths.first().map_or(&local_dest, |path| path));
         journal::set_verbose(cli.verbose);
+    }
+    if let Some(file) = cli.watch_batch.clone() {
+        // One run of a watch (watch.rs): only the directories it saw change.
+        match watch::read_batch(&file) {
+            Ok(batch) => cli.options.watch_changes = Some(Arc::new(batch)),
+            Err(error) => {
+                eprintln!("xs-rs: {}: {}", file.to_string_lossy(), errors::describe(&error));
+                return Ok(12);
+            }
+        }
     }
     let role = if push { b'R' } else { b'S' };
     cli.options.pushing = push;

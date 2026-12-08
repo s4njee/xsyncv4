@@ -683,12 +683,12 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
     })
 }
 
-/// `--journal`'s listing of a source directory `base` (given with its trailing slash):
+/// `--journal`'s and `--watch`'s listing of a source directory `base` (given with its trailing slash):
 /// the directories in `complete` are listed in full, the trees in `walk` are walked whole,
 /// and every directory on the way to them is implied, listing only that way down, so the
 /// receiver leaves the rest of it alone. Everything else is not listed at all. A target
 /// that is gone, is no longer a directory or is excluded is skipped: what changed after
-/// the snapshot is in the next run's journal.
+/// the snapshot is in the next run's journal, and a watch sees it change again.
 pub fn build_partial(
     base: &Path,
     complete: &BTreeSet<Vec<u8>>,

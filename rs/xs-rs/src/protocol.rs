@@ -503,6 +503,9 @@ pub struct Options {
     pub journal: bool,
     /// The destination as the client named it, for the journal's snapshot names.
     pub journal_dest: Vec<u8>,
+    /// `--watch-child=FILE`: on a local copy or a push, list only the directories a watch
+    /// saw change (watch.rs). The client's alone, not on the wire.
+    pub watch_changes: Option<std::sync::Arc<crate::watch::Batch>>,
     /// `--dest-index`: the receiver lists unchanged directories from its index of the
     /// destination. A client's option; a receiving server learns it from `DEST_INDEX`.
     pub dest_index: bool,
@@ -585,6 +588,7 @@ impl Default for Options {
             ignore_errors: false,
             journal: false,
             journal_dest: Vec::new(),
+            watch_changes: None,
             dest_index: false,
         }
     }

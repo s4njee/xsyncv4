@@ -7,7 +7,7 @@
 //! with an empty mask, which std's `Command` always sets.
 
 use std::io::Write;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// rsync's `RERR_SIGNAL`.
 pub const EXIT_SIGNAL: i32 = 20;
@@ -30,10 +30,29 @@ extern "C" {
     fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
     fn pthread_sigmask(how: i32, set: *const SigSet, old: *mut SigSet) -> i32;
     fn sigwait(set: *const SigSet, signal: *mut i32) -> i32;
+    fn kill(pid: i32, signal: i32) -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
     fn _exit(code: i32) -> !;
 }
 
 static SERVER: AtomicBool = AtomicBool::new(false);
+/// `--watch`: stopping between runs is how a watch ends, and is no error.
+static WATCHING: AtomicBool = AtomicBool::new(false);
+static WATCH_QUIET: AtomicBool = AtomicBool::new(false);
+/// The run a watch has going, if any (its pid), to stop with it.
+static WATCH_CHILD: AtomicI32 = AtomicI32::new(0);
+
+/// This process watches (watch.rs): a signal stops the run it has going, then it exits, 0
+/// when it was waiting between runs.
+pub fn watching(quiet: bool) {
+    WATCH_QUIET.store(quiet, Ordering::Relaxed);
+    WATCHING.store(true, Ordering::Relaxed);
+}
+
+/// The run a watch started (`Some(pid)`), or none now.
+pub fn watch_child(pid: Option<u32>) {
+    WATCH_CHILD.store(pid.map_or(0, |pid| pid as i32), Ordering::Relaxed);
+}
 
 fn stop_set() -> SigSet {
     let mut set = SigSet([0; 16]);
@@ -62,6 +81,9 @@ pub fn install(server: bool) {
         if unsafe { sigwait(&set, &mut signal) } != 0 {
             return;
         }
+        if WATCHING.load(Ordering::Relaxed) {
+            stop_watching();
+        }
         crate::transfer::abandon_temps();
         crate::progress::restore_cursor();
         if !SERVER.load(Ordering::Relaxed) {
@@ -78,4 +100,26 @@ pub fn install(server: bool) {
         // SAFETY: as above; SIG_UNBLOCK is SIG_BLOCK + 1 on both platforms.
         unsafe { pthread_sigmask(SIG_BLOCK + 1, &set, &mut old) };
     }
+}
+
+/// A watch's exit: its run (which a terminal's Ctrl-C reached too) is told to stop and
+/// waited for, so that it leaves no temporary files; then the watch ends.
+fn stop_watching() -> ! {
+    let pid = WATCH_CHILD.load(Ordering::Relaxed);
+    if pid > 0 {
+        let mut status = 0;
+        // SAFETY: plain system calls on a child this process started; waitpid fails
+        // harmlessly if the main thread has already reaped it.
+        unsafe {
+            kill(pid, SIGTERM);
+            waitpid(pid, &mut status, 0);
+        }
+    }
+    if !WATCH_QUIET.load(Ordering::Relaxed) {
+        let mut stderr = std::io::stderr().lock();
+        let _ = writeln!(stderr, "xs-rs: stopped watching");
+        let _ = stderr.flush();
+    }
+    // SAFETY: as in `install`.
+    unsafe { _exit(if pid > 0 { EXIT_SIGNAL } else { 0 }) }
 }

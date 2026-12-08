@@ -46,6 +46,14 @@ pub struct Cli {
     /// `--log-file` and `--log-file-format`, on the client only.
     pub log_file: Option<OsString>,
     pub log_file_format: Option<Vec<u8>>,
+    /// `--watch`: after the first run, keep running as the source changes (watch.rs).
+    pub watch: bool,
+    /// `--watch-delay=SECONDS`: how long the source must be quiet before a run; unset is 1.
+    pub watch_delay: Option<std::time::Duration>,
+    /// `--watch-child[=FILE]`, internal: one run started by `--watch`, which does not watch.
+    /// FILE names the directories to list (`watch::Batch`); without it the run is full.
+    pub watch_child: bool,
+    pub watch_batch: Option<OsString>,
 }
 
 impl Cli {
@@ -161,6 +169,7 @@ impl Cli {
             "preallocate" => self.options.preallocate = on,
             "journal" => self.options.journal = on,
             "dest-index" => self.options.dest_index = on,
+            "watch" => self.watch = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -476,6 +485,24 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 cli.install = Some(value);
                 continue;
             }
+            if name == "watch-delay" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--watch-delay needs a value".to_string())?,
+                };
+                let seconds: f64 = text(&value).parse().map_err(|_| "--watch-delay needs a number of seconds".to_string())?;
+                if !(0.0..=3600.0).contains(&seconds) {
+                    return Err("--watch-delay must be between 0 and 3600 seconds".into());
+                }
+                cli.watch_delay = Some(std::time::Duration::from_secs_f64(seconds));
+                continue;
+            }
+            if name == "watch-child" {
+                // Only ever written by `--watch` itself, as `--watch-child` or `--watch-child=FILE`.
+                cli.watch_child = true;
+                cli.watch_batch = inline;
+                continue;
+            }
             if name == "max-delete" || name == "modify-window" {
                 let value = match inline {
                     Some(value) => value,
@@ -595,6 +622,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "preallocate"
                 | "journal"
                 | "dest-index"
+                | "watch"
                 | "executability"
                 | "atimes"
                 | "U"
