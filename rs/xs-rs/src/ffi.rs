@@ -223,6 +223,46 @@ pub fn local_time(seconds: i64) -> String {
     }
 }
 
+#[cfg(target_os = "linux")]
+extern "C" {
+    fn sync_file_range(fd: c_int, offset: i64, nbytes: i64, flags: u32) -> c_int;
+}
+
+/// Start writing `len` bytes of `fd` from `offset` out to the device, without waiting
+/// (`sync_file_range` with WRITE). Linux only; elsewhere nothing.
+pub fn start_writeback(fd: c_int, offset: i64, len: i64) {
+    #[cfg(target_os = "linux")]
+    // SAFETY: a plain syscall on a descriptor the caller holds open.
+    unsafe {
+        sync_file_range(fd, offset, len, 2);
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (fd, offset, len);
+}
+
+/// Write `len` bytes of `fd` from `offset` out to the device and wait for them
+/// (`sync_file_range` with WAIT_BEFORE | WRITE | WAIT_AFTER), reporting a write error. It
+/// flushes no metadata and no drive cache: an fsync, or the destination's final check,
+/// still does that. Elsewhere it does nothing, and that final step does all of it.
+pub fn sync_range(fd: c_int, offset: i64, len: i64) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    loop {
+        // SAFETY: a plain syscall on a descriptor the caller holds open.
+        if unsafe { sync_file_range(fd, offset, len, 1 | 2 | 4) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (fd, offset, len);
+        Ok(())
+    }
+}
+
 pub fn xxh3_64(bytes: &[u8]) -> u64 {
     // SAFETY: the pointer and length describe a live slice for the call.
     unsafe { XXH3_64bits(bytes.as_ptr().cast(), bytes.len()) }

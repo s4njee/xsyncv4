@@ -407,9 +407,9 @@ pub(super) fn process_data(
                 } else {
                     infile.pending += 1;
                     let start = bytes.as_ptr() as usize - records.as_ptr() as usize;
+                    // Counted when the write completes (`apply_write`), not here: on a slow
+                    // destination a queued range is not yet anywhere but this process.
                     pool.submit(infile.file.as_raw_fd(), records.clone(), start..start + bytes.len(), offset, end, key);
-                    added_bytes += bytes.len() as u64;
-                    infile.slot.add(bytes.len() as u64);
                 }
             }
             rec::END | rec::DELTA_END => {
@@ -490,9 +490,24 @@ pub(super) fn process_data(
     Ok(added_bytes)
 }
 
-pub(super) fn apply_write(done: WriteDone, infiles: &mut HashMap<(u32, u32, u32), InFile>) -> io::Result<Option<(u32, u32, u32)>> {
+/// Record a completed range write, and count its bytes as transferred: written, and with
+/// `--fsync` (or on a removable destination) written out to the device.
+pub(super) fn apply_write(
+    r: Option<&Receiving>,
+    done: WriteDone,
+    infiles: &mut HashMap<(u32, u32, u32), InFile>,
+) -> io::Result<Option<(u32, u32, u32)>> {
+    let bytes = (done.end - done.start).max(0) as u64;
+    let count = |bytes: u64| {
+        if let Some(r) = r {
+            r.progress_bytes.fetch_add(bytes, Ordering::Relaxed);
+            crate::progress::STATS.done_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+    };
     let Some(infile) = infiles.get_mut(&done.key) else {
-        return done.result.map(|()| None);
+        done.result?;
+        count(bytes);
+        return Ok(None);
     };
     // A failed write has returned too: counted before its error goes up, or `settle` would
     // wait for it forever (a full disk hung the transfer instead of ending it).
@@ -502,6 +517,8 @@ pub(super) fn apply_write(done: WriteDone, infiles: &mut HashMap<(u32, u32, u32)
         let text = format!("{}\"{}\": {}", super::WRITE_FAILED, infile.final_path.display(), crate::errors::describe(&error));
         return Err(io::Error::new(error.kind(), text));
     }
+    count(bytes);
+    infile.slot.add(bytes);
     add_range(&mut infile.ranges, done.start, done.end);
     infile.note_kept();
     Ok(Some(done.key))
@@ -510,7 +527,7 @@ pub(super) fn apply_write(done: WriteDone, infiles: &mut HashMap<(u32, u32, u32)
 pub(super) fn settle(infiles: &mut HashMap<(u32, u32, u32), InFile>, pool: &WritePool) {
     while infiles.values().any(|infile| infile.pending > 0) {
         let Some(done) = pool.recv_done() else { break };
-        let _ = apply_write(done, infiles);
+        let _ = apply_write(None, done, infiles);
     }
 }
 
@@ -628,7 +645,7 @@ pub(super) fn drain_writes(
 ) -> io::Result<u64> {
     let mut files = 0;
     while let Some(done) = pool.try_done() {
-        if let Some(key) = apply_write(done, infiles)? {
+        if let Some(key) = apply_write(Some(r), done, infiles)? {
             files += finish_ready(r, dirs, infiles, key)?;
         }
     }

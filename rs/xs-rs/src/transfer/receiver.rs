@@ -182,6 +182,8 @@ struct Receiving<'a> {
     journal: Mutex<Option<Vec<u8>>>,
     /// `--dest-index`: the last clean run's index, and what this run learns for the next.
     index: Option<index::DestIndex>,
+    /// A removable destination's filesystem, checked for write errors at the end.
+    filesystem: Option<crate::device::Filesystem>,
 }
 
 
@@ -469,6 +471,12 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     let mut identity = Encoder::new();
     identity.str(b"").str(b"").var(0).var(0);
     output.send(frame_type::DEST, &identity.bytes)?;
+    // A removable destination gets what --fsync gives every disk, minus a sync per file:
+    // ranges written out as they arrive, so progress follows the device, and one check of
+    // the whole filesystem at the end, so a write error the kernel meets after `write`
+    // returned (a stick that resets) fails the transfer instead of passing silently.
+    let removable = !opts.fsync && !opts.dry_run && crate::device::is_removable(&dest_path);
+    let filesystem = if removable { crate::device::Filesystem::open(&dest_path) } else { None };
     let r = Receiving {
         opts,
         features,
@@ -499,15 +507,15 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         // -jN (N > 1) asked for range concurrency; the default budget is for files.
         data: Mutex::new(DataState {
             infiles: HashMap::new(),
-            pool: WritePool::new(if crate::parallel::explicit_ranges(opts.jobs) {
-                crate::parallel::effective_jobs(opts.jobs)
-            } else {
-                1
-            }),
+            pool: WritePool::new(
+                if crate::parallel::explicit_ranges(opts.jobs) { crate::parallel::effective_jobs(opts.jobs) } else { 1 },
+                opts.fsync || removable,
+            ),
         }),
         progress_bytes: AtomicU64::new(0),
         journal: Mutex::new(None),
         index,
+        filesystem,
     };
     for text in journal_notes {
         r.notice(format!("journal: {text}"));
@@ -706,7 +714,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
         let Some(done) = pool.recv_done() else {
             break;
         };
-        if let Some(key) = apply_write(done, infiles)? {
+        if let Some(key) = apply_write(Some(r), done, infiles)? {
             let finished = finish_ready(r, &mut table.dirs, infiles, key)?;
             r.created_files.fetch_add(finished, Ordering::Relaxed);
             crate::progress::STATS.done_files.fetch_add(finished, Ordering::Relaxed);
@@ -762,6 +770,17 @@ fn receive<R: Read, W: Write + Send + 'static>(
             let _ = acls::apply(&final_dir.attrs.acls, &final_dir.path, T_DIR, final_dir.attrs.mode, opts);
         }
     }
+    let mut write_failed = false;
+    if let Some(filesystem) = &r.filesystem {
+        if let Err(error) = filesystem.check() {
+            crate::progress::eprint(&format!(
+                "xs-rs: writing to the removable disk under \"{}\" failed after the data was handed over: {} (some files may be incomplete; check the disk, then rerun with -c)",
+                r.dest.display(),
+                crate::errors::describe(&error)
+            ));
+            write_failed = true;
+        }
+    }
     if ack_enabled {
         let bytes = r.progress_bytes.load(Ordering::Relaxed);
         progress_ack(output, features, bytes, created_files, true, &mut progress_last)?;
@@ -780,6 +799,9 @@ fn receive<R: Read, W: Write + Send + 'static>(
     let partial_failure = r.partial_failure.load(Ordering::Relaxed);
     let code = if sender_code != 0 {
         sender_code
+    } else if write_failed {
+        // rsync's RERR_FILEIO.
+        11
     } else if r.delete_limited.load(Ordering::Relaxed) {
         delete::DELETE_LIMIT
     } else if partial_failure {
