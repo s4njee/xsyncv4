@@ -26,6 +26,8 @@ struct State {
     /// When the loss was noticed; `None` while connected.
     down_since: Option<Instant>,
     reconnecting: bool,
+    /// Whether a connection was ever made.
+    connected_once: bool,
     /// Why the last connection ended or the last attempt failed.
     why: String,
 }
@@ -55,6 +57,7 @@ impl Link {
     }
 
     fn new(client: Option<Client>, connect: Option<Connect>, grace: Duration) -> Link {
+        let connected_once = client.is_some();
         let down_since = client.is_none().then(|| Instant::now().checked_sub(grace).unwrap_or_else(Instant::now));
         let link = Link(Arc::new(Inner {
             connect,
@@ -64,6 +67,7 @@ impl Link {
                 generation: 1,
                 down_since,
                 reconnecting: false,
+                connected_once,
                 why: "not connected yet".into(),
             }),
             changed: Condvar::new(),
@@ -108,6 +112,23 @@ impl Link {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner()).generation
     }
 
+    /// How long the link has been down, if it is.
+    pub fn down_for(&self) -> Option<Duration> {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.check(&mut state);
+        state.down_since.map(|since| since.elapsed())
+    }
+
+    /// Whether it makes new connections when one is lost.
+    pub fn reconnects(&self) -> bool {
+        self.0.connect.is_some()
+    }
+
+    /// Whether a connection was ever made.
+    pub fn connected_once(&self) -> bool {
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner()).connected_once
+    }
+
     /// Why the link is down, or last went down.
     pub fn why(&self) -> String {
         self.0.state.lock().unwrap_or_else(|e| e.into_inner()).why.clone()
@@ -148,6 +169,7 @@ impl Link {
                         state.generation += 1;
                         state.down_since = None;
                         state.reconnecting = false;
+                        state.connected_once = true;
                         inner.changed.notify_all();
                         return;
                     }

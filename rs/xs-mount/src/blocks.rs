@@ -235,6 +235,11 @@ impl DiskCache {
         &self.dir
     }
 
+    /// The most bytes kept.
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
+
     /// The block, if it is on disk, of the expected length and intact. A damaged block is
     /// removed.
     pub fn get(&self, key: BlockKey, expected_len: usize) -> Option<Vec<u8>> {

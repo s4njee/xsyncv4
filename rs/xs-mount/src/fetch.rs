@@ -78,7 +78,7 @@ impl FileSource {
     }
 }
 
-/// Counters, for tests and diagnostics.
+/// Counters, for tests, the log and diagnostics.
 #[derive(Default)]
 pub struct Stats {
     /// Blocks fetched from the server, and their bytes.
@@ -90,6 +90,119 @@ pub struct Stats {
     pub read_ahead: AtomicU64,
     /// Set when a file turned out to have changed on the server: the tree is stale.
     pub stale: AtomicBool,
+    /// Blocks that could not be fetched.
+    pub failed: AtomicU64,
+    /// How long each block took from the server: bucket `i` counts times from 2^i to
+    /// 2^(i+1) microseconds.
+    pub fetch_time: [AtomicU64; TIME_BUCKETS],
+    /// The first few failures since they were last taken, for the log.
+    problems: Mutex<(Vec<String>, u64)>,
+}
+
+const TIME_BUCKETS: usize = 32;
+const KEPT_PROBLEMS: usize = 20;
+
+impl Stats {
+    fn record_time(&self, took: std::time::Duration) {
+        let micros = (took.as_micros() as u64).max(1);
+        let bucket = (63 - micros.leading_zeros() as usize).min(TIME_BUCKETS - 1);
+        self.fetch_time[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self, what: String) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        let mut problems = self.problems.lock().unwrap_or_else(|e| e.into_inner());
+        if problems.0.len() < KEPT_PROBLEMS {
+            problems.0.push(what);
+        } else {
+            problems.1 += 1;
+        }
+    }
+
+    /// The failures kept since the last call, and how many more were not kept.
+    pub fn take_problems(&self) -> (Vec<String>, u64) {
+        std::mem::take(&mut *self.problems.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    pub fn counters(&self) -> Counters {
+        let load = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        Counters {
+            hits: load(&self.hits),
+            fetched: load(&self.fetched),
+            fetched_bytes: load(&self.fetched_bytes),
+            failed: load(&self.failed),
+            fetch_time: std::array::from_fn(|i| load(&self.fetch_time[i])),
+        }
+    }
+}
+
+/// The counters at one moment; [`Counters::since`] gives the activity between two.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Counters {
+    pub hits: u64,
+    pub fetched: u64,
+    pub fetched_bytes: u64,
+    pub failed: u64,
+    pub fetch_time: [u64; TIME_BUCKETS],
+}
+
+impl Counters {
+    pub fn since(&self, earlier: &Counters) -> Counters {
+        Counters {
+            hits: self.hits - earlier.hits,
+            fetched: self.fetched - earlier.fetched,
+            fetched_bytes: self.fetched_bytes - earlier.fetched_bytes,
+            failed: self.failed - earlier.failed,
+            fetch_time: std::array::from_fn(|i| self.fetch_time[i] - earlier.fetch_time[i]),
+        }
+    }
+
+    /// A time that this fraction of server fetches took less than (to within a factor of
+    /// two: the top of its bucket).
+    pub fn fetch_time_under(&self, fraction: f64) -> Option<std::time::Duration> {
+        let total: u64 = self.fetch_time.iter().sum();
+        if total == 0 {
+            return None;
+        }
+        let wanted = ((total as f64 * fraction).ceil() as u64).max(1);
+        let mut seen = 0;
+        for (bucket, &count) in self.fetch_time.iter().enumerate() {
+            seen += count;
+            if seen >= wanted {
+                return Some(std::time::Duration::from_micros(2u64 << bucket));
+            }
+        }
+        None
+    }
+
+    /// One line for the log, or `None` if nothing was read.
+    pub fn summary(&self) -> Option<String> {
+        if self.hits + self.fetched + self.failed == 0 {
+            return None;
+        }
+        let mut line = format!(
+            "{} blocks read from the cache, {} from the server ({:.1} MiB)",
+            self.hits,
+            self.fetched,
+            self.fetched_bytes as f64 / f64::from(1u32 << 20)
+        );
+        if let (Some(half), Some(most)) = (self.fetch_time_under(0.5), self.fetch_time_under(0.99)) {
+            line += &format!("; server time per block: half under {}, 99% under {}", millis(half), millis(most));
+        }
+        if self.failed > 0 {
+            line += &format!("; {} failed", self.failed);
+        }
+        Some(line)
+    }
+}
+
+fn millis(time: std::time::Duration) -> String {
+    let ms = time.as_secs_f64() * 1000.0;
+    if ms < 10.0 {
+        format!("{ms:.1} ms")
+    } else {
+        format!("{ms:.0} ms")
+    }
 }
 
 struct Flight {
@@ -318,13 +431,24 @@ impl Inner {
     /// the link's grace period) and the fetch made once more on the new one.
     fn fetch(&self, source: &FileSource, index: u64, len: usize) -> Result<Arc<Vec<u8>>, NtStatus> {
         let mut retried = false;
+        let failed = |why: &dyn std::fmt::Display| {
+            self.stats.record_failure(format!("{} block {index}: {why}", String::from_utf8_lossy(&source.server_path)))
+        };
         loop {
+            let started = std::time::Instant::now();
             match self.fetch_once(source, index, len) {
                 Err(Failure::Client(Error::Closed(_))) if !retried => retried = true,
-                Err(Failure::Client(error)) => return Err(from_error(&error)),
-                Err(Failure::Changed) => return Err(STATUS_FILE_INVALID),
+                Err(Failure::Client(error)) => {
+                    failed(&error);
+                    return Err(from_error(&error));
+                }
+                Err(Failure::Changed) => {
+                    failed(&"changed on the server since the file list was read");
+                    return Err(STATUS_FILE_INVALID);
+                }
                 Err(Failure::FileClosed) => return Err(STATUS_FILE_CLOSED),
                 Ok(block) => {
+                    self.stats.record_time(started.elapsed());
                     self.stats.fetched.fetch_add(1, Ordering::Relaxed);
                     self.stats.fetched_bytes.fetch_add(len as u64, Ordering::Relaxed);
                     return Ok(block);

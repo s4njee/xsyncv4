@@ -8,7 +8,12 @@ protocol is [mount-protocol.md](mount-protocol.md).
 
 On the Windows PC, once:
 
-1. Install [WinFsp](https://winfsp.dev/rel/) (2.0 or later).
+1. Run `xs-mount-setup-VERSION-x64.exe` (the `xs-mount-windows-x64` artifact
+   of the Windows workflow). It installs WinFsp from WinFsp's own MSI if it is
+   not there, then `xs-mount.exe`, `xs-mount-tray.exe` and `xs-fs.exe` in
+   `C:\Program Files\xs-mount`, a Start menu entry, and, if ticked, the tray
+   app at login and xs-mount on `PATH`. Uninstalling leaves WinFsp, the
+   settings, the cache and the log.
 2. Set up key-based ssh to the server (`ssh-keygen`, then add the key to the
    server's `~/.ssh/authorized_keys`), and check that `ssh HOST true` runs
    without a prompt: xs-mount runs ssh with `BatchMode=yes`, so a login that
@@ -17,21 +22,54 @@ On the Windows PC, once:
 3. Put `xs-rs` on the server: `xs-rs --install HOST` from a machine that has
    it, or copy a release binary to `~/.local/bin/xs-rs`.
 
-Then:
+Then start **xs-mount** from the Start menu. The first time, it writes a
+commented settings file (`%APPDATA%\xs-mount\config.toml`) and opens it in
+Notepad. Add a mount:
+
+```toml
+[[mount]]
+name = "roms"
+target = "raid:/mnt/raid6/roms"   # HOST:ROOT, HOST as ssh knows it
+drive = "R:"
+pins = ["PS2", "Nintendo - Gamecube"]
+```
+
+and choose *Reload settings* from the icon's menu. `R:` appears in *This PC*
+as a network drive, also reachable as `\\xs\roms`. The icon's light is green
+when every mount is connected, amber while one starts or reconnects, grey
+when one is offline, red when one failed or the settings have a mistake; its
+tooltip and menu say which and why, with each mount's cache use and pin
+progress. The menu also opens each drive, the settings and the log, and turns
+*Start at login* on and off. Balloons say when a server is lost and when it is
+back. A mount that cannot start (the network not up yet at login, and no
+saved tree) is tried again every 5 s, doubling to a minute.
+
+The settings file is a small TOML: settings above the first `[[mount]]` apply
+to every mount, and a mount's own win. Its keys are the long options below
+without the dashes, plus `name`, `target`, `drive` and `pins` (a list). Text
+in single quotes keeps backslashes as typed (`cache-dir = 'D:\xs-cache'`).
+A mistake is reported with its line number.
+
+From a console, `xs-mount` with no arguments makes every mount in the
+settings file; `xs-mount roms` or `xs-mount R:` makes one; and a `HOST:ROOT`
+mounts something not in the file, with the file's shared settings:
 
 ```bat
 xs-mount raid:/mnt/raid6/roms R:
 ```
 
-`R:` appears in *This PC* as a network drive named after the served folder,
-also reachable as `\\xs\roms`. Ctrl+C in the window unmounts it. Options:
+Ctrl+C unmounts. Options given on the command line override the file:
 
 | Option | Effect |
 |---|---|
 | `--list` | Print the tree as Windows will show it, and the names that had to change; works on any system, no WinFsp needed |
-| `--fill` | Fetch the `--pin` folders into the disk cache with progress, then exit; works on any system |
+| `--fill` | Fetch the pinned folders into the disk cache with progress, then exit; works on any system |
+| `--diagnose` | Check everything a mount needs, in order, and measure the connection (below) |
+| `--start-at-login on\|off` | Start `xs-mount-tray.exe` when this user logs in (the current user's `Run` key, listed in Settings > Apps > Startup), or stop |
+| `--config FILE` | The settings file (default `%APPDATA%\xs-mount\config.toml`, or `~/.config/xs-mount/config.toml`) |
+| `--log FILE` | Where a mount logs (default `%LOCALAPPDATA%\xs-mount\xs-mount.log`) |
 | `--pin PATH` | Keep every file under `PATH` (relative to the served root) on disk: fetched in the background after mounting, never evicted. Repeatable |
-| `--cache-dir DIR` | Where blocks are kept (default `%LOCALAPPDATA%\xs-mount\cache\HOST_ROOT-HASH`, or `~/.cache/xs-mount/...`) |
+| `--cache-dir DIR` | Where caches go, a folder per `HOST:ROOT` inside (default `%LOCALAPPDATA%\xs-mount\cache`, or `~/.cache/xs-mount`) |
 | `--cache-size SIZE` | Disk cache limit, such as `50G` (default 20G; `0` turns the disk cache off) |
 | `--memory-cache SIZE` | Memory cache limit (default 256M) |
 | `--read-ahead MIB` | Largest read-ahead window (default 16; `0` turns it off) |
@@ -42,6 +80,37 @@ also reachable as `\\xs\roms`. Ctrl+C in the window unmounts it. Options:
 | `--cache-seconds N` | How long Windows caches file information (default 60) |
 | `-e COMMAND` | The remote shell, as for xs-rs (default `ssh`) |
 | `--server-cmd CMD` | The server program (default `xs-rs --serve-fs`) |
+
+### When something is wrong
+
+`xs-mount --diagnose` checks, in the order a mount meets them: the settings
+file, WinFsp (does the DLL load), ssh (found, and its version) and a key for
+it, the login entry and the log (with its last few warnings); then for each
+mount, or the one named: connecting, the server, reading the tree (with its
+time), the round trip, the server's free space, read throughput (256 MiB of
+the largest file, 8 requests in flight), each pin (present, and whether it
+fits the cache), the cache folder (used, writable, free space on its drive)
+and the saved tree. It exits 1 if anything failed. Against the RAID, through
+pipes on the server itself:
+
+```text
+roms: raid:/mnt/raid6/roms at R:
+  ok    connect       0.00 s
+  ok    server        protocol 1, label "roms", reads up to 4096 KiB
+  ok    tree          23167 files, 335 folders, 5.0 TiB in 7.0 s; 1 name changed for Windows (--list shows them)
+  ok    round trip    0.01 ms (median of 20)
+  ok    server space  6.9 TiB free of 12 TiB
+  ok    throughput    189.6 MiB/s reading 256 MiB of xbox360/Call.Of.Duty.Advanced.Warfare.tar.zst, 8 requests in flight, 42.0 ms each
+  WARN  pin           No Such Folder: nothing on the server here
+  ok    cache         ...\raid__mnt_raid6_roms-a12a86ec: 873 KiB of 4.0 GiB used
+  ok    saved tree    3.2 MB, from 34 s ago; the drive can mount from it with the server away
+```
+
+The log (`%LOCALAPPDATA%\xs-mount\xs-mount.log`, local times, started again
+at 10 MiB keeping one old file) records each mount starting, the tree it read,
+connections lost and back, refreshes, pin fills, and once a minute when files
+were read: blocks from the cache and from the server, and server time per
+block (half under, 99% under). Each failed read is logged with its file.
 
 The `xs-fs` tool talks to the same server from any shell, for checks and
 benchmarks: `xs-fs raid:/mnt/raid6/roms ls PS2`, `... bench FILE`.
@@ -169,5 +238,6 @@ source byte for byte.
 
 Killing the server process during a fill (`kill -9` on `xs-rs --serve-fs`
 with 230 of 1,196 blocks on disk) cost a pause: the link reconnected, the
-blocks in flight were fetched again, and the fill finished with every block. Still to measure: real ssh across the
-LAN, and game load times against Samba (TST-3).
+blocks in flight were fetched again, and the fill finished with every
+block. Still to measure: real ssh across the LAN (`--diagnose` from the
+Windows PC gives the number), and game load times against Samba (TST-3).

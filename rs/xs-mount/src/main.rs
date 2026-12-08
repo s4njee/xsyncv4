@@ -1,36 +1,53 @@
 //! `xs-mount`: mount a tree served over ssh as a read-only Windows drive.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use xs_fs::{Client, Error};
-use xs_mount::link::{Connect, Link};
+use xs_mount::config::{self, Config, Value};
+use xs_mount::diagnose::{self, Outcome};
 use xs_mount::names::display;
+use xs_mount::settings::{is_drive_letter, name_for, MountSpec};
 use xs_mount::tree::{Rename, ROOT};
 use xs_mount::volume::PinProgress;
-use xs_mount::{Options, Volume};
+use xs_mount::{app, login, Volume};
 
 const USAGE: &str = "\
-usage: xs-mount [options] HOST:ROOT [DRIVE]
-       xs-mount --list [options] HOST:ROOT
-       xs-mount --fill [options] --pin PATH... HOST:ROOT
+usage: xs-mount [options] [NAME | HOST:ROOT] [DRIVE]
+       xs-mount --list [options] NAME | HOST:ROOT
+       xs-mount --fill [options] NAME | HOST:ROOT
+       xs-mount --diagnose [options] [NAME | HOST:ROOT]
+       xs-mount --start-at-login on|off
 
 Mount ROOT on HOST, read-only, at DRIVE (such as R:), or at the next free drive letter.
 The host runs `xs-rs --serve-fs ROOT` through ssh, which must log in without a password
 (a key). A lost connection is made again; with the server away the drive still mounts
 from the last tree seen, serving what is cached. Ctrl+C unmounts.
 
+With no HOST:ROOT, every mount in the settings file is made; NAME, or the DRIVE a mount
+is given there, picks one. The settings file holds the same settings as the options
+below, which override it. xs-mount-tray.exe makes the same mounts from the notification
+area.
+
 modes:
   --list               print the tree as Windows will show it, then exit; names that
                        had to change are listed at the end (works on any system)
   --fill               fetch the pinned folders into the disk cache, then exit
                        (works on any system)
+  --diagnose           check ssh, WinFsp, the settings, each server and each cache,
+                       and measure the connection
+  --start-at-login on|off
+                       start xs-mount-tray.exe when this user logs in, or stop
+
+settings:
+  --config FILE        the settings file (default: %APPDATA%\\xs-mount\\config.toml, or
+                       ~/.config/xs-mount/config.toml)
+  --log FILE           where a mount logs (default: %LOCALAPPDATA%\\xs-mount\\xs-mount.log,
+                       or ~/.local/state/xs-mount/xs-mount.log)
 
 cache:
-  --cache-dir DIR      where blocks are kept (default: %LOCALAPPDATA%\\xs-mount\\cache,
-                       or ~/.cache/xs-mount, then a folder per HOST:ROOT)
+  --cache-dir DIR      where caches go, a folder per HOST:ROOT (default:
+                       %LOCALAPPDATA%\\xs-mount\\cache, or ~/.cache/xs-mount)
   --cache-size SIZE    disk cache limit, such as 50G (default 20G; 0 for none)
   --memory-cache SIZE  memory cache limit (default 256M)
   --read-ahead MIB     largest read-ahead window in MiB (default 16; 0 for none)
@@ -51,57 +68,27 @@ other:
   --cache-seconds N    how long Windows may cache file information (default 60)
   -h, --help           this text";
 
-#[derive(PartialEq)]
+#[derive(Debug, PartialEq)]
 enum Mode {
     Mount,
     List,
     Fill,
+    Diagnose,
+    StartAtLogin(bool),
 }
 
 struct Args {
     mode: Mode,
-    rsh: Option<String>,
-    server_cmd: String,
-    target: String,
-    drive: Option<String>,
-    options: Options,
-    cache_dir: Option<PathBuf>,
-    cache_size: u64,
-    refresh_seconds: u64,
-    timeout: u64,
-    disk: bool,
-    cache_seconds: u32,
-}
-
-/// A count with an optional K, M, G or T suffix (powers of 1024).
-fn parse_size(text: &str) -> Option<u64> {
-    let upper = text.to_ascii_uppercase();
-    let (digits, shift) = match upper.chars().last()? {
-        'K' => (&upper[..upper.len() - 1], 10),
-        'M' => (&upper[..upper.len() - 1], 20),
-        'G' => (&upper[..upper.len() - 1], 30),
-        'T' => (&upper[..upper.len() - 1], 40),
-        _ => (&upper[..], 0),
-    };
-    digits.parse::<u64>().ok()?.checked_mul(1 << shift)
+    config: Option<PathBuf>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    log: Option<PathBuf>,
+    /// Settings given as options, by their settings-file keys, in order.
+    overrides: Vec<(String, Value)>,
+    positional: Vec<String>,
 }
 
 fn parse(args: Vec<String>) -> Result<Option<Args>, String> {
-    let mut parsed = Args {
-        mode: Mode::Mount,
-        rsh: None,
-        server_cmd: xs_fs::target::DEFAULT_SERVER.to_string(),
-        target: String::new(),
-        drive: None,
-        options: Options::default(),
-        cache_dir: None,
-        cache_size: 20 << 30,
-        refresh_seconds: 300,
-        timeout: 30,
-        disk: false,
-        cache_seconds: 60,
-    };
-    let mut positional = Vec::new();
+    let mut parsed = Args { mode: Mode::Mount, config: None, log: None, overrides: Vec::new(), positional: Vec::new() };
     let mut iter = args.into_iter();
     let value = |name: &str, iter: &mut std::vec::IntoIter<String>| iter.next().ok_or(format!("{name} needs a value"));
     while let Some(arg) = iter.next() {
@@ -109,61 +96,102 @@ fn parse(args: Vec<String>) -> Result<Option<Args>, String> {
             "-h" | "--help" => return Ok(None),
             "--list" => parsed.mode = Mode::List,
             "--fill" => parsed.mode = Mode::Fill,
-            "--hide-dot-files" => parsed.options.hide_dot_files = true,
-            "--disk" => parsed.disk = true,
-            "-e" | "--rsh" => parsed.rsh = Some(value(&arg, &mut iter)?),
-            "--server-cmd" => parsed.server_cmd = value(&arg, &mut iter)?,
-            "--cache-dir" => parsed.cache_dir = Some(value(&arg, &mut iter)?.into()),
-            "--pin" => parsed.options.pins.push(value(&arg, &mut iter)?.trim_matches('/').replace('\\', "/").into_bytes()),
-            "--cache-seconds" | "--refresh-seconds" | "--timeout" | "--read-ahead" | "--cache-size" | "--memory-cache" => {
-                let text = value(&arg, &mut iter)?;
-                let size = parse_size(&text).ok_or(format!("{arg}: not a number: {text}"))?;
-                match arg.as_str() {
-                    "--cache-seconds" => {
-                        parsed.cache_seconds = u32::try_from(size).map_err(|_| "--cache-seconds is too large")?
-                    }
-                    "--refresh-seconds" => parsed.refresh_seconds = size,
-                    "--timeout" if size == 0 => return Err("--timeout must be at least 1".into()),
-                    "--timeout" => parsed.timeout = size,
-                    "--read-ahead" => parsed.options.read_ahead = size,
-                    "--cache-size" => parsed.cache_size = size,
-                    _ => parsed.options.memory_cache = size,
+            "--diagnose" => parsed.mode = Mode::Diagnose,
+            "--start-at-login" => {
+                parsed.mode = match value(&arg, &mut iter)?.as_str() {
+                    "on" => Mode::StartAtLogin(true),
+                    "off" => Mode::StartAtLogin(false),
+                    other => return Err(format!("--start-at-login takes on or off, not {other}")),
                 }
             }
+            "--config" => parsed.config = Some(value(&arg, &mut iter)?.into()),
+            "--log" => parsed.log = Some(value(&arg, &mut iter)?.into()),
+            "--hide-dot-files" | "--disk" => parsed.overrides.push((arg[2..].to_string(), Value::Bool(true))),
+            "-e" | "--rsh" => parsed.overrides.push(("rsh".into(), Value::Text(value(&arg, &mut iter)?))),
+            "--server-cmd" | "--cache-dir" | "--pin" | "--cache-seconds" | "--refresh-seconds" | "--timeout" | "--read-ahead"
+            | "--cache-size" | "--memory-cache" => {
+                let text = value(&arg, &mut iter)?;
+                parsed.overrides.push((arg[2..].to_string(), Value::Text(text)));
+            }
             _ if arg.starts_with('-') && arg.len() > 1 => return Err(format!("unknown option {arg}")),
-            _ => positional.push(arg),
+            _ => parsed.positional.push(arg),
         }
     }
-    match positional.as_slice() {
-        [target] => parsed.target = target.clone(),
-        [target, drive] if parsed.mode == Mode::Mount => {
-            parsed.target = target.clone();
-            parsed.drive = Some(drive.clone());
-        }
-        _ => return Err("expected HOST:ROOT and an optional DRIVE".into()),
+    if parsed.positional.len() > 2 || (parsed.positional.len() == 2 && parsed.mode != Mode::Mount) {
+        return Err("too many arguments".into());
     }
-    if parsed.mode == Mode::Fill && parsed.options.pins.is_empty() {
-        return Err("--fill needs at least one --pin".into());
+    if matches!(parsed.mode, Mode::StartAtLogin(_)) && !parsed.positional.is_empty() {
+        return Err("--start-at-login takes no mount".into());
     }
     Ok(Some(parsed))
 }
 
-/// The default cache folder for a target: one folder per HOST:ROOT.
-fn default_cache_dir(target: &str) -> Option<PathBuf> {
-    let base = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("xs-mount").join("cache")
-    } else {
-        match std::env::var_os("XDG_CACHE_HOME") {
-            Some(dir) => PathBuf::from(dir).join("xs-mount"),
-            None => PathBuf::from(std::env::var_os("HOME")?).join(".cache").join("xs-mount"),
-        }
+fn is_target(word: &str) -> bool {
+    word.contains(':') && !is_drive_letter(word)
+}
+
+/// The settings file's path, and the file if there is one.
+fn load_config(args: &Args) -> Result<(Option<PathBuf>, Option<Config>), String> {
+    let path = args.config.clone().or_else(config::default_path);
+    let config = match &path {
+        Some(path) => Config::load(path)?,
+        None => None,
     };
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in target.bytes() {
-        hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    if args.config.is_some() && config.is_none() {
+        return Err(format!("no settings file at {}", path.unwrap_or_default().display()));
     }
-    let readable: String = target.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).take(40).collect();
-    Some(base.join(format!("{readable}-{:08x}", hash as u32)))
+    Ok((path, config))
+}
+
+/// The mounts the arguments ask for, with the options applied over the file's settings.
+fn choose(args: &Args, path: Option<&Path>, config: Option<&Config>) -> Result<Vec<MountSpec>, String> {
+    let (word, drive) = match args.positional.as_slice() {
+        [] => (None, None),
+        [one] => (Some(one.as_str()), None),
+        [a, b] if is_drive_letter(a) && !is_drive_letter(b) => (Some(b.as_str()), Some(a.clone())),
+        [a, b] => (Some(a.as_str()), Some(b.clone())),
+        _ => unreachable!("checked by parse"),
+    };
+    let file = match path {
+        Some(path) => path.display().to_string(),
+        None => "the settings file".into(),
+    };
+    let mut specs = match (word, config) {
+        (Some(target), _) if is_target(target) => {
+            let mut spec = config.map(|config| config.base.clone()).unwrap_or_default();
+            spec.target = target.to_string();
+            spec.name = name_for(target);
+            vec![spec]
+        }
+        (Some(word), Some(config)) => match config.find(word) {
+            Some(spec) => vec![spec.clone()],
+            None if config.mounts.is_empty() => return Err(format!("no mount named {word}: {file} has none")),
+            None => return Err(format!("no mount named {word} in {file} (it has: {})", config.names())),
+        },
+        (Some(word), None) => return Err(format!("{word} is not HOST:ROOT, and there is no settings file at {file}")),
+        (None, Some(config)) if !config.mounts.is_empty() => config.mounts.clone(),
+        (None, _) if args.mode == Mode::Diagnose => Vec::new(),
+        (None, _) => return Err(format!("give HOST:ROOT, or add a [[mount]] to {file}")),
+    };
+    for spec in &mut specs {
+        for (key, value) in &args.overrides {
+            spec.apply(key, value).map_err(|error| format!("--{error}"))?;
+        }
+    }
+    if let Some(drive) = drive {
+        match specs.as_mut_slice() {
+            [spec] => spec.apply("drive", &Value::Text(drive))?,
+            _ => return Err("a DRIVE goes with one mount".into()),
+        }
+    }
+    if matches!(args.mode, Mode::List | Mode::Fill) && specs.len() > 1 {
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        return Err(format!("name one mount: {}", names.join(", ")));
+    }
+    if args.mode == Mode::Fill && specs.iter().any(|spec| spec.options.pins.is_empty()) {
+        return Err("--fill needs pins: --pin PATH, or pins = [...] in the settings file".into());
+    }
+    Ok(specs)
 }
 
 fn main() -> ExitCode {
@@ -178,7 +206,14 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    match run(args) {
+    let result = match args.mode {
+        Mode::StartAtLogin(on) => start_at_login(on),
+        Mode::Diagnose => return diagnose_all(&args),
+        _ => load_config(&args)
+            .and_then(|(path, config)| choose(&args, path.as_deref(), config.as_ref()))
+            .and_then(|specs| run(&args, specs)),
+    };
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("xs-mount: {message}");
@@ -187,43 +222,58 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(mut args: Args) -> Result<(), String> {
-    if args.cache_size > 0 && args.mode != Mode::List {
-        let dir =
-            args.cache_dir.clone().or_else(|| default_cache_dir(&args.target)).ok_or("no cache folder: give --cache-dir")?;
-        args.options.disk_cache = Some((dir, args.cache_size));
+fn start_at_login(on: bool) -> Result<(), String> {
+    login::set(on)?;
+    match login::registered() {
+        Some(command) => println!("starts at login: {command}"),
+        None => println!("does not start at login"),
     }
-    // Fails here, before anything starts, if the command cannot even be put together.
-    xs_fs::target::server_command(args.rsh.as_deref(), &args.server_cmd, &args.target)?;
-    let connect = connector(&args);
-    let started = Instant::now();
-    let first = connect();
-    let link = match (args.mode == Mode::Mount, first) {
-        (false, Err(error)) => return Err(error.to_string()),
-        (_, Ok(client)) => Link::reconnecting(Some(client), connect, Duration::from_secs(args.timeout)),
-        (true, Err(error)) => {
-            let saved = args.options.disk_cache.as_ref().and_then(|(dir, _)| xs_mount::snapshot::load(dir));
-            if saved.is_none() {
-                return Err(error.to_string());
-            }
-            eprintln!("xs-mount: {error}\nmounting the last tree seen; cached files can be read, and the server is tried again");
-            Link::reconnecting(None, connect, Duration::from_secs(args.timeout))
-        }
+    Ok(())
+}
+
+fn diagnose_all(args: &Args) -> ExitCode {
+    let mut failed = false;
+    let mut print = |check: diagnose::Check| {
+        failed |= check.outcome == Outcome::Fail;
+        println!("{check}");
     };
-    let volume = Volume::load(link, args.options.clone()).map_err(|error| format!("reading the tree: {error}"))?;
-    let tree = volume.tree();
-    let dirs = (1..tree.len()).filter(|&id| tree.node(id).is_dir()).count();
-    eprintln!(
-        "{}: {} files, {dirs} directories, {} names changed for Windows ({} in {:.1} s)",
-        args.target,
-        tree.len() - 1 - dirs,
-        tree.renamed().len(),
-        if volume.from_snapshot() { "the saved tree, read" } else { "read" },
-        started.elapsed().as_secs_f64()
-    );
+    let path = args.config.clone().or_else(config::default_path);
+    let loaded = match &path {
+        Some(path) => Config::load(path),
+        None => Ok(None),
+    };
+    diagnose::system(path.as_deref(), &loaded, &mut print);
+    // A broken settings file is reported above; the mounts named on the command line are
+    // still checked.
+    let config = loaded.as_ref().ok().and_then(Option::as_ref);
+    match choose(args, path.as_deref(), config) {
+        Ok(specs) => {
+            for spec in specs {
+                let drive = spec.drive.as_deref().map(|drive| format!(" at {drive}")).unwrap_or_default();
+                println!("\n{}: {}{drive}", spec.name, spec.target);
+                diagnose::mount(&spec, &mut print);
+            }
+        }
+        Err(_) if loaded.is_err() => {}
+        Err(error) => print(diagnose::Check { outcome: Outcome::Fail, name: "mount", detail: error }),
+    }
+    if failed {
+        ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn run(args: &Args, specs: Vec<MountSpec>) -> Result<(), String> {
     match args.mode {
-        Mode::List => list(&volume),
+        Mode::List => {
+            let mut spec = specs.into_iter().next().expect("one mount");
+            spec.cache_size = 0;
+            list(&app::open_volume(&spec, false)?)
+        }
         Mode::Fill => {
+            let spec = specs.into_iter().next().expect("one mount");
+            let volume = app::open_volume(&spec, false)?;
             let done = volume.fill_pins(progress_printer());
             eprintln!();
             if done.failed_blocks > 0 {
@@ -232,22 +282,9 @@ fn run(mut args: Args) -> Result<(), String> {
                 Ok(())
             }
         }
-        Mode::Mount => mount(Arc::new(volume), &args),
+        Mode::Mount => mount(args, specs),
+        Mode::Diagnose | Mode::StartAtLogin(_) => unreachable!("handled in main"),
     }
-}
-
-/// Makes connections: the server command through ssh set up to run unattended, with a
-/// watchdog for connections that stall.
-fn connector(args: &Args) -> Connect {
-    let (rsh, server_cmd, target) = (args.rsh.clone(), args.server_cmd.clone(), args.target.clone());
-    let timeout = Duration::from_secs(args.timeout);
-    Box::new(move || {
-        let command = xs_fs::target::server_command_with(rsh.as_deref(), &server_cmd, &target, xs_fs::target::UNATTENDED_SSH)
-            .map_err(Error::Closed)?;
-        let client = Client::spawn(command)?;
-        client.watch(timeout, Duration::from_secs(15).min(timeout));
-        Ok(client)
-    })
 }
 
 /// Prints pin progress on one line, at most a few times a second.
@@ -298,99 +335,30 @@ fn list(volume: &Volume) -> Result<(), String> {
     }
 }
 
-/// In the background: report the connection going and coming back; refresh the tree on
-/// schedule, when a read found a file changed, and after each reconnect; fill the pins
-/// whenever connected and something may be missing.
-#[cfg_attr(not(windows), allow(dead_code))]
-fn keep_fresh(volume: Arc<Volume>, refresh_seconds: u64) {
-    std::thread::spawn(move || {
-        let link = volume.link();
-        let mut was_up = link.is_up();
-        let mut generation = link.generation();
-        let mut last = Instant::now();
-        let mut pins_due = true;
-        let mut pins_failed = false;
-        let mut failing = false;
-        loop {
-            let up = link.is_up();
-            if up != was_up {
-                if up {
-                    eprintln!("connected to the server again");
-                } else {
-                    eprintln!("lost the server ({}); reconnecting, cached files stay readable", link.why());
-                }
-                was_up = up;
-            }
-            if up {
-                let reconnected = link.generation() != generation;
-                let due = refresh_seconds > 0 && last.elapsed() >= Duration::from_secs(refresh_seconds);
-                if reconnected || due || volume.is_stale() {
-                    generation = link.generation();
-                    last = Instant::now();
-                    match volume.refresh() {
-                        Ok(found) => {
-                            failing = false;
-                            if found.added + found.changed + found.removed > 0 {
-                                eprintln!(
-                                    "refreshed: {} added, {} changed, {} removed",
-                                    found.added, found.changed, found.removed
-                                );
-                                pins_due = true;
-                            }
-                        }
-                        // Said once per run of failures; the stale mark brings the next try.
-                        Err(error) if !failing => {
-                            failing = true;
-                            eprintln!("refresh failed: {error}");
-                        }
-                        Err(_) => {}
-                    }
-                    pins_due |= reconnected || pins_failed;
-                }
-                if pins_due && volume.fetcher().store().disk.is_some() {
-                    pins_due = false;
-                    let done = volume.fill_pins(|_| {});
-                    if done.failed_blocks > 0 {
-                        if !pins_failed {
-                            eprintln!(
-                                "{} blocks of pinned files could not be fetched; trying again at the next refresh",
-                                done.failed_blocks
-                            );
-                        }
-                    } else if done.files > 0 {
-                        eprintln!("pinned folders are on disk ({} files)", done.files);
-                    }
-                    pins_failed = done.failed_blocks > 0;
-                }
-            }
-            std::thread::sleep(Duration::from_secs(1));
-        }
-    });
-}
-
 #[cfg(windows)]
-fn mount(volume: Arc<Volume>, args: &Args) -> Result<(), String> {
-    use xs_mount::winfsp::{wait_for_stop, MountOptions, Mounted};
-    let label: String = volume
-        .label_text()
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
-        .collect();
-    let options = MountOptions {
-        mount_point: args.drive.clone(),
-        prefix: (!args.disk).then(|| format!("\\xs\\{label}")),
-        metadata_seconds: args.cache_seconds,
-    };
-    let mounted = Mounted::mount(volume.clone(), &options)?;
-    eprintln!("mounted at {}; Ctrl+C unmounts", args.drive.as_deref().unwrap_or("the next free drive letter"));
-    keep_fresh(volume, args.refresh_seconds);
-    wait_for_stop();
-    drop(mounted);
+fn mount(args: &Args, specs: Vec<MountSpec>) -> Result<(), String> {
+    use xs_mount::log;
+    let log_path = args.log.clone().or_else(log::default_path);
+    if let Err(error) = log::init(log_path.clone(), true) {
+        eprintln!("xs-mount: cannot log to {}: {error}", log_path.unwrap_or_default().display());
+        let _ = log::init(None, true);
+    }
+    let mounter = xs_mount::winfsp::mounter();
+    let running: Vec<app::Running> = specs.into_iter().map(|spec| app::Running::start(spec, mounter.clone(), false)).collect();
+    let started = running.iter().filter(|mount| mount.wait_started() == app::Phase::Mounted).count();
+    if started == 0 {
+        return Err("nothing was mounted".into());
+    }
+    eprintln!("Ctrl+C unmounts");
+    xs_mount::winfsp::wait_for_stop();
+    for mount in &running {
+        mount.stop();
+    }
     Ok(())
 }
 
 #[cfg(not(windows))]
-fn mount(_volume: Arc<Volume>, _args: &Args) -> Result<(), String> {
+fn mount(_args: &Args, _specs: Vec<MountSpec>) -> Result<(), String> {
     Err("mounting needs Windows and WinFsp; --list shows what the drive would contain".into())
 }
 
@@ -402,32 +370,54 @@ mod tests {
         parse(words.iter().map(|word| word.to_string()).collect())
     }
 
-    #[test]
-    fn options_parse() {
-        let parsed =
-            args(&["--cache-size", "50G", "--pin", "/PS2/", "--pin", "wii\\Games", "--read-ahead", "32", "raid:/r", "R:"])
-                .unwrap()
-                .unwrap();
-        assert_eq!(parsed.cache_size, 50 << 30);
-        assert_eq!(parsed.options.pins, [b"PS2".to_vec(), b"wii/Games".to_vec()]);
-        assert_eq!(parsed.options.read_ahead, 32);
-        assert_eq!((parsed.target.as_str(), parsed.drive.as_deref()), ("raid:/r", Some("R:")));
-        assert!(args(&["--fill", "raid:/r"]).is_err(), "--fill without a pin");
-        assert!(args(&["--list", "raid:/r", "R:"]).is_err(), "no drive when listing");
-        assert!(args(&["--cache-size", "lots", "raid:/r"]).is_err());
-        assert!(args(&["--help"]).unwrap().is_none());
+    /// The mounts asked for, with this settings file or none.
+    fn specs_with(config: Option<&Config>, words: &[&str]) -> Result<Vec<MountSpec>, String> {
+        choose(&args(words)?.unwrap(), Some(Path::new("config.toml")), config)
     }
 
     #[test]
-    fn sizes_and_cache_folders() {
-        assert_eq!(parse_size("256m"), Some(256 << 20));
-        assert_eq!(parse_size("2T"), Some(2 << 40));
-        assert_eq!(parse_size("0"), Some(0));
-        let a = default_cache_dir("raid:/mnt/raid6/roms");
-        let b = default_cache_dir("raid:/mnt/raid6/other");
-        assert_ne!(a, b);
-        if let Some(a) = a {
-            assert!(a.file_name().unwrap().to_string_lossy().starts_with("raid__mnt_raid6_roms-"), "{a:?}");
-        }
+    fn options_parse() {
+        let one = |words: &[&str]| specs_with(None, words).map(|specs| specs.into_iter().next().unwrap());
+        let spec = one(&["--cache-size", "50G", "--pin", "/PS2/", "--pin", "wii\\Games", "--read-ahead", "32", "raid:/r", "R:"])
+            .unwrap();
+        assert_eq!(spec.cache_size, 50 << 30);
+        assert_eq!(spec.options.pins, [b"PS2".to_vec(), b"wii/Games".to_vec()]);
+        assert_eq!(spec.options.read_ahead, 32);
+        assert_eq!((spec.target.as_str(), spec.drive.as_deref(), spec.name.as_str()), ("raid:/r", Some("R:"), "r"));
+        assert_eq!(one(&["r:", "raid:/r"]).unwrap().drive.as_deref(), Some("R:"), "the drive may come first");
+        assert!(one(&["--fill", "raid:/r"]).is_err(), "--fill without a pin");
+        assert!(args(&["--list", "raid:/r", "R:"]).is_err(), "no drive when listing");
+        assert!(one(&["--cache-size", "lots", "raid:/r"]).is_err());
+        assert!(one(&["roms"]).unwrap_err().contains("no settings file"));
+        assert!(one(&[]).unwrap_err().contains("give HOST:ROOT"));
+        assert!(specs_with(None, &["--diagnose"]).unwrap().is_empty());
+        assert!(args(&["--start-at-login", "maybe"]).is_err());
+        assert!(args(&["--help"]).unwrap().is_none());
+        let missing = args(&["--config", "/nonexistent/xs-mount.toml", "raid:/r"]).unwrap().unwrap();
+        assert!(load_config(&missing).is_err(), "a settings file named must exist");
+    }
+
+    #[test]
+    fn mounts_come_from_the_settings_file() {
+        let config = Config::parse(
+            "cache-size = \"5G\"\nrsh = \"ssh -p 2222\"\n[[mount]]\ntarget = \"raid:/mnt/raid6/roms\"\ndrive = \"R:\"\npins = [\"PS2\"]\n\
+             [[mount]]\nname = \"music\"\ntarget = \"nas:/srv/music\"\n",
+            Path::new("config.toml"),
+        )
+        .unwrap();
+        let specs = |words: &[&str]| specs_with(Some(&config), words);
+        let all = specs(&[]).unwrap();
+        assert_eq!(all.iter().map(|spec| spec.name.as_str()).collect::<Vec<_>>(), ["roms", "music"]);
+        let roms = &specs(&["--cache-size", "9G", "R:"]).unwrap()[0];
+        assert_eq!((roms.name.as_str(), roms.cache_size, roms.rsh.as_deref()), ("roms", 9 << 30, Some("ssh -p 2222")));
+        assert_eq!(specs(&["music", "M:"]).unwrap()[0].drive.as_deref(), Some("M:"));
+        let other = &specs(&["other:/x"]).unwrap()[0];
+        assert_eq!((other.cache_size, other.rsh.as_deref()), (5 << 30, Some("ssh -p 2222")), "the file's settings apply");
+        assert!(specs(&["games"]).unwrap_err().contains("it has: roms, music"));
+        assert!(specs(&["--list"]).unwrap_err().contains("name one mount"));
+        assert!(specs(&["--fill", "music"]).unwrap_err().contains("--fill needs pins"));
+        assert_eq!(specs(&["--fill", "roms"]).unwrap()[0].options.pins, [b"PS2".to_vec()]);
+        assert!(specs(&["S:"]).is_err(), "no mount uses S:");
+        assert!(specs(&["--cache-size", "lots"]).unwrap_err().starts_with("--cache-size"));
     }
 }

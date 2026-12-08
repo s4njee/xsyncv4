@@ -1,9 +1,11 @@
 name: xs-mount-windows
 
-# The Windows half of the xs mount (backlog-mount.md, WIN-1): builds xs-mount.exe and xs-fs.exe with MSVC,
-# runs their unit tests and clippy, checks that WinFsp installs and loads beside them, and keeps the two
-# executables as an artifact for a Windows PC to download. xs-rs and the server are Unix only and are tested
-# by the Linux workflows; the end-to-end mount test against a server is TST-2.
+# The Windows half of the xs mount (backlog-mount.md, WIN-1 and APP-3): builds xs-mount.exe,
+# xs-mount-tray.exe and xs-fs.exe with MSVC, runs their unit tests and clippy, builds the installer (with
+# WinFsp's MSI inside), installs it on the runner, checks what it installed (WinFsp loading, the login entry,
+# --diagnose, the tray icon), uninstalls it, and keeps the installer and the executables as artifacts for a
+# Windows PC to download. xs-rs and the server are Unix only and are tested by the Linux workflows; the
+# end-to-end mount test against a server is TST-2.
 
 on:
   push:
@@ -41,19 +43,66 @@ jobs:
         run: |
           cargo test --locked --manifest-path rs/Cargo.toml -p xs-fs -p xs-mount
           cargo clippy --locked --manifest-path rs/Cargo.toml -p xs-fs -p xs-mount --all-targets -- -D warnings
-      - name: Install WinFsp
-        run: choco install winfsp --yes --no-progress
-      - name: Smoke test
+      - name: Fetch WinFsp
+        # The MSI the installer carries, pinned by its SHA-256 (as GitHub lists it for the v2.2 release).
         run: |
-          rs/target/release/xs-mount.exe --help
+          $msi = Join-Path $env:RUNNER_TEMP 'winfsp-2.2.26323.msi'
+          Invoke-WebRequest 'https://github.com/winfsp/winfsp/releases/download/v2.2/winfsp-2.2.26323.msi' -OutFile $msi
+          $hash = (Get-FileHash $msi -Algorithm SHA256).Hash.ToLower()
+          if ($hash -ne '36ce01f9eedbbe6842b7fb4bedc79d7d4f71983e8aceb6877b46a07b331c7e19') {
+            Write-Error "the WinFsp MSI's SHA-256 is $hash"; exit 1
+          }
+          "WINFSP_MSI=$msi" >> $env:GITHUB_ENV
+      - name: Build the installer
+        run: |
+          choco install innosetup --yes --no-progress
           if ($LASTEXITCODE -ne 0) { exit 1 }
-          rs/target/release/xs-fs.exe --help
+          $version = (Select-String -Path rs/xs-mount/Cargo.toml -Pattern '^version = "(.*)"').Matches[0].Groups[1].Value
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          & $iscc "/DAppVersion=$version" "/DBinDir=$PWD\rs\target\release" "/DWinFspMsi=$env:WINFSP_MSI" `
+            "/DOutputDir=$PWD\rs\target\installer" rs\xs-mount\installer\xs-mount.iss
           if ($LASTEXITCODE -ne 0) { exit 1 }
+      - name: Install, check and uninstall
+        run: |
+          $setup = (Get-ChildItem rs\target\installer\xs-mount-setup-*.exe)[0].FullName
+          $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+          $p = Start-Process $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/TASKS=login,path', `
+            "/LOG=$env:RUNNER_TEMP\install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log"; Write-Error "setup exit $($p.ExitCode)"; exit 1 }
+          $app = Join-Path $env:ProgramFiles 'xs-mount'
+          foreach ($file in 'xs-mount.exe', 'xs-mount-tray.exe', 'xs-fs.exe') {
+            if (-not (Test-Path "$app\$file")) { Write-Error "not installed: $file"; exit 1 }
+          }
           $dll = Join-Path (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp').InstallDir 'bin\winfsp-x64.dll'
-          if (-not (Test-Path $dll)) { Write-Error "WinFsp is not where xs-mount looks for it: $dll"; exit 1 }
+          if (-not (Test-Path $dll)) { Write-Error "WinFsp was not installed: $dll"; exit 1 }
+          $login = (Get-ItemProperty $run).'xs-mount'
+          if ($login -notlike '*xs-mount-tray.exe*') { Write-Error "not set to start at login: $login"; exit 1 }
+          & "$app\xs-mount.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          & "$app\xs-fs.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # With no settings this checks WinFsp loading, ssh and the login entry.
+          & "$app\xs-mount.exe" --diagnose
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # The tray app with no mounts: it adds its icon and quits. A runner without a
+          # notification area exits 2, which is reported but not failed.
+          $settings = Join-Path $env:RUNNER_TEMP 'settings.toml'
+          Set-Content $settings '# no mounts'
+          $tray = Start-Process "$app\xs-mount-tray.exe" -ArgumentList '--config', $settings, '--quit-after', '5' -Wait -PassThru
+          Get-Content (Join-Path $env:LOCALAPPDATA 'xs-mount\xs-mount.log') -ErrorAction SilentlyContinue
+          if ($tray.ExitCode -eq 2) { Write-Output '::warning::the tray icon could not be added on this runner' }
+          elseif ($tray.ExitCode -ne 0) { Write-Error "tray exit $($tray.ExitCode)"; exit 1 }
+          # Uninstalling: the uninstaller hands over to a copy of itself, so wait for the files to go.
+          Start-Process "$app\unins000.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
+          for ($i = 0; $i -lt 60 -and (Test-Path "$app\xs-mount.exe"); $i++) { Start-Sleep 1 }
+          if (Test-Path "$app\xs-mount.exe") { Write-Error 'xs-mount was not uninstalled'; exit 1 }
+          if ((Get-ItemProperty $run).'xs-mount') { Write-Error 'the login entry was left behind'; exit 1 }
+          if (-not (Test-Path $dll)) { Write-Error 'uninstalling removed WinFsp'; exit 1 }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: xs-mount-windows-x64
           path: |
+            rs/target/installer/xs-mount-setup-*.exe
             rs/target/release/xs-mount.exe
+            rs/target/release/xs-mount-tray.exe
             rs/target/release/xs-fs.exe

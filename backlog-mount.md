@@ -596,20 +596,90 @@ ssh reaches the link's speed there, this story closes unbuilt.
 **Scope:** `xs-mount DRIVE HOST:ROOT [options]` and a TOML file listing mounts,
 cache size and location, and pins.
 
+**Done when:** the RAID mounts from the settings file alone, and a mistake in
+it is reported with its line.
+
+**Progress (2026-12-08).** `config.rs` reads a TOML subset (strings both
+ways, numbers, booleans, lists, comments, `[[mount]]` tables) from
+`%APPDATA%\xs-mount\config.toml`. Settings above the first mount apply to
+all; the keys are the long options' names, set through one function
+(`settings.rs`) for the file and the command line alike, so options override
+the file. `xs-mount` alone makes every mount; a name or a mount's drive picks
+one; `HOST:ROOT` still works, with the file's shared settings; the drive may
+come before or after. `--cache-dir` is now a folder of caches, one per
+target. Mistakes name their line (unknown keys and sections, a missing
+target, two mounts with one name or drive, a `\` escape that is really a
+Windows path). Checked on the RAID: `--list`, `--fill R:` (pins from the
+file) and `--diagnose` from a settings file. Remaining: a mount on Windows.
+
 ### APP-2 — Tray app and start at login · P1 · M
 
 **Scope:** a tray icon showing each mount's state (connected, reconnecting,
 offline), cache usage, and pin progress; mounts at login.
+
+**Done when:** after a reboot the drive is there without a console window, and
+unplugging the network shows in the icon.
+
+**Progress (2026-12-08).** `xs-mount-tray.exe` (a GUI program, so no console
+at login) makes every mount in the settings file through `app.rs`, which the
+console uses too: connect, read the tree or load the saved one, mount, then
+look after it (the E3/E4 refresh and pin loop, moved out of `main.rs`). The
+tray retries a mount that cannot start, after 5 s doubling to a minute; the
+console reports it. The icon is drawn at the system's small-icon size
+(`icon.rs`): a network drive with a light, green, amber, grey or red for the
+worst mount. Tooltip and menu give each mount's state, cache use and pin
+progress, open the drive, the settings (written as a commented example on
+first run) and the log, reload the settings, toggle start at login (the
+user's `Run` key; also `xs-mount --start-at-login on|off`), and unmount and
+quit. Balloons on a lost or returned server. One instance per user; the icon
+is added again if Explorer restarts. Tests cover the runner (start, retry,
+fail, stop, reports) and the icon; the Win32 code is checked by clippy and
+run in CI with `--quit-after`. Remaining: a reboot and a pulled cable on
+the PC.
 
 ### APP-3 — Installer · P1 · M
 
 **Scope:** one installer that installs WinFsp (its MSI, unchanged) if missing,
 then `xs-mount.exe`, a Start menu entry and the login task.
 
+**Done when:** a clean Windows install gets a working drive from the
+installer, an ssh key and a settings file.
+
+**Progress (2026-12-08).** `rs/xs-mount/installer/xs-mount.iss` (Inno Setup
+6): installs WinFsp 2.2's MSI, carried inside and pinned in CI by its
+SHA-256, before anything else when WinFsp is missing (stopping with the
+msiexec code if it fails); then the three programs in Program Files, a Start
+menu entry, and as ticked the login entry (written as the user who ran the
+installer) and `PATH`. Uninstalling stops the tray app and removes the login
+entry and the `PATH` entry, and leaves WinFsp. The Windows workflow builds it,
+installs it silently on a runner without WinFsp, checks the files, WinFsp,
+the login entry, `--diagnose` and the tray icon, uninstalls it and checks
+what is left, and keeps the installer as an artifact. Remaining: the clean
+install on the PC (NET-1's check too).
+
 ### APP-4 — Diagnostics · P1 · S
 
 **Scope:** a log file with request timings and errors, and
 `xs-mount --diagnose` that checks ssh, the server, WinFsp and the cache.
+
+**Done when:** each failure the earlier epics name (no ssh, a refused key, no
+xs-rs, no WinFsp, an unreachable host, a full cache drive) shows up in
+`--diagnose` with what to do.
+
+**Progress (2026-12-08).** `log.rs` writes `%LOCALAPPDATA%\xs-mount\xs-mount.log`
+(local times, started again at 10 MiB keeping one): mounts, trees read,
+connections lost and back, refreshes, pin fills, and a summary each minute
+with reads: blocks from cache and server, MiB, and server time per block
+(half under, 99% under, from a log2 histogram kept by `fetch.rs`), plus each
+failed read with its file. `--diagnose` (`diagnose.rs`) checks the settings,
+WinFsp, ssh and its version, an ssh key, the login entry and the log's last
+problems; then per mount: connect (with E4's hints), server, tree time, round
+trip, server space, throughput (256 MiB of the largest file, 8 in flight,
+through `xs_fs::bench`, which `xs-fs bench` now shares), pins (present, and
+whether they fit the cache), the cache folder (used, writable, free space)
+and the saved tree; it exits 1 on a failure. On the RAID through pipes: tree
+7.0 s, 0.01 ms round trip, 136 to 190 MiB/s from the RAID. From the Windows
+PC its throughput line is the LAN measurement NET-4 waits for.
 
 ---
 

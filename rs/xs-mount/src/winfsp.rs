@@ -269,6 +269,30 @@ fn api() -> Result<&'static Api, String> {
     API.get_or_init(load).as_ref().map_err(Clone::clone)
 }
 
+/// Whether WinFsp loads, for `--diagnose`: where it is installed, or why not.
+pub fn check() -> Result<String, String> {
+    api()?;
+    let mut buf = [0u16; 260];
+    let mut size = std::mem::size_of_val(&buf) as u32;
+    // SAFETY: NUL-terminated names and a buffer of the size given.
+    let status = unsafe {
+        sys::RegGetValueW(
+            sys::HKEY_LOCAL_MACHINE,
+            wide_z("Software\\WOW6432Node\\WinFsp").as_ptr(),
+            wide_z("InstallDir").as_ptr(),
+            sys::RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut size,
+        )
+    };
+    Ok(if status == 0 {
+        format!("{DLL} loads, from {}", String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+    } else {
+        format!("{DLL} loads")
+    })
+}
+
 /// What the callbacks reach through `UserContext`.
 struct Context {
     volume: Arc<Volume>,
@@ -687,6 +711,32 @@ impl Mounted {
             Ok(mounted)
         }
     }
+}
+
+// SAFETY: a WinFsp file system is not tied to the thread that made it: its dispatcher
+// runs on threads of its own, and stopping and deleting it may happen on any thread. The
+// context it points to holds only an `Arc<Volume>` and a security descriptor that are
+// never changed.
+unsafe impl Send for Mounted {}
+
+/// Mounts with WinFsp: at the drive the settings give, or the first free letter from Z:
+/// down; as a network drive `\\xs\NAME` unless the settings ask for a disk.
+pub fn mounter() -> crate::app::Mounter {
+    Arc::new(|volume: &Arc<Volume>, spec: &crate::settings::MountSpec| {
+        let point = match &spec.drive {
+            Some(drive) => drive.clone(),
+            None => crate::win::free_drive_letter().ok_or("no drive letter is free")?,
+        };
+        let name: String =
+            spec.name.chars().map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' }).collect();
+        let options = MountOptions {
+            mount_point: Some(point.clone()),
+            prefix: (!spec.disk).then(|| format!("\\xs\\{name}")),
+            metadata_seconds: spec.cache_seconds,
+        };
+        let mounted = Mounted::mount(volume.clone(), &options)?;
+        Ok((Box::new(mounted) as Box<dyn Send>, point))
+    })
 }
 
 impl Drop for Mounted {

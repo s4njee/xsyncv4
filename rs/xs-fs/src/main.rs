@@ -4,9 +4,7 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use xs_fs::proto::Kind;
 use xs_fs::{Attrs, Client, Error};
@@ -195,60 +193,20 @@ fn run(args: Vec<OsString>) -> Result<i32, Failure> {
             let Some(path) = operand(0) else { return usage("bench needs a PATH") };
             let depth = number(1, 8)?.clamp(1, 256) as usize;
             let chunk = number(2, 1 << 20)?.clamp(4096, u64::from(client.server().max_read)) as u32;
-            let (bytes, took, latency) = bench(Arc::new(client), &path, depth, chunk)?;
+            let done = xs_fs::bench::read_file(&Arc::new(client), &path, depth, chunk, u64::MAX)?;
             writeln!(
                 out,
                 "{:.1} MiB/s: {} in {:.2} s, depth {depth}, chunk {}, mean request {:.2} ms",
-                bytes as f64 / 1048576.0 / took.as_secs_f64().max(1e-9),
-                size(bytes),
-                took.as_secs_f64(),
+                done.mib_per_second(),
+                size(done.bytes),
+                done.took.as_secs_f64(),
                 size(u64::from(chunk)),
-                latency.as_secs_f64() * 1000.0
+                done.mean_request.as_secs_f64() * 1000.0
             )?;
         }
         _ => unreachable!(),
     }
     Ok(0)
-}
-
-/// Read a whole file with `depth` threads, each taking the next chunk in turn. Returns
-/// the bytes read, the time taken and the mean request time.
-fn bench(client: Arc<Client>, path: &[u8], depth: usize, chunk: u32) -> Result<(u64, Duration, Duration), Failure> {
-    let (handle, attrs) = client.open(path)?;
-    let next = Arc::new(AtomicU64::new(0));
-    let start = Instant::now();
-    let workers: Vec<_> = (0..depth)
-        .map(|_| {
-            let client = client.clone();
-            let next = next.clone();
-            std::thread::spawn(move || -> Result<(u64, Duration, u64), Error> {
-                let (mut bytes, mut waited, mut requests) = (0u64, Duration::ZERO, 0u64);
-                loop {
-                    let offset = next.fetch_add(u64::from(chunk), Ordering::Relaxed);
-                    if offset >= attrs.size {
-                        return Ok((bytes, waited, requests));
-                    }
-                    let asked = Instant::now();
-                    bytes += client.read(handle, offset, chunk)?.len() as u64;
-                    waited += asked.elapsed();
-                    requests += 1;
-                }
-            })
-        })
-        .collect();
-    let (mut bytes, mut waited, mut requests) = (0u64, Duration::ZERO, 0u64);
-    for worker in workers {
-        let (b, w, r) = worker.join().map_err(|_| Failure::Output(io::Error::other("a reader thread panicked")))??;
-        bytes += b;
-        waited += w;
-        requests += r;
-    }
-    let took = start.elapsed();
-    client.close(handle)?;
-    if bytes != attrs.size {
-        return Err(Failure::Output(io::Error::other(format!("read {bytes} bytes of {}", attrs.size))));
-    }
-    Ok((bytes, took, waited / requests.max(1) as u32))
 }
 
 fn path_bytes(arg: &OsString) -> Vec<u8> {

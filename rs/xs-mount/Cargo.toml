@@ -14,3 +14,7 @@ xs-wire = { path = "../xs-wire" }
 name = "xs-mount"
 path = "src/main.rs"
 
+[[bin]]
+name = "xs-mount-tray"
+path = "src/bin/xs-mount-tray.rs"
+

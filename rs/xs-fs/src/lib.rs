@@ -4,6 +4,7 @@
 //! directory tree on its standard input and output, usually through ssh. The client library
 //! is portable, so the Windows filesystem (`xs-mount`) and the `xs-fs` tool share it.
 
+pub mod bench;
 pub mod client;
 pub mod proto;
 #[cfg(unix)]
