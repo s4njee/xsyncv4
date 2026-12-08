@@ -5,6 +5,8 @@
 //! ([`names`]) and attributes as Windows expects them ([`info`]); reads go to the server.
 //! Only [`winfsp`] is Windows-specific: it loads WinFsp and translates its callbacks.
 
+pub mod blocks;
+pub mod fetch;
 pub mod info;
 pub mod names;
 pub mod status;

@@ -13,7 +13,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::info::{FileInfo, CLUSTER};
 use crate::status::*;
@@ -271,7 +271,7 @@ fn api() -> Result<&'static Api, String> {
 
 /// What the callbacks reach through `UserContext`.
 struct Context {
-    volume: Volume,
+    volume: Arc<Volume>,
     /// A self-relative security descriptor: everyone may read and execute.
     security: Vec<u8>,
 }
@@ -383,12 +383,12 @@ unsafe extern "C" fn get_volume_info(fs: Fs, info: *mut VolumeInfo) -> NtStatus 
 unsafe extern "C" fn get_security_by_name(fs: Fs, name: Pwstr, attributes: *mut u32, out: Psd, size: *mut usize) -> NtStatus {
     let context = unsafe { context(fs) };
     let Some(name) = (unsafe { wide_arg(name) }) else { return STATUS_INVALID_PARAMETER };
-    let node = match context.volume.lookup(name) {
-        Ok(node) => node,
+    let info = match context.volume.stat(name) {
+        Ok(info) => info,
         Err(status) => return status,
     };
     if !attributes.is_null() {
-        unsafe { *attributes = context.volume.info(node).attributes };
+        unsafe { *attributes = info.attributes };
     }
     unsafe { give_security(&context.security, out, size) }
 }
@@ -405,7 +405,7 @@ unsafe extern "C" fn open(
     let Some(name) = (unsafe { wide_arg(name) }) else { return STATUS_INVALID_PARAMETER };
     match volume.open(name, create_options) {
         Ok(file) => {
-            fill(info, &volume.info(file.node));
+            fill(info, &volume.file_info(&file));
             unsafe { *file_context = Box::into_raw(Box::new(file)).cast() };
             STATUS_SUCCESS
         }
@@ -449,14 +449,14 @@ unsafe extern "C" fn read(
 unsafe extern "C" fn flush(fs: Fs, handle: *mut c_void, info: *mut FspFileInfo) -> NtStatus {
     if !handle.is_null() {
         let volume = unsafe { &context(fs).volume };
-        fill(info, &volume.info(unsafe { file(handle) }.node));
+        fill(info, &volume.file_info(unsafe { file(handle) }));
     }
     STATUS_SUCCESS
 }
 
 unsafe extern "C" fn get_file_info(fs: Fs, handle: *mut c_void, info: *mut FspFileInfo) -> NtStatus {
     let volume = unsafe { &context(fs).volume };
-    fill(info, &volume.info(unsafe { file(handle) }.node));
+    fill(info, &volume.file_info(unsafe { file(handle) }));
     STATUS_SUCCESS
 }
 
@@ -623,7 +623,7 @@ pub struct Mounted {
 }
 
 impl Mounted {
-    pub fn mount(volume: Volume, options: &MountOptions) -> Result<Mounted, String> {
+    pub fn mount(volume: Arc<Volume>, options: &MountOptions) -> Result<Mounted, String> {
         let api = api()?;
         let security = security_descriptor()?;
         let mut params: VolumeParams = unsafe { std::mem::zeroed() };

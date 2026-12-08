@@ -432,6 +432,13 @@ interval.
 **Progress (2026-12-07).** The tree is built from one walk at mount and
 answers everything after it (6 to 11 s for the library). Remaining: refresh.
 
+**Progress (2026-12-08).** Refresh is a whole new walk, every
+`--refresh-seconds` (300 by default) and at once when a read found a file
+changed; the new tree is swapped in under a lock, and open files keep the tree
+they were opened in. It reports added, changed and removed files. Not done:
+the per-directory READDIR on expiry; at 8 s a walk every five minutes is
+cheap enough that it may never be needed. Remaining: the Explorer check.
+
 ### CCH-2 — Read-ahead and request pipelining · P0 · M
 
 **Scope:** detect sequential access per handle and keep several reads in
@@ -440,6 +447,14 @@ coalesce duplicate in-flight reads of the same block.
 
 **Done when:** reading a large file sequentially reaches at least 90% of the
 link's throughput (SRV-11 baseline).
+
+**Progress (2026-12-08).** `fetch.rs`: reads are cut into 1 MiB blocks, the
+blocks of one read fetched in parallel (up to 16); a block already in flight
+is waited for, not fetched again (tested with eight readers, one fetch). A
+read that starts where the last ended doubles a per-file window from 2 blocks
+up to `--read-ahead` (16) and queues the blocks after it for four background
+workers; a random read resets it. Remaining: the throughput check across the
+LAN against SRV-11.
 
 ### CCH-3 — Persistent block cache · P0 · L
 
@@ -450,12 +465,34 @@ configurable location. Reads that hit the cache never touch the network.
 **Done when:** a second launch of the same game sends no READ requests, and
 the cache recovers after the PC is switched off mid-write.
 
+**Progress (2026-12-08).** `blocks.rs`: a memory LRU (256 MiB) in front of a
+disk cache of one file per block, keyed by a hash of the file's version
+(device, inode, size, mtime, ctime) and the block index. Blocks are written to
+`tmp` and renamed into place with an 8-byte checksum after the data; a short
+or damaged block is dropped and fetched again, and there is no index file to
+corrupt (the folder is scanned at start). Default location
+`%LOCALAPPDATA%\xs-mount\cache\<target>`, limit 20 GiB. Tests: a second read
+fetches nothing; reads still work from disk after the connection is shut
+down, and in a new volume over the same cache. Limits: LRU order after a
+restart is write order; two processes on one cache folder are safe (the
+checksum and length check) but do not coordinate eviction. Remaining: the
+power-off check on Windows.
+
 ### CCH-4 — Pinned folders · P1 · M
 
 **Scope:** pin a folder (from the CLI, and later an Explorer context menu) to
 fetch it fully into the cache and exempt it from eviction; show progress.
 
 **Done when:** a pinned folder stays fully readable with the server off.
+
+**Progress (2026-12-08).** `--pin PATH` (repeatable): the mount fills pinned
+files in the background after mounting and again after each refresh;
+`xs-mount --fill --pin ...` does it in the foreground with progress and exits,
+on any OS. Pinned blocks are exempt from eviction, even past the limit. The
+test fills a pin larger than the cache, reads another file to force eviction,
+shuts the server down and reads the pinned files whole. On the RAID: 2.36 GiB
+in 21 s from empty, 4.1 s (the walk alone) when already filled. Remaining:
+the Explorer context menu (E5).
 
 ### CCH-5 — Invalidation when files change · P1 · S
 
@@ -464,6 +501,13 @@ changed file.
 
 **Done when:** a test replaces a file on the server and the client reads the
 new bytes.
+
+**Progress (2026-12-08).** Done. Blocks are keyed by file version, so a new
+version never meets old blocks; a refresh also drops the old version's blocks.
+When a server open finds the file no longer matches the tree, the read fails
+with `STATUS_FILE_INVALID` (never mixed versions) and the volume is marked
+stale, which triggers a refresh. Tested: changed, added and removed files
+after a refresh, and the stale path.
 
 ---
 
@@ -491,6 +535,11 @@ stall, not a crash or a broken drive.
 listings come from the metadata cache, and other reads fail fast.
 
 **Done when:** a pinned game launches with the server off.
+
+**Progress (2026-12-08).** Cached and pinned files read with the connection
+gone, listings come from the tree, and uncached reads fail at once with
+"network unreachable" (tested). Remaining: launching a game on Windows, and
+a stalled rather than closed connection (NET-2).
 
 ### NET-4 — Direct TCP on the LAN · P2 · M
 
