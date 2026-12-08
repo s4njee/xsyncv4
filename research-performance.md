@@ -24,6 +24,7 @@ Rust is the only implementation under development, so everything here is about `
   - §11. Real-world scenarios from `/mnt/raid6`
   - §12. Epics PI-0 to PI-9
   - §13. Order of work
+  - §14. PI-0 on a stand-in: first ceilings and baselines
 
 # Part I: Memory on the LAN
 
@@ -400,6 +401,8 @@ Work:
 
 **Done when:** a report gives each scenario's three ceilings and each tool's fraction of ceiling, CPU-seconds per GB, CPU-seconds per 10k files and peak RSS on the Pi.
 
+**Status (2026-12-07):** a Pi 5 stand-in is in the lab and the first ceilings and baselines are in §14. Still to do: the real board, the scenario corpora, and no-op and incremental runs.
+
 ### PI-1 · Scenario corpora from the survey
 
 **Goal:** reproducible W1–W8 corpora that can be shared without private data.
@@ -466,6 +469,7 @@ Work:
 
 Work:
 
+- **Create directories as their files arrive** on slow-IOPS destinations. Creating every directory first costs about 40% more card writes and a third of the card's rate on a one-file-per-directory tree (§14). Target: tar's write-IO count.
 - **Choose the worker count from the machine.** The receiver's 4 workers were tuned on a Mac with 10 fast cores, and there -j8 was already worse than -j4. Sweep -j1 to -j4 on the Pi. Then size the default from the core count and measured write latency: add workers while files per second still rises.
 - **Cheaper stats.** Use `statx` with only the fields the comparison needs. Read directories with `getdents64` into large buffers.
 - **Sort `lstat` by inode number** for no-op and incremental runs. On ext4 the inode table is laid out by inode number, so stat order sets how many card reads a directory costs. Measure W6 no-op with and without.
@@ -532,6 +536,124 @@ Work:
 1. **PI-0 and PI-1.** Without ceilings and corpora, no result can be judged.
 2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. Part I's S1, R1 and R2 come first.
 3. **PI-3.** The biggest lever on a slow link, and its CPU is spent on freya.
-4. **PI-4 and PI-5.** Profile-driven. Their order is set by the PI-0 breakdown.
+4. **PI-5, then PI-4.** The first breakdown (§14) puts the per-file path first: the card binds small files and the receiver's directory order wastes a third of it, while large files already reach 95% of the link.
 5. **PI-7 and PI-6.**
 6. **PI-8 and PI-9.**
+
+## 14. PI-0 on a stand-in: first ceilings and baselines
+
+Measured 2026-12-07. Raw records, the summary script and the directory-order test are in
+[`benchmarks/results/zero/PI-0/`](benchmarks/results/zero/PI-0/).
+
+### The stand-in
+
+No Zero 2 W is on the bench yet, so neo plays one: a Pi 5 (4 GB) on NVMe, wired to freya.
+The `zero` and `wifi` verbs of `xsbench-helper` (version 4) shape it, and
+[`benchmarks/lab/README.md`](benchmarks/lab/README.md) explains them in "A Pi Zero 2 W
+stand-in". The settings used here:
+
+| | Zero 2 W | Stand-in |
+|---|---|---|
+| CPU | 4 × A53 at 1 GHz, no AES | 4 × A76 capped at 1.5 GHz; one spinning task per core at nice −4 leaves each other thread about 29% of a core (estimated as A53 at 1 GHz); sshd joins the cgroup; ssh forced to chacha20-poly1305 |
+| Memory | 512 MB, about 400 MB usable | the cgroup that holds xs-rs or rsync and their sshd is capped at 400 MB, page cache included, with no swap |
+| Card | A1/A2 microSD on a 25 MB/s bus | `io.max` on the NVMe: 23 MB/s read, 18 MB/s write, 2,000/600 IOPS |
+| Link | 2.4 GHz 802.11n, one stream | eth0 shaped to 40 Mbit/s each way with 2 ± 1 ms each way. iperf3 measures 38 Mbit/s (4.75 MB/s), with an RTT of 4–6 ms and no retransmits |
+
+Each choice is an estimate until a real Zero calibrates it.
+
+- **CPU share.** The single-thread `zstd -b1 -T1` on `/usr/bin/perf` gives 32.6 MB/s compression and 104 MB/s decompression here. The same command on a real Zero sets `CORE_PCT`.
+- **CPU seconds.** "Pi CPU" below is cgroup time on the 1.5 GHz A76, sshd included. For Zero-seconds, multiply by about 3.4.
+- **Journal.** The ext4 journal is written outside the cgroup, so the card model throttles metadata less than a real card would.
+- **Wi-Fi.** The radio's airtime, retries and power saving are absent (PI-7).
+
+### Corpora
+
+| Corpus | What | Size | zstd ratio |
+|---|---|---|---|
+| small | `csearchv3/congress/data/93`: 26,224 JSON files of about 5 KB, **each in its own directory** (26,232 directories) | 127 MB as tar | 8.5 at -1, 10.3 at -3, 14.3 at -9, 20.1 at -19 |
+| large | three 64 MiB random files, standing in for video (W1) | 201 MB | 1.0 |
+
+These are stand-ins until PI-1's scenario corpora exist. The small corpus is the worst case
+for directory cost, not a typical tree.
+
+### Ceilings
+
+Each is the best of three runs, with data flushed to the card inside the timing.
+
+| | small | large |
+|---|---|---|
+| Link × ratio (4.75 MB/s × zstd -3 ratio) | 49 MB/s → 2.6 s | 4.75 MB/s → 42.4 s |
+| Card: `tar \| tar` from tmpfs on the Pi itself | 88.8 s (1.4 MB/s, 295 files/s) | 12.6 s (16.0 MB/s) |
+| Pi CPU: unshaped link, card limits off | 13.2 s (tar \| zstd \| ssh) | 5.2 s (xs-rs, rsync -az) |
+| **Binding ceiling** | **card, 88.8 s** | **link, 42.4 s** |
+
+The card binds small files, and the link binds large ones. CPU binds neither: with four
+slow cores, the Pi has 7–8× headroom on small files and 8× on large.
+
+### Fresh copies over the shaped link
+
+Median of 3, settled time (the copy, then `sync` of the destination). RSS is the largest
+process in the receiving tree (`rusage-wrap`).
+
+| small | settled s | % of ceiling | Pi CPU s (per 10k files) | write IOs | tree RSS MiB | freya CPU s |
+|---|---|---|---|---|---|---|
+| tar \| zstd -3 \| ssh | 86.7 | 102% | 3.4 (1.3) | 47.8k | 7 | 2.4 |
+| xs-rs (auto compression) | 132.4 | 67% | 6.3 (2.4) | 72.5k | 80 | 2.8 |
+| xs-rs -z | 128.9 | 69% | 6.1 (2.3) | 71.4k | 70 | 3.3 |
+| rsync -a | 132.3 | 67% | 6.2 (2.4) | 72.9k | 38 | 3.7 |
+| rsync -az | 126.7 | 70% | 5.2 (2.0) | 67.4k | 42 | 3.4 |
+
+| large | settled s | % of ceiling | Pi CPU s (per GB) | tree RSS MiB | freya CPU s |
+|---|---|---|---|---|---|
+| tar \| zstd -3 \| ssh | 44.3 | 96% | 2.7 (14) | 7 | 1.0 |
+| xs-rs | 44.5 | 95% | 2.5 (12) | 7 | 0.4 |
+| xs-rs -z | 44.6 | 95% | 2.4 (12) | 7 | 0.4 |
+| rsync -a | 44.6 | 95% | 2.5 (12) | 7 | 0.8 |
+| rsync -az | 44.7 | 95% | 2.4 (12) | 7 | 1.2 |
+
+With the link unshaped (the CPU condition), xs-rs's tree peaked at 69 MiB on small and
+71–102 MiB on large. Its queues fill when the link is fast. rsync's stayed at 37–42 MiB
+and 7 MiB.
+
+### What it says
+
+1. **Large files are done.** Every tool reaches 95% of the link. The Pi spends about 12
+   A76-seconds per GB, about 40 Zero-seconds, which is most of one core. Nearly all of it
+   goes to sshd's chacha20 and the copy. PI-4 matters only when the link is faster than
+   the Pi's per-byte path, and with a 38 Mbit/s link it is not.
+2. **Small files are bound by the card, and xs-rs loses a third of it to its own write
+   order.** xs-rs and rsync both reach 67–70% of the card ceiling, and tar reaches 100%.
+   The time gap tracks the write IOs: about 25k more than tar, at about 550 IOPS, is
+   about 45 s, which is the whole difference. A local test on neo found the cause
+   (`directory-order.txt`). tar copying the same tree issues 42–49k write IOs. Run with
+   every directory created first, then the files, it issues 67.8k (313 MB written instead
+   of 231 MB) and takes 118 s instead of 94 s. That is the count xs-rs and rsync reach:
+   both create directories ahead of their files. A directory block that is written back
+   empty is written again when its file arrives. Block placement may also suffer when
+   all the directories are allocated in one burst. Either way, on a card the order
+   costs about 40% more writes. The receiver's "directories first, times at the end"
+   change from the LAN work helps APFS on an SSD and hurts here.
+3. **Memory is over budget even on 26k files.** xs-rs's process tree peaks at 70–80 MiB,
+   and at up to 102 MiB with a fast link. rsync stays at 37–42 MiB. The target is 64 MiB
+   for any tree (PI-2). Bounding the queues by link rate (PI-2) is the cheap part. Per-
+   entry memory (Part I) is the rest.
+4. **Compression does not matter for small files on this link.** The ratio is 10:1, the link
+   ceiling is 2.6 s and the card's is 89 s. PI-3 pays only on compressible data large
+   enough that the link binds: W6's disk images and backups. That needs PI-1's corpora.
+5. **CPU on the Pi is not the constraint yet.** On small files xs-rs spends 2.4 A76-seconds
+   per 10k files, about the same as rsync and twice tar. That is about 8 Zero-seconds
+   per 10k files, spread over four cores. It will matter on no-op and incremental runs,
+   where the card does no writing (next step).
+
+### Changes this makes to the epics
+
+- **PI-5 gains a first item: create a directory when its first file is ready, or write a
+  directory's files in the same pass that creates it.** This is for slow-IOPS
+  destinations. Measure on the stand-in with the small corpus: the target is tar's write-IO
+  count and ≥ 95% of the card ceiling. Keep directories-first where it helps (APFS),
+  chosen by measurement, not by platform name.
+- **PI-2 is confirmed as the second priority.** The 64 MiB target is already broken at 26k
+  files.
+- **PI-0 remaining:** the real Zero (calibrate `CORE_PCT`, the card model and the link),
+  PI-1's scenario corpora, and no-op and incremental runs, where the per-file stat path,
+  not the card, should bind.

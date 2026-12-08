@@ -1,0 +1,13 @@
+Local copies on neo inside the zero profile (400 MB, 29% per core at 1.5 GHz, io.max
+23/18 MB/s 2000/600 IOPS), source congress/data/93 in tmpfs (26,224 files, 26,232
+directories), destination on the throttled ext4 NVMe, each followed by `sync -f` inside
+the timing, fresh run cgroup each, 2026-12-07. Counters from `xsbench-helper zero stats`.
+
+tool                                   seconds   io_wbytes    io_wios
+tar | tar                                72.4    208371712     42377
+tar | tar (second run)                   93.6    231100416     47928
+tar | tar -m                             86.2    235048960     48893
+cp -a                                    96.4    243531776     50964
+xs-rs -a (local)                        123.7    333459456     72921
+rsync -a (local)                        136.4    334163968     73095
+mkdir every directory, then tar | tar   117.9    312619008     67833
