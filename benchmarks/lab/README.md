@@ -23,6 +23,8 @@ agent and the sample record) and milestone M5 (analysis and reports).
 | `xsbench-helper` | endpoint, as root | The only root operations a run performs |
 | `test_lab.py` | anywhere | Unit tests for the parsers, the preflight verdicts and the helper's argument checks |
 | `test_helper_container.sh` | a disposable container | Exercises the helper for real |
+| `survey.py` | anywhere | Aggregate shape of a real tree (sizes, fan-out, ages, extensions, zstd ratio), never names |
+| `zero-exec`, `rusage-wrap.c` | small-host stand-in | Run the remote end inside the zero profile and record its peak RSS |
 
 ## Preflight
 
@@ -412,10 +414,56 @@ installed copy's SHA-256 with the one in this directory.
 | `writeback eager` | Saves `vm.dirty_background_*`, `dirty_expire_centisecs` and `dirty_writeback_centisecs` (once), then flushes after 64 MiB and every 0.5 s. Version 3. |
 | `writeback restore` | Puts the saved values back. |
 | `trim-scratch` | Runs `fstrim` on the scratch filesystem. The agent calls it at the start of every run: freya's QLC scratch drive fell from 3,000 MB/s to 155 MB/s within a day of write-and-delete cycles without it. |
+| `zero set MEM_MB CORE_PCT MAX_MHZ READ_MBPS WRITE_MBPS READ_IOPS WRITE_IOPS` | Makes the host stand in for a smaller one (version 4). Caps cpufreq at `MAX_MHZ`; starts one spinning task per core in `xsbench-zero/hog`, niced so that any other thread on that core gets about `CORE_PCT` of it; caps `xsbench-zero/box` at `MEM_MB` with no swap, and `zero_disk`'s I/O. A 0 leaves that limit off. |
+| `zero enter PID` | Moves one of the caller's own processes into `xsbench-zero/box/run`. |
+| `zero reset` | Replaces the run cgroup, so its counters start from zero. Refuses while processes are in it. |
+| `zero stats` | The run cgroup's memory peak (page cache included), CPU time and I/O. Needs no root. |
+| `zero clear` | Stops the spinning tasks, removes the cgroups and puts the frequency caps back. |
+| `wifi set RATE_KBIT DELAY_MS JITTER_MS LIFETIME_S` | Shapes the configured interface in both directions (ingress through an `ifb` device) to `RATE_KBIT` with `DELAY_MS` ± `JITTER_MS` and about 100 ms of queue; a timer clears it after `LIFETIME_S`. Excludes `netem set`. |
+| `wifi clear` | Removes it. |
 
 Exit status: 0 done, 1 failed, 2 usage, 3 not configured or not supported
 on this host, 4 refused. Each change is logged to syslog with the calling
 user.
+
+## A Pi Zero 2 W stand-in
+
+Until a Zero 2 W is on the bench, neo (a Pi 5, 4 GB, NVMe, wired) stands in for one
+(`research-performance.md`, PI-0). The profile used so far:
+
+```sh
+H="sudo -n /usr/local/sbin/xsbench-helper"
+$H zero set 400 29 1500 23 18 2000 600   # 400 MB, ~29% of a 1.5 GHz A76 per thread, an SD card
+$H wifi set 40000 2 1 3600               # about 38 Mbit/s each way, 4-6 ms round trip
+xs-rs -a --rsync-path='~/.local/bin/zero-exec xs-rs' -e 'ssh -c chacha20-poly1305@openssh.com' SRC/ neo:DST/
+$H zero stats; cat ~/xsbench/zero.rusage; $H zero reset
+$H wifi clear; $H zero clear
+```
+
+- **CPU.** `cpu.max` alone caps the total, not each thread: one thread still ran at the
+  full core's speed. So each core gets a spinning task at nice −4, which leaves every
+  other thread about 29% of a core, whatever the thread count. Below `xsbench-zero` the
+  cpu controller is off, so the spinning tasks and the work compete task by task. The
+  sshd session that carries the transfer is moved in too: on the Zero, its cipher runs on
+  the same slow cores. The A53 has no AES instructions, so runs force chacha20-poly1305.
+  Kernel network processing in softirq is not slowed.
+- **Calibration.** 29% is an estimate (A76 about 2.2–2.5× an A53 per clock, at 1.5 GHz
+  against 1.0). Single-thread `zstd -b1`/`-b3 -T1` on `/usr/bin/perf` (trixie arm64,
+  4,503,936 bytes) give the numbers to match on the real board; see the PI-0 notes in
+  `research-performance.md`.
+- **Memory.** neo boots with `cgroup_enable=memory` (Raspberry Pi OS leaves the memory
+  controller off; the original is `/boot/firmware/cmdline.txt.bak-xs`). The cap counts
+  page cache, as the Zero's 512 MB does; `rusage-wrap` reports the process tree's peak RSS
+  separately.
+- **Disk.** `io.max` on the NVMe at an SD card's rates (23 MB/s read, 18 MB/s write,
+  2,000/600 IOPS). The ext4 journal is written by jbd2 outside the cgroup, so metadata-heavy
+  work is throttled less than on a card.
+- **Link.** Wired, shaped: no airtime contention, retries or power save (PI-7 needs the real
+  radio).
+
+On neo, `zero_disk=/dev/nvme0n1` is in `/etc/xsbench-helper.conf`, and `zero-exec` and
+`rusage-wrap` (built with `gcc -O2 -o ~/.local/bin/rusage-wrap rusage-wrap.c`) are in
+`~/.local/bin`.
 
 ## Tests
 

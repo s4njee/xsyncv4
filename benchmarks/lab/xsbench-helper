@@ -14,6 +14,7 @@
 #   scratch=/mnt/nvme         the scratch mount point (optional)
 #   scratch_fstype=ext4       the type it must have (default ext4)
 #   scratch_source=UUID=...   what to mount there when fstab has no entry
+#   zero_disk=/dev/nvme0n1    the whole disk whose I/O `zero set` throttles
 #
 #   status                         print state as key=value lines (no root needed)
 #   drop-caches                    sync, then drop the page, dentry and inode caches
@@ -32,6 +33,24 @@
 #                                  mostly on disk when it ends; restore: put
 #                                  back the host's own settings, saved by the
 #                                  first eager call
+#   zero set MEM_MB CORE_PCT MAX_MHZ READ_MBPS WRITE_MBPS READ_IOPS WRITE_IOPS
+#                                  make this host stand in for a smaller one:
+#                                  cpufreq capped at MAX_MHZ (0 leaves it); a
+#                                  spinning task on every core, niced so each
+#                                  thread of the work gets about CORE_PCT of a
+#                                  core (100: none); a cgroup for the work capped
+#                                  at MEM_MB with no swap, and zero_disk's I/O
+#                                  capped (0 leaves that limit off)
+#   zero enter PID                 move one of the caller's processes into it
+#   zero reset                     a fresh run cgroup, so the counters start at 0
+#   zero stats                     the run cgroup's counters (no root needed)
+#   zero clear                     remove the cgroup and put cpufreq back
+#   wifi set RATE_KBIT DELAY_MS JITTER_MS LIFETIME_S
+#                                  a link like Wi-Fi on the configured interface,
+#                                  in both directions (ingress by an ifb
+#                                  device); cleared automatically after
+#                                  LIFETIME_S seconds
+#   wifi clear                     remove it
 #
 # Exit status: 0 done, 1 failed, 2 usage, 3 not configured or not supported
 # on this host, 4 refused.
@@ -40,12 +59,16 @@ umask 077
 PATH=/usr/sbin:/usr/bin:/sbin:/bin
 export PATH
 
-VERSION=3
+VERSION=4
 SELF=/usr/local/sbin/xsbench-helper
 CONF=/etc/xsbench-helper.conf
 STATE=/run/xsbench-helper
 UNIT=xsbench-netem-clear
+WIFI_UNIT=xsbench-wifi-clear
 CPUFREQ=/sys/devices/system/cpu/cpufreq
+CGROOT=/sys/fs/cgroup
+ZERO=$CGROOT/xsbench-zero
+IFB=xsifb0
 # netem's default queue of 1000 packets overflows at 1 Gb/s with 20 ms of delay.
 NETEM_LIMIT=100000
 MAX_DELAY_MS=1000
@@ -55,6 +78,7 @@ IFACE=
 SCRATCH=
 SCRATCH_FS=ext4
 SCRATCH_SOURCE=
+ZERO_DISK=
 
 die() {
   status=$1
@@ -64,7 +88,7 @@ die() {
 }
 
 usage() {
-  die 2 "usage: xsbench-helper status | drop-caches | governor performance|restore | netem set DELAY_MS LOSS_PCT LIFETIME_S | netem clear | mount-scratch | trim-scratch | writeback eager|restore"
+  die 2 "usage: xsbench-helper status | drop-caches | governor performance|restore | netem set DELAY_MS LOSS_PCT LIFETIME_S | netem clear | mount-scratch | trim-scratch | writeback eager|restore | zero set MEM_MB CORE_PCT MAX_MHZ READ_MBPS WRITE_MBPS READ_IOPS WRITE_IOPS | zero enter PID | zero reset | zero stats | zero clear | wifi set RATE_KBIT DELAY_MS JITTER_MS LIFETIME_S | wifi clear"
 }
 
 need_root() {
@@ -91,6 +115,14 @@ load_conf() {
   fs=$(conf_value scratch_fstype)
   [ -z "$fs" ] || SCRATCH_FS=$fs
   SCRATCH_SOURCE=$(conf_value scratch_source)
+  ZERO_DISK=$(conf_value zero_disk)
+  case "$ZERO_DISK" in
+    '' | /dev/[a-z]*) ;;
+    *) die 3 "zero_disk in $CONF must be a /dev path" ;;
+  esac
+  case "$ZERO_DISK" in
+    *[!A-Za-z0-9/]* | *..*) die 3 "zero_disk in $CONF must be a /dev path" ;;
+  esac
   case "$IFACE" in
     *[!A-Za-z0-9_.-]*) die 3 "interface in $CONF is not a valid name" ;;
   esac
@@ -124,37 +156,48 @@ have_systemd() {
   [ -d /run/systemd/system ] && command -v systemd-run >/dev/null 2>&1
 }
 
+# The timers that clear a qdisc: VERB is netem or wifi, each with its own unit and pid file.
+timer_unit() {
+  if [ "$1" = wifi ]; then echo "$WIFI_UNIT"; else echo "$UNIT"; fi
+}
+
 cancel_timer() {
+  verb=${1:-netem}
+  unit=$(timer_unit "$verb")
   if have_systemd; then
-    systemctl stop "$UNIT.timer" >/dev/null 2>&1 || true
-    systemctl reset-failed "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+    systemctl stop "$unit.timer" >/dev/null 2>&1 || true
+    systemctl reset-failed "$unit.timer" "$unit.service" >/dev/null 2>&1 || true
   fi
-  if [ -s "$STATE/netem.timer" ]; then
-    pid=$(cat "$STATE/netem.timer")
+  if [ -s "$STATE/$verb.timer" ]; then
+    pid=$(cat "$STATE/$verb.timer")
     case "$pid" in
       '' | *[!0-9]*) ;;
       *) [ "$pid" = "$$" ] || kill "$pid" 2>/dev/null || true ;;
     esac
   fi
-  rm -f "$STATE/netem.timer"
+  rm -f "$STATE/$verb.timer"
 }
 
 arm_timer() {
-  cancel_timer
+  verb=${2:-netem}
+  cancel_timer "$verb"
+  unit=$(timer_unit "$verb")
   if have_systemd; then
-    systemd-run --quiet --collect --unit="$UNIT" --on-active="${1}s" "$SELF" netem clear >/dev/null ||
+    systemd-run --quiet --collect --unit="$unit" --on-active="${1}s" "$SELF" "$verb" clear >/dev/null ||
       return 1
   else
-    setsid sh -c "sleep $1; exec $SELF netem clear" >/dev/null 2>&1 </dev/null &
-    echo $! >"$STATE/netem.timer"
+    setsid sh -c "sleep $1; exec $SELF $verb clear" >/dev/null 2>&1 </dev/null &
+    echo $! >"$STATE/$verb.timer"
   fi
 }
 
 timer_armed() {
-  if have_systemd && systemctl is-active --quiet "$UNIT.timer" 2>/dev/null; then
+  verb=${1:-netem}
+  unit=$(timer_unit "$verb")
+  if have_systemd && systemctl is-active --quiet "$unit.timer" 2>/dev/null; then
     return 0
   fi
-  [ -s "$STATE/netem.timer" ] && kill -0 "$(cat "$STATE/netem.timer")" 2>/dev/null
+  [ -s "$STATE/$verb.timer" ] && kill -0 "$(cat "$STATE/$verb.timer")" 2>/dev/null
 }
 
 governors() {
@@ -185,7 +228,11 @@ do_status() {
     echo qdisc=
     echo netem=off
   fi
-  if timer_armed; then echo netem_timer=on; else echo netem_timer=off; fi
+  if timer_armed netem; then echo netem_timer=on; else echo netem_timer=off; fi
+  if [ -e "$STATE/wifi" ]; then echo "wifi=$(cat "$STATE/wifi")"; else echo wifi=off; fi
+  if timer_armed wifi; then echo wifi_timer=on; else echo wifi_timer=off; fi
+  if [ -d "$ZERO" ]; then echo zero=on; else echo zero=off; fi
+  if ls "$STATE"/maxfreq/policy* >/dev/null 2>&1; then echo maxfreq_saved=yes; else echo maxfreq_saved=no; fi
   echo "governor=$(governors)"
   if ls "$STATE"/governor/policy* >/dev/null 2>&1; then
     echo governor_saved=yes
@@ -290,6 +337,7 @@ do_netem_set() {
   need_root
   load_conf
   need_iface
+  [ ! -e "$STATE/wifi" ] || die 4 "the wifi link is set on $IFACE; clear it first"
   current=$(root_qdisc)
   case "$current" in
     '' | netem\ * | *\ 0:) ;;
@@ -312,6 +360,7 @@ do_netem_clear() {
   need_root
   load_conf
   need_iface
+  [ ! -e "$STATE/wifi" ] || die 4 "the netem qdisc on $IFACE is the wifi link; use wifi clear"
   case "$(root_qdisc)" in
     netem\ *) tc qdisc del dev "$IFACE" root || die 1 "tc could not remove netem from $IFACE" ;;
   esac
@@ -395,10 +444,260 @@ do_writeback_restore() {
   echo writeback=default
 }
 
+# A whole number from 0 up to MAX, or a usage error.
+number() {
+  case "$1" in '' | *[!0-9]* | ??????????*) usage ;; esac
+  [ "$1" -le "$2" ] || usage
+}
+
+# MAJ:MIN of zero_disk, a whole disk (io.max takes no partitions).
+zero_device() {
+  [ -n "$ZERO_DISK" ] || return 1
+  [ -b "$ZERO_DISK" ] || die 3 "zero_disk $ZERO_DISK is not a block device"
+  name=${ZERO_DISK##*/}
+  [ -e "/sys/block/$name" ] || die 3 "zero_disk $ZERO_DISK is not a whole disk"
+  cat "/sys/block/$name/dev"
+}
+
+# The profile's cgroups. xsbench-zero is one CPU scheduling group; its children are not
+# (no +cpu below it), so the hogs and the work compete task by task, by nice value:
+#   xsbench-zero/hog       one spinning task per core, at the nice that leaves CORE_PCT
+#   xsbench-zero/box       the memory and I/O caps
+#   xsbench-zero/box/run   the measured processes; reset between runs for fresh counters
+HOG=$ZERO/hog
+BOX=$ZERO/box
+RUN=$BOX/run
+
+zero_procs() {
+  cat "$RUN/cgroup.procs" 2>/dev/null || true
+}
+
+# The nice whose weight against a nice-0 task leaves that task closest to PCT of a core.
+hog_nice() {
+  echo "-20 88761 -19 71755 -18 56483 -17 46273 -16 36291 -15 29154 -14 23254 -13 18705
+    -12 14949 -11 11916 -10 9548 -9 7620 -8 6100 -7 4904 -6 3906 -5 3121 -4 2501 -3 1991
+    -2 1586 -1 1277 0 1024 1 820 2 655 3 526 4 423 5 335 6 272 7 215 8 172 9 137 10 110
+    11 87 12 70 13 56 14 45 15 36 16 29 17 23 18 18 19 15" | tr -s ' \n' '\n\n' | paste - - | awk -v pct="$1" '
+      { share = 100 * 1024 / (1024 + $2); d = share - pct; if (d < 0) d = -d
+        if (best == "" || d < bestd) { best = $1; bestd = d } } END { print best }'
+}
+
+stop_hogs() {
+  [ -d "$HOG" ] || return 0
+  echo 1 >"$HOG/cgroup.kill" 2>/dev/null || true
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -n "$(cat "$HOG/cgroup.procs" 2>/dev/null)" ] || break
+    sleep 0.1
+  done
+  rmdir "$HOG" 2>/dev/null || die 1 "cannot remove $HOG"
+}
+
+do_zero_set() {
+  mem=$1 pct=$2 mhz=$3 rmb=$4 wmb=$5 riops=$6 wiops=$7
+  number "$mem" 65536
+  number "$pct" 100
+  number "$mhz" 20000
+  for limit in "$rmb" "$wmb" "$riops" "$wiops"; do number "$limit" 1000000; done
+  [ "$mem" -ge 32 ] || die 2 "MEM_MB must be at least 32"
+  [ "$pct" -ge 5 ] || die 2 "CORE_PCT must be 5 to 100"
+  need_root
+  load_conf
+  grep -qw memory "$CGROOT/cgroup.controllers" ||
+    die 3 "the memory cgroup is off; boot with cgroup_enable=memory"
+  [ -z "$(zero_procs)" ] || die 4 "processes are still in $RUN"
+  echo "+cpu +memory +io" >"$CGROOT/cgroup.subtree_control" || die 1 "cannot enable cpu, memory and io cgroups"
+  mkdir -p -m 0755 "$ZERO"
+  echo "+memory +io" >"$ZERO/cgroup.subtree_control" || die 1 "cannot enable controllers in $ZERO"
+  echo max >"$ZERO/cpu.max"
+  mkdir -p -m 0755 "$BOX"
+  echo "+memory +io" >"$BOX/cgroup.subtree_control" || die 1 "cannot enable controllers in $BOX"
+  echo $((mem * 1048576)) >"$BOX/memory.max"
+  echo 0 >"$BOX/memory.swap.max" 2>/dev/null || true
+  io=
+  if device=$(zero_device); then
+    io="$device"
+    for pair in "rbps $((rmb * 1000000))" "wbps $((wmb * 1000000))" "riops $riops" "wiops $wiops"; do
+      key=${pair% *} value=${pair#* }
+      [ "$value" -ne 0 ] || value=max
+      io="$io $key=$value"
+    done
+    echo "$io" >"$BOX/io.max" || die 1 "cannot set io.max ($io)"
+  elif [ $((rmb + wmb + riops + wiops)) -ne 0 ]; then
+    die 3 "no zero_disk is set in $CONF, so I/O cannot be limited"
+  fi
+  if [ "$mhz" -ne 0 ]; then
+    mkdir -p "$STATE/maxfreq"
+    for policy in "$CPUFREQ"/policy*; do
+      [ -w "$policy/scaling_max_freq" ] || continue
+      name=${policy##*/}
+      [ -e "$STATE/maxfreq/$name" ] || cat "$policy/scaling_max_freq" >"$STATE/maxfreq/$name"
+      echo $((mhz * 1000)) >"$policy/scaling_max_freq" || die 1 "cannot cap the frequency of $name"
+    done
+  fi
+  stop_hogs
+  nice=none
+  if [ "$pct" -lt 100 ]; then
+    nice=$(hog_nice "$pct")
+    mkdir -m 0755 "$HOG"
+    for cpu in $(seq 0 $(($(nproc --all) - 1))); do
+      # The hog enters its cgroup before it starts spinning, so nothing escapes the kill.
+      setsid sh -c "echo \$\$ >$HOG/cgroup.procs && exec nice -n $nice taskset -c $cpu sh -c 'while :; do :; done'" \
+        </dev/null >/dev/null 2>&1 &
+    done
+  fi
+  [ -d "$RUN" ] || mkdir -m 0755 "$RUN"
+  echo 1 >"$RUN/memory.oom.group"
+  audit "zero set $mem $pct $mhz $rmb $wmb $riops $wiops"
+  echo "zero=on memory_max=$(cat "$BOX/memory.max") core_pct=$pct hog_nice=$nice io_max=$(echo "${io:-none}" | tr ' ' ,) max_khz=$(cat "$CPUFREQ/policy0/scaling_max_freq" 2>/dev/null)"
+}
+
+do_zero_enter() {
+  pid=$1
+  number "$pid" 99999999
+  need_root
+  [ -d "$RUN" ] || die 3 "the zero profile is not set"
+  [ -d "/proc/$pid" ] || die 1 "no process $pid"
+  uid=$(awk '/^Uid:/ { print $2 }' "/proc/$pid/status")
+  # Only the caller's own processes: sudo names the caller.
+  [ -n "${SUDO_UID:-}" ] && [ "$uid" = "$SUDO_UID" ] || die 4 "process $pid does not belong to the caller"
+  echo "$pid" >"$RUN/cgroup.procs" || die 1 "cannot move $pid into $RUN"
+  echo "entered=$pid"
+}
+
+do_zero_reset() {
+  need_root
+  [ -d "$BOX" ] || die 3 "the zero profile is not set"
+  [ -z "$(zero_procs)" ] || die 4 "processes are still in $RUN"
+  [ ! -d "$RUN" ] || rmdir "$RUN" || die 1 "cannot remove $RUN"
+  mkdir -m 0755 "$RUN"
+  echo 1 >"$RUN/memory.oom.group"
+  echo reset=yes
+}
+
+# One line per counter; times in microseconds, sizes in bytes.
+do_zero_stats() {
+  [ -d "$RUN" ] || die 3 "the zero profile is not set"
+  echo "procs=$(zero_procs | wc -l)"
+  echo "hogs=$(cat "$HOG/cgroup.procs" 2>/dev/null | wc -l)"
+  echo "memory_peak=$(cat "$RUN/memory.peak" 2>/dev/null)"
+  echo "memory_max=$(cat "$BOX/memory.max")"
+  sed -n 's/^\(oom\|oom_kill\|max\|high\) \(.*\)/memory_events_\1=\2/p' "$RUN/memory.events"
+  sed -n 's/^\(anon\|file\|kernel\|sock\) \(.*\)/memory_now_\1=\2/p' "$RUN/memory.stat"
+  sed -n 's/^\(usage_usec\|user_usec\|system_usec\) \(.*\)/cpu_\1=\2/p' "$RUN/cpu.stat"
+  tr ' ' '\n' <"$RUN/io.stat" 2>/dev/null | sed -n 's/^\(rbytes\|wbytes\|rios\|wios\)=/io_\1=/p'
+}
+
+do_zero_clear() {
+  need_root
+  if [ -d "$ZERO" ]; then
+    [ -z "$(zero_procs)" ] || die 4 "processes are still in $RUN"
+    stop_hogs
+    for dir in "$RUN" "$BOX" "$ZERO"; do
+      [ ! -d "$dir" ] || rmdir "$dir" || die 1 "cannot remove $dir"
+    done
+  fi
+  for saved in "$STATE"/maxfreq/policy*; do
+    [ -e "$saved" ] || continue
+    name=${saved##*/}
+    value=$(cat "$saved")
+    case "$value" in '' | *[!0-9]*) die 1 "saved max frequency of $name is not a number" ;; esac
+    echo "$value" >"$CPUFREQ/$name/scaling_max_freq" || die 1 "cannot restore the frequency of $name"
+    rm -f "$saved"
+  done
+  audit "zero clear"
+  echo zero=off
+}
+
+do_wifi_set() {
+  rate=$1 delay=$2 jitter=$3 lifetime=$4
+  number "$rate" 10000000
+  number "$delay" "$MAX_DELAY_MS"
+  number "$jitter" "$MAX_DELAY_MS"
+  number "$lifetime" "$MAX_LIFETIME_S"
+  [ "$rate" -ge 100 ] || die 2 "RATE_KBIT must be at least 100"
+  [ "$lifetime" -ge 1 ] || die 2 "lifetime must be 1 to $MAX_LIFETIME_S seconds"
+  [ "$jitter" -le "$delay" ] || die 2 "jitter cannot exceed the delay"
+  need_root
+  load_conf
+  need_iface
+  timer_armed netem && die 4 "a netem timer is armed on $IFACE; clear netem first"
+  current=$(root_qdisc)
+  case "$current" in
+    '' | *\ 0:) ;;
+    netem\ *) [ -e "$STATE/wifi" ] || die 4 "$IFACE has a netem qdisc from netem set; clear it first" ;;
+    *) die 4 "$IFACE has a configured root qdisc (${current}); refusing to replace it" ;;
+  esac
+  mkdir -p "$STATE"
+  arm_timer "$lifetime" wifi || die 1 "cannot arm the timer that clears the wifi link"
+  echo "$rate/$delay/$jitter" >"$STATE/wifi"
+  # About 100 ms of full-size packets at the rate (kbit/s * 0.1 s / 8 / 1500 B), plus 100.
+  limit=$((rate / 120 + 100))
+  shape="delay ${delay}ms ${jitter}ms rate ${rate}kbit limit $limit"
+  # shellcheck disable=SC2086
+  if ! tc qdisc replace dev "$IFACE" root netem $shape ||
+    ! { ip link show "$IFB" >/dev/null 2>&1 || { modprobe ifb numifbs=0 && ip link add "$IFB" type ifb; }; } ||
+    ! ip link set "$IFB" up ||
+    ! tc qdisc replace dev "$IFB" root netem $shape ||
+    ! tc qdisc replace dev "$IFACE" handle ffff: ingress ||
+    ! tc filter replace dev "$IFACE" parent ffff: protocol all prio 1 matchall action mirred egress redirect dev "$IFB"; then
+    do_wifi_clear >/dev/null 2>&1 || true
+    die 1 "tc could not shape $IFACE"
+  fi
+  audit "wifi set $rate $delay $jitter $lifetime on $IFACE"
+  echo "wifi=on interface=$IFACE rate_kbit=$rate delay_ms=$delay jitter_ms=$jitter limit=$limit lifetime_s=$lifetime"
+}
+
+do_wifi_clear() {
+  need_root
+  load_conf
+  need_iface
+  if [ -e "$STATE/wifi" ]; then
+    case "$(root_qdisc)" in
+      netem\ *) tc qdisc del dev "$IFACE" root || die 1 "tc could not remove netem from $IFACE" ;;
+    esac
+  fi
+  tc qdisc del dev "$IFACE" ingress 2>/dev/null || true
+  ! ip link show "$IFB" >/dev/null 2>&1 || ip link del "$IFB" || die 1 "cannot remove $IFB"
+  rm -f "$STATE/wifi"
+  audit "wifi clear on $IFACE"
+  echo "wifi=off interface=$IFACE"
+  cancel_timer wifi
+}
+
 case "${1:-}" in
   status)
     [ $# -eq 1 ] || usage
     do_status
+    ;;
+  zero)
+    case "${2:-}" in
+      set)
+        [ $# -eq 9 ] || usage
+        do_zero_set "$3" "$4" "$5" "$6" "$7" "$8" "$9"
+        ;;
+      enter)
+        [ $# -eq 3 ] || usage
+        do_zero_enter "$3"
+        ;;
+      reset | stats | clear)
+        [ $# -eq 2 ] || usage
+        "do_zero_$2"
+        ;;
+      *) usage ;;
+    esac
+    ;;
+  wifi)
+    case "${2:-}" in
+      set)
+        [ $# -eq 6 ] || usage
+        do_wifi_set "$3" "$4" "$5" "$6"
+        ;;
+      clear)
+        [ $# -eq 2 ] || usage
+        do_wifi_clear
+        ;;
+      *) usage ;;
+    esac
     ;;
   drop-caches)
     [ $# -eq 1 ] || usage
