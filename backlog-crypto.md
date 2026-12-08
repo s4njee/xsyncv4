@@ -501,6 +501,103 @@ Check these about twice a year, and adjust the docs:
 - **Why.** docs/crypto.md §8: never clear text by default. An environment variable left set in a shell profile turns every later transfer into plain text without anyone noticing.
 - **Size.** S.
 
+## 9. Benchmarking post-quantum against classical cryptography
+
+Post-quantum cryptography changes the handshake, not the bulk cipher. After the key exchange, ssh, TLS and `--direct` encrypt the data with the same AES-GCM or ChaCha20 as before. So the expected cost is in three places:
+
+- connection setup;
+- handshake bytes;
+- per-file key wrapping for data at rest.
+
+There should be nothing in throughput. These items check that claim on every host and make it a number.
+
+All of them use the lab's paired-block design (experiments.md §5): both arms in every block, in random order, with an A/A run first for the noise floor. Each one also has a cell on orion (Pi 4, no crypto extensions), where any cost will show first.
+
+**Hypothesis.** A post-quantum hybrid adds under 5 ms to a connection on the slowest host, and costs nothing measurable in wall time or CPU per GB for a transfer.
+
+### K40. Primitive speed on every host
+
+- **What.**
+  - Time key generation, encapsulation and decapsulation for X25519, ML-KEM-768 and the X25519MLKEM768 hybrid. Use `openssl speed -kem-algorithms`, available in OpenSSL 3.5 and later, which is on freya, neo and orion.
+  - Time signing and verifying for Ed25519, ML-DSA-44, ML-DSA-65 and SLH-DSA-128s (`openssl speed -signature-algorithms`).
+  - Repeat with `aws-lc-rs` in a small Rust benchmark, since that is the library K8 points to.
+  - Record operations per second and the bytes of each key, ciphertext and signature.
+- **Why.** Every later item is these numbers multiplied by how often each operation happens. The A72 and A53 numbers decide whether any of it matters.
+- **Size.** S.
+
+### K41. ssh connection setup: post-quantum against classical
+
+- **What.**
+  - Time `ssh HOST true` and a `tiny-one` xs-rs transfer from E3e with `-o KexAlgorithms=` set to each of:
+    - `mlkem768x25519-sha256`;
+    - `sntrup761x25519-sha512`;
+    - `curve25519-sha256`.
+  - Run each with and without `ControlMaster`.
+  - Measure on freya→neo, freya→orion, the Mac→mars, and one high-RTT path, such as the Wi-Fi link or a delayed link from `delayssh.py`.
+  - Record:
+    - wall time to the first byte;
+    - client and server CPU per connection;
+    - handshake bytes, from `ssh -v`'s `Transferred:` line.
+- **Why.**
+  - Each connection pays the handshake once. That matters for L3 (startup and tiny transfers), for `--watch` children and remote lookups that open many connections, and for the app's short jobs.
+  - Reconnects pay it again (NET-2).
+- **Size.** S.
+
+### K42. Throughput unchanged
+
+- **What.** Run a new lab experiment alongside E3f (the next free id is E3j):
+  - **Arms:** ssh with its default post-quantum key exchange, and ssh forced to `curve25519-sha256`. The cipher is the same in both.
+  - **Corpora:** `mixed-bimodal` and a large-file corpus, in both directions.
+  - **Hosts:** freya↔neo and freya↔orion.
+  - **Metrics:** wall time, CPU and sshd CPU per GB.
+
+  The expected verdict is "equivalent" at the 3% margin.
+- **Why.** "Post-quantum is slower" is the first objection anyone raises. A lab verdict answers it with data. It also guards against a regression, such as an OpenSSH build that rekeys more often with a hybrid exchange.
+- **Size.** S.
+
+### K43. TLS and QUIC handshakes (iroh, after K12)
+
+- **What.** Compare iroh connections that negotiate X25519 with ones that negotiate X25519MLKEM768:
+  - time to connect, on the direct path and through n0's relay;
+  - time to the first data byte;
+  - the number of UDP packets in the handshake.
+
+  The hybrid key share is 1,216 bytes, which pushes the ClientHello over one QUIC Initial packet. Count the packets, and check that it costs no extra round trip.
+- **Why.** QUIC's handshake is where a larger key share is most likely to cost a round trip. Connection migration on a phone re-handshakes, and the media source (`mc.md`) opens many short connections.
+- **Size.** S once K12 lands.
+
+### K44. Hybrid identities and signatures
+
+- **What.**
+  - Time ssh login with an `ssh-mldsa44-ed25519` host key and user key against `ssh-ed25519`, between hosts that both have OpenSSH 10.6 or later (K31).
+  - Record the growth of `known_hosts` and `authorized_keys`.
+  - For releases (K20), time the verification in `--install` for Ed25519, ML-DSA-65 and SLH-DSA-128s, and record the signature file's size.
+- **Why.** Signatures are larger and, for SLH-DSA, slower to make. The question is whether anyone would notice at login or at install, before choosing them.
+- **Size.** S.
+
+### K45. Key wrapping per file for data at rest
+
+- **What.**
+  - Before F7's format is fixed, measure an encrypted copy of the 400k-file W6 sample and of `mixed-bimodal`, with the content key wrapped in three ways:
+    - per file with X25519;
+    - per file with hybrid ML-KEM-768 + X25519;
+    - once per run, with per-file keys derived from the run key.
+  - Record wall time, CPU, and bytes added per file. The bytes are about 1.1 KB per recipient per file for the hybrid, against 32 bytes for X25519.
+- **Why.**
+  - For small files the per-file header can be larger than the file.
+  - 400k encapsulations is real CPU on a Pi.
+  - This measurement decides K15 and K16's design, not just their speed.
+- **Size.** M, with a prototype of K15.
+
+### K46. Report it, and keep it measured
+
+- **What.**
+  - Put K40–K45's results in docs/crypto.md §7 beside the sizes table, as cost per operation and cost per transfer for each host.
+  - Add the K41 and K42 cells to the lab's continuous sentinel set, so a change in OpenSSH, rustls or aws-lc that slows the hybrid shows up as a regression.
+  - Record the negotiated key exchange in every lab sample (K3), so results are never compared across exchanges by accident.
+- **Why.** These numbers are what turn "post-quantum by default" from an opinion into a decision. They stay true only while they're re-measured.
+- **Size.** S.
+
 ## Suggested order
 
 1. **Now, small, and visible:**
@@ -529,3 +626,9 @@ Check these about twice a year, and adjust the docs:
    - K6 with F5.
 5. **Releases:** K20, signatures, then K23 provenance and K24 self-update.
 6. **Ongoing:** K30, the inventory; K31, hybrid keys as the distributions ship them; K33, the watch list.
+7. **Benchmarking post-quantum against classical:**
+   - K40, K41 and K42 now, since they need nothing new and answer the cost question for ssh;
+   - K43 after K12;
+   - K44 with K31 and K20;
+   - K45 before F7's format is fixed;
+   - K46 throughout.
