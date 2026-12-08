@@ -25,6 +25,7 @@ Rust is the only implementation under development, so everything here is about `
   - §12. Epics PI-0 to PI-9
   - §13. Order of work
   - §14. PI-0 on a stand-in: first ceilings and baselines
+  - §15. PI-2, first step: S1, R1 and R2
 
 # Part I: Memory on the LAN
 
@@ -186,6 +187,8 @@ Estimates are for csearchv3 (1.82M entries). The measurement for each is the sen
 
 **Saves about 190 B per entry: ~350 MB.** No protocol change.
 
+**Done (ebee591e).** The sender keeps only `path` and encodes it into both wire fields. The sender's peak on csearchv3 did not move, because the walk-ahead sets it (§15).
+
 ### S2. Keep a compact record after encoding (sender, medium change)
 
 Once the DIR frame is built, `SentDir` needs only what NEED and the read tasks use. Store a `SentEntry` instead of `SourceEntry`:
@@ -221,6 +224,8 @@ The backpressure then flows through TCP to the sender's outbox, and from there (
 
 There is one caveat. The reader also carries DATA, so a reader blocked on listings must not starve the writes the generator is waiting on. DATA only follows NEEDs, which follow generation, so the generator always makes progress. Even so, the limit should apply only to DIR frames, never block a DATA frame, and be tested with `-j1`.
 
+**Done (5c52dc38, then ae2cca2c), with a change.** The limit is 32k entries. Holding the reader also holds the DATA behind it, and so every directory waiting for that data. As first built, R1 raised a Pi copy's peak instead of lowering it. The reader now waits only while no directory is waiting for files (§15).
+
 ### R2. Free a `RecvDir` when it is finished (receiver, medium change)
 
 A directory is finished when both hold:
@@ -241,6 +246,8 @@ Child generation (`dir.rs`, the `parent_plus1 != 0` branch) reads these from the
 The parent's generator can save that row per child directory in a small map until the child's DIR is generated. That removes the remaining reason to keep the whole parent, and with it every file row.
 
 **~750 MB down to a window.**
+
+**Done (44836a4b).** It was built as above, with two simplifications. A `RecvDir` is stored only if it needs files, and it is dropped when its last file arrives or fails. Each child's row is saved in `DirTable::children`, so no child counter is needed. The window turned out to be wider than hoped: a directory waits from its generate to its last file, and on a slow link that is most of the tree (§15).
 
 ### R3. Apply directory finals as subtrees finish (receiver, medium change)
 
@@ -271,10 +278,10 @@ A1 and A2 only pay off once S1 to R3 have removed tree-sized retention. Do them 
 
 ## 8. Suggested order
 
-1. **S1.** A tiny, safe change, ~30% off the sender.
-2. **R2 and R1.** The receiver's whole-tree retention: 1.4–1.5 GB measured on the Mac, growing with the tree.
-3. **S2 and S3.** The sender's walk window.
-4. **R3.**
+1. ~~**S1.**~~ Done; see §15.
+2. ~~**R2 and R1.**~~ Done: the receiver on the Mac went from 1.4–1.5 GB to 290–333 MiB on csearchv3 (§15).
+3. **S3, then S2.** The sender's walk window. It now bounds the receiver too: what the receiver still holds while copying is the directories the sender listed ahead of their data.
+4. **R3.** About 200 MiB of what remains on csearchv3 is one `FinalDir` for each of its 472k directories.
 5. **A1.**
 6. **A2**, measured on both hosts.
 
@@ -430,6 +437,8 @@ Work:
 
 **Done when:** W6 (backup dataset size) and W7 complete on the Pi with peak RSS under 64 MiB. Peak RSS also stays flat between a 100k-entry and a 1M-entry synthetic tree.
 
+**Status (2026-12-08):** S1, R1 and R2 are in (§15). The small corpus now peaks at 48 MiB and a 400k-file no-op at 13 MiB. A 400k-file copy still peaks at about 160 MiB, so S3 comes next, then R3.
+
 ### PI-3 · Spend freya's CPU to save Wi-Fi bytes
 
 **Goal:** when the link is the ceiling, send fewer bytes, without adding Pi CPU per source byte.
@@ -534,7 +543,7 @@ Work:
 ## 13. Order of work
 
 1. **PI-0 and PI-1.** Without ceilings and corpora, no result can be judged.
-2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. Part I's S1, R1 and R2 come first.
+2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. S1, R1 and R2 are done (§15). S3 and R3 are next.
 3. **PI-3.** The biggest lever on a slow link, and its CPU is spent on freya.
 4. **PI-5, then PI-4.** The first breakdown (§14) puts the per-file path first: the card binds small files and the receiver's directory order wastes a third of it, while large files already reach 95% of the link.
 5. **PI-7 and PI-6.**
@@ -679,3 +688,83 @@ noise. One thing is consistent there and not explained: freya's system CPU is 1�
 higher with the new order. The new order is the default on every platform. The rest of
 the gap to tar (52k against 46k IOs, and 99 s against 87 s) is the next per-file item for
 PI-5.
+
+## 15. PI-2, first step: S1, R1 and R2
+
+Measured 2026-12-08. Raw records and the scripts that drew them are in
+[`benchmarks/results/zero/PI-2/`](benchmarks/results/zero/PI-2/).
+
+### What changed
+
+- **S1 (ebee591e).** A sender entry holds its source path once, not three times.
+- **R2 (44836a4b).** A parent's generator saves a small row for each subdirectory, so
+  nothing else needs the parent. A bitset records which directories have been generated.
+  A `RecvDir` is kept only while files it needs are still to come.
+- **R1 (5c52dc38, then ae2cca2c).** After a DIR frame, the reader waits while more than
+  32k listed entries wait to be compared, but only if no directory is waiting for files.
+- **A hang, and its test (ab487a04).** As first written, R2 still asked the table, not the
+  bitset, whether a child's parent had been generated. A child whose parent was already
+  released then waited for it forever: 3 hangs in 3,200 runs of the devices test, and 99
+  in 100 on a tree of short chains. The new test in `workers.rs` copies that tree five
+  times, and fails within 30 s if the hang returns.
+
+Tests, clippy and difftest are unchanged: the same 43 difftest cases fail as before, all
+for reasons that predate this work.
+
+### The receiver's peak RSS
+
+| | Before (7db41ced) | After (ae2cca2c) |
+|---|---|---|
+| Stand-in, small corpus over the shaped link | 61.5–69.6 MiB (4 runs) | **47.7, 48.5** |
+| Stand-in, 400k-file copy, card limits off | 181–197, median 183 (3) | 150–212, median 160 (6) |
+| Stand-in, 400k-file no-op | 158 (1) | **13.0** |
+| freya, local 400k-file copy (-j4) | 182–197 (4) | 109, 129 |
+| freya, local 400k-file no-op (-j4) | 137–154 (4) | 5, 8 |
+| Mac, csearchv3 initial copy (-az -j4) | 1,396, 1,497 | **290, 333** |
+| Mac, csearchv3 no-op | 1,180–1,393 (4) | 189–248 (7) |
+
+The 400k-file tree is synthetic: 4,000 directories of 100 files of about 100 B. On the
+stand-in, "RSS" is the largest process in the receiving tree. On the Mac it is sampled
+`ps` RSS every second.
+
+Speed is unchanged. On the stand-in the small corpus settled in 90.8 and 95.0 s, against
+80.7–96.8 s before. On the Mac, copies took about 132 and 135 s against 130 and 143 s.
+csearchv3 no-ops took 26.4–27.9 s against 25.2–26.4 s, but nine more no-ops with the R1
+window at 32k, 128k and unbounded spread over 19.8–29.7 s whatever the window. A 2 s
+difference is inside that noise.
+
+The sender changed less. On the Mac runs, freya's peak was 337–374 MiB against 348–358 for
+the copy, and 128–218 against 132–257 for the no-op (one no-op reached 664). S1 removed
+two path copies per entry. The sender's peak is still set by how far its walk runs ahead
+(S3), as §5 found.
+
+### R1 held the reader too often at first
+
+As first built, R1 held the reader whenever 32k listed entries waited. On the stand-in's
+400k-file copies that raised the peak (in MiB, 400k-file copies on the stand-in):
+
+| R1 | copy, median (runs) | no-op (runs) |
+|---|---|---|
+| none | 160 (9) | 90–104 (4) |
+| hold whenever 32k entries wait | 213 (9) | 13.0–13.5 (6) |
+| hold only while no files are owed (kept) | 160 (6) | 13.0 (1) |
+
+The reader carries DATA as well as listings. Holding it holds the data that the generated
+directories are waiting for, and each such directory's state (its entries, the destination's
+stat of each, its need set and an open handle) outweighs its parsed listing. With nothing owed, as in a no-op or an update of a few files, the
+backlog is all comparing. Workers clear that without reading on, so holding the reader
+then is both safe and worth it. When files are owed, R1 now lets the reader run.
+
+### What still grows
+
+- **Directories listed ahead of their data.** A directory's state lives from its
+  generate until its last file arrives. When the link or the card is slower than
+  comparing, that span covers most of the tree: about 400 B per file, 150 MiB at 400k
+  files on the stand-in. The receiver cannot bound this alone. Holding the reader to
+  bound it would hold the very data that frees it. The sender can: S3's window, counted
+  as entries listed whose files are not yet sent, bounds the sender and receiver together.
+- **Directory finals.** Every directory keeps a `FinalDir` until the end (R3). On csearchv3,
+  with 472k directories, that is most of the 190–250 MiB left on the no-op.
+
+Against PI-2's 64 MiB: the small corpus (48 MiB) and any no-op of a tree with few
+directories now fit. Copies of large trees do not. S3 comes next, then R3.

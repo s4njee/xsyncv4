@@ -1,0 +1,9 @@
+No-op of wide400k into the finished copy on neo, caches dropped before each run, cpu
+condition (zero set 400 29 1500 0 0 0 0). rusage-wrap of the receiving tree.
+(An earlier attempt without drop-caches was OOM-killed: page cache and slab from the
+previous runs were still charged to the 400 MB cgroup.)
+
+noop-400k nor1 rc=0 wall=6322ms maxrss_kib=92144 user_s=1.132 sys_s=3.600 status=0
+noop-400k mem  rc=0 wall=6089ms maxrss_kib=13872 user_s=0.876 sys_s=3.599 status=0
+noop-400k nor1 rc=0 wall=7584ms maxrss_kib=106544 user_s=0.931 sys_s=4.047 status=0
+noop-400k mem  rc=0 wall=6768ms maxrss_kib=13360 user_s=0.650 sys_s=4.253 status=0
