@@ -388,7 +388,9 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     local_output: Option<&mut Output>,
     data_in: Vec<DataIn>,
 ) -> io::Result<i32> {
-    let data_in = if features & (feature::DATA_STREAMS | feature::DIRECT_TCP) != 0 { data_in } else { Vec::new() };
+    // DIRECT_RELAY: this server connected to the sender itself, in a copy between two hosts.
+    let data_in =
+        if features & (feature::DATA_STREAMS | feature::DIRECT_TCP | feature::DIRECT_RELAY) != 0 { data_in } else { Vec::new() };
     crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
@@ -732,6 +734,24 @@ fn receive<R: Read, W: Write + Send + 'static>(
         if let Err(text) = stored {
             r.notice(format!("dest-index: {text}"));
         }
+    }
+    if opts.am_server && features & feature::TOTALS != 0 {
+        // A client between two hosts (F11) sees neither end's files: these are its --stats.
+        let stats = &crate::progress::STATS;
+        let mut totals = Encoder::new();
+        for counter in [
+            &stats.files_seen,
+            &stats.dirs_seen,
+            &stats.links_seen,
+            &stats.specials_seen,
+            &stats.bytes_seen,
+            &stats.done_files,
+            &stats.done_bytes,
+            &stats.matched_bytes,
+        ] {
+            totals.var(counter.load(Ordering::Relaxed));
+        }
+        output.send(frame_type::TOTALS, &totals.bytes)?;
     }
     let mut done = Encoder::new();
     done.var(code as u64);

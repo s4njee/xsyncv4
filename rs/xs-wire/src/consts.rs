@@ -69,6 +69,14 @@ pub mod frame_type {
     /// xs-rs only (`feature::DIRECT_TCP`): the client's verdict, one byte: 1 when every
     /// connection proved the key, 0 when the data stays on ssh.
     pub const DIRECT_DONE: u8 = 68;
+    /// xs-rs only (`feature::DIRECT_RELAY`): a copy between two hosts (F11). The client
+    /// passes the sending server's DIRECT_OFFER to the receiving server, then the number of
+    /// connections; the receiving server connects and answers with DIRECT_DONE.
+    pub const DIRECT_CONNECT: u8 = 69;
+    /// xs-rs only (`feature::TOTALS`): the receiving server's counts for `--stats`, just
+    /// before its DONE, for a client that is neither end (F11): entries seen (regular,
+    /// directories, links, specials), their bytes, files and bytes written, bytes matched.
+    pub const TOTALS: u8 = 70;
 }
 
 /// Directory frame flags (`DF_*`).
@@ -173,6 +181,13 @@ pub mod feature {
     /// AES-256-GCM under a key agreed inside ssh (`--direct`, direct.rs). Offered by a client
     /// that asks for it and by a server that sshd started, so it knows where it was reached.
     pub const DIRECT_TCP: u64 = 1 << 49;
+    /// xs-rs only: in a copy between two hosts (F11), the receiving server can connect to
+    /// the sending server's direct offer itself (DIRECT_CONNECT), so the file data does not
+    /// pass through the client.
+    pub const DIRECT_RELAY: u64 = 1 << 50;
+    /// xs-rs only: the receiving server sends its counts in a TOTALS frame before DONE, for a
+    /// client copying between two hosts (F11), which sees neither end's files.
+    pub const TOTALS: u64 = 1 << 51;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

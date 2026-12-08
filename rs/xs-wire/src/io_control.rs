@@ -365,6 +365,11 @@ impl<R> ActivityReader<R> {
     pub fn new(inner: R, control: Arc<IoControl>) -> Self {
         Self { inner, control }
     }
+
+    /// The reader underneath, to see what it has buffered.
+    pub fn get_ref(&self) -> &R {
+        &self.inner
+    }
 }
 
 impl<R: Read> Read for ActivityReader<R> {

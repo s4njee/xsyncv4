@@ -22,6 +22,7 @@ mod perms;
 mod progress;
 mod protocol;
 mod registry;
+mod relay;
 mod resume;
 mod scan;
 mod remote;
@@ -175,7 +176,9 @@ const SUPPORTED: u64 = feature::CORE
     | feature::COPY_DEVICES
     | feature::WRITE_DEVICES
     | feature::JOURNAL
-    | feature::DEST_INDEX;
+    | feature::DEST_INDEX
+    | feature::DIRECT_RELAY
+    | feature::TOTALS;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
 /// the ownership override only with `--chown`, output only when the caller asked
@@ -189,6 +192,8 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if options.direct {
         features |= feature::DIRECT_TCP;
     }
+    // Asked only by a client copying between two hosts (relay.rs), of the receiving one.
+    features &= !(feature::DIRECT_RELAY | feature::TOTALS);
     if !options.compress {
         features &= !feature::COMPRESS_POLICY;
     }
@@ -616,6 +621,8 @@ fn server<R: Read, W: Write + Send + 'static>(
     let mut direct_streams = direct::Streams::default();
     if !list_only && features & feature::DIRECT_TCP != 0 {
         direct_streams = serve_direct(&mut input, &mut writer, features, control.keepalive_enabled(), hello.role == b'S')?;
+    } else if !list_only && features & feature::DIRECT_RELAY != 0 {
+        direct_streams = connect_for_relay(&mut input, &mut writer, features, control.keepalive_enabled(), hello.role == b'S')?;
     }
 
     if list_only {
@@ -704,6 +711,42 @@ fn serve_direct<R: Read, W: Write>(
     }
 }
 
+/// `--direct` in a copy between two hosts (F11), on the server that receives: the client
+/// passes on the sending server's offer, and this server connects to it as a client would.
+/// The answer is DIRECT_DONE, with the reason after its byte when a connection failed.
+fn connect_for_relay<R: Read, W: Write>(
+    input: &mut R,
+    writer: &mut W,
+    features: u64,
+    keepalive: bool,
+    sending: bool,
+) -> io::Result<direct::Streams> {
+    let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
+        return protocol::bad("connection closed before the direct offer");
+    };
+    if frame.kind != frame_type::DIRECT_CONNECT || frame.payload.len() < 4 {
+        return protocol::bad("protocol error: expected the sending host's direct offer");
+    }
+    let streams = u32::from_be_bytes(frame.payload[..4].try_into().unwrap());
+    if streams == 0 || streams > direct::MAX_STREAMS {
+        return protocol::bad("protocol error: bad direct stream count");
+    }
+    let offer = direct::Offer::decode(&frame.payload[4..])?;
+    let result = match offer.address {
+        Some(address) if offer.port != 0 => direct::connect(&offer, streams, sending).map_err(|error| {
+            format!("no connection to {}: {}", std::net::SocketAddr::new(address, offer.port), errors::describe(&error))
+        }),
+        _ => Err("the sending host cannot listen for it".to_string()),
+    };
+    let mut answer = vec![u8::from(result.is_ok())];
+    if let Err(text) = &result {
+        answer.extend_from_slice(text.as_bytes());
+    }
+    xs_wire::write_frame(writer, frame_type::DIRECT_DONE, &answer)?;
+    writer.flush()?;
+    Ok(result.unwrap_or_default())
+}
+
 /// `--direct` (F9) on the client: ask for the streams, connect to what the server offers,
 /// and tell it whether every one came up. Any failure keeps the file data on ssh, said once;
 /// `Err` is the server's message when it stopped the transfer instead.
@@ -755,10 +798,10 @@ fn request_direct<R: Read, W: Write>(
     }
 }
 
-fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
+fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString], features: u64) -> Vec<u8> {
     let o = &cli.options;
     let mut e = Encoder::new();
-    e.raw(MAGIC).var(VERSION).byte(role).var(client_advertised(o, cli.verbose, role));
+    e.raw(MAGIC).var(VERSION).byte(role).var(features);
     let flags = [
         o.recursive,
         o.dir_requested,
@@ -920,6 +963,343 @@ fn listing_summary(cli: &cli::Cli) {
     logfile::totals(&progress::summary(cli.stats, cli.verbose_given, false, cli.human > 0));
 }
 
+/// One server this client talks to, once it has answered the HELLO.
+struct Peer {
+    child: Child,
+    control: Arc<IoControl>,
+    watchdog: Watchdog,
+    input: ActivityReader<BufReader<StoppableInput<progress::Counted<std::process::ChildStdout>>>>,
+    output: BufWriter<progress::Counted<std::process::ChildStdin>>,
+    features: u64,
+}
+
+impl Peer {
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Start the server on `host`, send it a HELLO for `paths` and check its answer: the features both
+/// ends agree on, of those in `advertised`. `Err` is the exit code when it ended here, said
+/// already (or handed to rsync, for an older server's listing).
+#[allow(clippy::too_many_arguments)]
+fn open_peer(
+    cli: &cli::Cli,
+    host: &[u8],
+    local: bool,
+    iroh: bool,
+    role: u8,
+    paths: &[OsString],
+    advertised: u64,
+    files_content: &[u8],
+) -> io::Result<Result<Peer, i32>> {
+    let push = role == b'R';
+    let hello = client_hello(cli, role, paths, advertised);
+    let list_only = cli.options.list_only;
+    let mut child = spawn_peer(cli, host, local, iroh)?;
+    let control = Arc::new(IoControl::new());
+    control.configure(0, cli.options.timeout, false);
+    let _watchdog = Watchdog::spawn(control.clone());
+    let stdout = StoppableInput { inner: progress::Counted(child.stdout.take().unwrap()), control: control.clone() };
+    let mut input = ActivityReader::new(BufReader::with_capacity(256 << 10, stdout), control.clone());
+    let mut output = BufWriter::new(progress::Counted(child.stdin.take().unwrap()));
+    if let Err(error) = xs_wire::write_frame(&mut output, frame_type::HELLO, &hello).and_then(|()| output.flush()) {
+        let status = child.wait()?;
+        if !local && status.code() == Some(remote::NOT_FOUND) {
+            return Ok(Err(remote_missing(cli, host, files_content)));
+        }
+        return Err(error);
+    }
+    control.note_write(true);
+
+    let reply: Frame = loop {
+        let Some(frame) = protocol::read_checked(&mut input, false, 0)? else {
+            let status = child.wait()?;
+            // Nothing answered: a remote shell's 127 means there was no program to run.
+            if !local && status.code() == Some(remote::NOT_FOUND) {
+                return Ok(Err(remote_missing(cli, host, files_content)));
+            }
+            return Ok(Err(status.code().unwrap_or(12)));
+        };
+        match frame.kind {
+            frame_type::HELLO => break frame,
+            frame_type::MSG => {
+                let message = xs_wire::Message::decode(&frame.payload).map_err(protocol::decode_err)?;
+                if message.kind == msg_kind::FATAL {
+                    if !message.text.is_empty() {
+                        eprintln!("xs-rs: {}", message.text);
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Ok(Err(message.code as i32));
+                }
+                if !message.text.is_empty() {
+                    eprintln!("xs-rs: {}", message.text);
+                }
+            }
+            other => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return protocol::bad(format!("protocol error: unexpected frame {other} from server"));
+            }
+        }
+    };
+    let mut d = Decoder::new(&reply.payload);
+    if d.raw(MAGIC.len()).map_err(protocol::decode_err)? != MAGIC {
+        return protocol::bad("protocol error: the remote side did not answer as xs");
+    }
+    let version = d.var().map_err(protocol::decode_err)?;
+    if version != VERSION {
+        eprintln!("xs-rs: protocol version mismatch: client {VERSION}, server {version}");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(2));
+    }
+    let features = d.var().map_err(protocol::decode_err)? & advertised;
+    if !d.is_empty() {
+        return protocol::bad("protocol error: malformed server hello");
+    }
+    if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
+        // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one
+        // that ignores the dry_run option and writes, so nothing is sent.
+        eprintln!("xs-rs: the receiving xs does not confirm dry-run support; refusing -n rather than risk writing (upgrade xs-rs on the receiving side)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if cli.options.dry_run && push && cli.verbose >= 0 && features & feature::PROGRESS_ACK == 0 {
+        eprintln!("xs-rs: peer does not support dry-run transfer totals (use --quiet to omit the summary)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if cli.options.direct && features & feature::DIRECT_TCP == 0 && cli.verbose >= 0 {
+        eprintln!("xs-rs: --direct: the server cannot offer it (it needs xs-rs with --direct support, reached over ssh); file data stays on ssh");
+    }
+    if cli.options.dest_index && push && !list_only && features & feature::DEST_INDEX == 0 {
+        eprintln!("xs-rs: the receiving side keeps no index (it needs xs-rs with --dest-index support); listing everything");
+    }
+    if let Some(option) = missing_attribute_feature(&cli.options, features, role).filter(|_| !list_only) {
+        eprintln!("xs-rs: peer does not support {option}");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if !list_only && cli.options.hard_links && features & feature::HLINK == 0 {
+        eprintln!("xs-rs: peer does not support hard-link preservation");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if !list_only && cli.options.ownership.requested() && features & feature::CHOWN == 0 {
+        eprintln!("xs-rs: peer does not support --chown");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if !list_only
+        && !cli.options.numeric_ids
+        && (cli.options.owner || cli.options.group || cli.options.ownership.requested())
+        && features & feature::IDMAP == 0
+    {
+        eprintln!("xs-rs: peer does not support user/group name mapping (use --numeric-ids)");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if (cli.options.bwlimit != 0 || cli.options.timeout != 0) && features & feature::IO_CONTROL == 0 {
+        eprintln!("xs-rs: peer does not support bandwidth limits and idle timeouts");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if !list_only
+        && cli.options.compress
+        && cli.options.skip_compress_set
+        && role == b'S'
+        && features & feature::COMPRESS_POLICY == 0
+    {
+        eprintln!("xs-rs: peer does not support --skip-compress");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if list_only && features & feature::LIST == 0 {
+        // An older server: rsync can list it, with the arguments as they were given.
+        let _ = child.kill();
+        let _ = child.wait();
+        let stdin = (cli.files_from.as_deref() == Some(OsStr::new("-"))).then_some(files_content);
+        return Ok(Err(fallback::run_rsync(cli, "peer does not support source listing", 4, stdin)));
+    }
+    if cli.options.files_from_set && features & feature::FILES_FROM == 0 {
+        eprintln!("xs-rs: peer does not support --files-from");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if cli.options.relative && features & feature::RELATIVE == 0 {
+        eprintln!("xs-rs: peer does not support --relative");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if cli.options.filters.needs_extended() && features & feature::FILTERS == 0 {
+        eprintln!("xs-rs: peer does not support extended filters");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
+        eprintln!("xs-rs: protocol error: xattr streaming requires xattr metadata");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(2));
+    }
+    if !list_only && cli.options.xattrs != 0 && features & feature::XATTRS == 0 {
+        eprintln!("xs-rs: peer does not support --xattrs");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if features & feature::XATTRS != 0 && features & feature::XATTR_STREAM == 0 {
+        eprintln!("xs-rs: peer does not support streamed --xattrs");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    if !list_only && cli.options.acls && features & acls::NATIVE_ACL == 0 {
+        eprintln!("xs-rs: peer does not support the required ACL style");
+        let _ = child.kill();
+        let _ = child.wait();
+        return Ok(Err(4));
+    }
+    Ok(Ok(Peer { child, control, watchdog: _watchdog, input, output, features }))
+}
+
+/// Send the server the configuration frames `features` calls for, as the client with
+/// `role`. `Err` is the exit code when the server refused, said already.
+fn configure_peer(peer: &mut Peer, cli: &cli::Cli, role: u8, files_content: &[u8]) -> io::Result<Result<(), i32>> {
+    let push = role == b'R';
+    let Peer { child, control, input, output, features, .. } = peer;
+    let features = *features;
+    if features & feature::IO_CONTROL != 0 {
+        let config = Config::Io { bwlimit: cli.options.bwlimit, timeout: u64::from(cli.options.timeout) }.encode();
+        control.configure(cli.options.bwlimit, cli.options.timeout, true);
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::COMPRESS_POLICY != 0 {
+        let config = Config::Compress {
+            explicit_level: cli.options.compress_level_explicit,
+            skip_compress: cli.options.skip_compress.clone(),
+        }
+        .encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::XATTRS != 0 {
+        let config = Config::Xattr(cli.options.xattrs).encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & acls::NATIVE_ACL != 0 {
+        let config = Config::Acl.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::CHOWN != 0 {
+        let (user, group) = if push {
+            (cli.options.ownership.user.clone(), cli.options.ownership.group.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let config = Config::Chown { user, group }.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::SPARSE != 0 {
+        let config = Config::Sparse.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::RELATIVE != 0 {
+        let config = Config::Relative.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::FILES_FROM != 0 {
+        let config = Config::Files { mode: 1, from0: cli.options.from0, path: Vec::new() }.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        let mut written = 0;
+        while written < files_content.len() {
+            let end = (written + 65536).min(files_content.len());
+            let frame = xs_wire::config::files_data(&files_content[written..end]).map_err(protocol::decode_err)?;
+            xs_wire::write_frame(output, frame.kind, &frame.payload)?;
+            written = end;
+        }
+        let end = xs_wire::config::files_end(files_content.len() as u64);
+        xs_wire::write_frame(output, end.kind, &end.payload)?;
+        output.flush()?;
+        let Some(frame) = protocol::read_checked(input, true, features)? else {
+            return Ok(Err(12));
+        };
+        if frame.kind == frame_type::MSG {
+            let message = xs_wire::Message::decode(&frame.payload).map_err(protocol::decode_err)?;
+            if !message.text.is_empty() {
+                eprintln!("xs-rs: {}", message.text);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Err(message.code as i32));
+        }
+        if frame.kind != frame_type::FILES_CONFIG || frame.payload.len() != 1 || frame.payload[0] > 1 {
+            return protocol::bad("protocol error: malformed files-from acknowledgement");
+        }
+        control.note_write(true);
+    }
+    if features & feature::FILTERS != 0 {
+        let cvs = if features & feature::CVS_FILTERS != 0 { Some(cli.options.cvs_exclude) } else { None };
+        let config = Config::Filter { cvs, rules: cli.options.filters.to_strings() }.encode();
+        if config.payload.len() > 1024 * 1024 {
+            eprintln!("xs-rs: filter configuration exceeds 1 MiB");
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(Err(4));
+        }
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::DELETE_AFTER != 0 {
+        let config = Config::Delete.encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    if features & feature::DIR_OUTPUT != 0 {
+        let config = Config::Output {
+            attrs: cli.options.output_attrs,
+            unchanged: cli.options.output_unchanged,
+            mkpath: cli.options.mkpath,
+            delete_before: cli.options.delete_before,
+        }
+        .encode();
+        xs_wire::write_frame(output, config.kind, &config.payload)?;
+        output.flush()?;
+        control.note_write(true);
+    }
+    Ok(Ok(()))
+}
+
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     if cli.watch && !cli.watch_child {
         return watch::run(cli);
@@ -972,7 +1352,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a listing's sources must be all local or all remote"));
         }
     }
-    let push = !list_only && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
+    // F11: both ends on other hosts. rsync refuses this; relay.rs runs one server on each.
+    let between_hosts = !list_only && remote_indices.len() > 1 && specs.last().is_some_and(|spec| spec.remote);
+    let push = !list_only && !between_hosts && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
     // `iroh:ID/PATH` (F8): xs-helper carries the session, so there is no remote shell to name
     // and no rsync to fall back to.
     let iroh = remote_indices.iter().any(|&i| specs[i].iroh);
@@ -986,6 +1368,23 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             return Ok(1);
         }
         cli.fallback = Some(false);
+    }
+    if between_hosts {
+        if cli.options.journal || cli.watch_batch.is_some() {
+            eprintln!("xs-rs: --journal and --watch run on the source's host: run them there, as a push");
+            return Ok(1);
+        }
+        if cli.options.dest_index && cli.options.atimes > 0 {
+            eprintln!("xs-rs: --dest-index does not work with -U (--atimes)");
+            return Ok(1);
+        }
+        if cli.options.direct && iroh {
+            if cli.verbose >= 0 {
+                eprintln!("xs-rs: --direct is for hosts reached over ssh; ignored for iroh: addresses");
+            }
+            cli.options.direct = false;
+        }
+        return relay::run(cli, &specs, &files_content, progress_on);
     }
     if cli.options.direct && (local || iroh || list_only) {
         if !list_only && cli.verbose >= 0 {
@@ -1039,299 +1438,16 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         DataStreams::for_client()?;
     }
     let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
-    let hello = client_hello(cli, role, &hello_paths);
 
-    let mut child = spawn_peer(cli, &host, local, iroh)?;
-    let control = Arc::new(IoControl::new());
-    control.configure(0, cli.options.timeout, false);
-    let _watchdog = Watchdog::spawn(control.clone());
-    let stdout = StoppableInput { inner: progress::Counted(child.stdout.take().unwrap()), control: control.clone() };
-    let mut input = ActivityReader::new(BufReader::with_capacity(256 << 10, stdout), control.clone());
-    let mut output = BufWriter::new(progress::Counted(child.stdin.take().unwrap()));
-    if let Err(error) = xs_wire::write_frame(&mut output, frame_type::HELLO, &hello).and_then(|()| output.flush()) {
-        let status = child.wait()?;
-        if !local && status.code() == Some(remote::NOT_FOUND) {
-            return Ok(remote_missing(cli, &host, &files_content));
-        }
-        return Err(error);
-    }
-    control.note_write(true);
-
-    let reply: Frame = loop {
-        let Some(frame) = protocol::read_checked(&mut input, false, 0)? else {
-            let status = child.wait()?;
-            // Nothing answered: a remote shell's 127 means there was no program to run.
-            if !local && status.code() == Some(remote::NOT_FOUND) {
-                return Ok(remote_missing(cli, &host, &files_content));
-            }
-            return Ok(status.code().unwrap_or(12));
-        };
-        match frame.kind {
-            frame_type::HELLO => break frame,
-            frame_type::MSG => {
-                let message = xs_wire::Message::decode(&frame.payload).map_err(protocol::decode_err)?;
-                if message.kind == msg_kind::FATAL {
-                    if !message.text.is_empty() {
-                        eprintln!("xs-rs: {}", message.text);
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Ok(message.code as i32);
-                }
-                if !message.text.is_empty() {
-                    eprintln!("xs-rs: {}", message.text);
-                }
-            }
-            other => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return protocol::bad(format!("protocol error: unexpected frame {other} from server"));
-            }
-        }
+    let advertised = client_advertised(&cli.options, cli.verbose, role);
+    let mut peer = match open_peer(cli, &host, local, iroh, role, &hello_paths, advertised, &files_content)? {
+        Ok(peer) => peer,
+        Err(code) => return Ok(code),
     };
-    let mut d = Decoder::new(&reply.payload);
-    if d.raw(MAGIC.len()).map_err(protocol::decode_err)? != MAGIC {
-        return protocol::bad("protocol error: the remote side did not answer as xs");
+    if let Err(code) = configure_peer(&mut peer, cli, role, &files_content)? {
+        return Ok(code);
     }
-    let version = d.var().map_err(protocol::decode_err)?;
-    if version != VERSION {
-        eprintln!("xs-rs: protocol version mismatch: client {VERSION}, server {version}");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(2);
-    }
-    let features = d.var().map_err(protocol::decode_err)? & client_advertised(&cli.options, cli.verbose, role);
-    if !d.is_empty() {
-        return protocol::bad("protocol error: malformed server hello");
-    }
-    if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
-        // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one
-        // that ignores the dry_run option and writes, so nothing is sent.
-        eprintln!("xs-rs: the receiving xs does not confirm dry-run support; refusing -n rather than risk writing (upgrade xs-rs on the receiving side)");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if cli.options.dry_run && push && cli.verbose >= 0 && features & feature::PROGRESS_ACK == 0 {
-        eprintln!("xs-rs: peer does not support dry-run transfer totals (use --quiet to omit the summary)");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if cli.options.direct && features & feature::DIRECT_TCP == 0 && cli.verbose >= 0 {
-        eprintln!("xs-rs: --direct: the server cannot offer it (it needs xs-rs with --direct support, reached over ssh); file data stays on ssh");
-    }
-    if cli.options.dest_index && push && !list_only && features & feature::DEST_INDEX == 0 {
-        eprintln!("xs-rs: the receiving side keeps no index (it needs xs-rs with --dest-index support); listing everything");
-    }
-    if let Some(option) = missing_attribute_feature(&cli.options, features, role).filter(|_| !list_only) {
-        eprintln!("xs-rs: peer does not support {option}");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if !list_only && cli.options.hard_links && features & feature::HLINK == 0 {
-        eprintln!("xs-rs: peer does not support hard-link preservation");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if !list_only && cli.options.ownership.requested() && features & feature::CHOWN == 0 {
-        eprintln!("xs-rs: peer does not support --chown");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if !list_only
-        && !cli.options.numeric_ids
-        && (cli.options.owner || cli.options.group || cli.options.ownership.requested())
-        && features & feature::IDMAP == 0
-    {
-        eprintln!("xs-rs: peer does not support user/group name mapping (use --numeric-ids)");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if (cli.options.bwlimit != 0 || cli.options.timeout != 0) && features & feature::IO_CONTROL == 0 {
-        eprintln!("xs-rs: peer does not support bandwidth limits and idle timeouts");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if !list_only
-        && cli.options.compress
-        && cli.options.skip_compress_set
-        && role == b'S'
-        && features & feature::COMPRESS_POLICY == 0
-    {
-        eprintln!("xs-rs: peer does not support --skip-compress");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if list_only && features & feature::LIST == 0 {
-        // An older server: rsync can list it, with the arguments as they were given.
-        let _ = child.kill();
-        let _ = child.wait();
-        let stdin = (cli.files_from.as_deref() == Some(OsStr::new("-"))).then_some(&files_content[..]);
-        return Ok(fallback::run_rsync(cli, "peer does not support source listing", 4, stdin));
-    }
-    if cli.options.files_from_set && features & feature::FILES_FROM == 0 {
-        eprintln!("xs-rs: peer does not support --files-from");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if cli.options.relative && features & feature::RELATIVE == 0 {
-        eprintln!("xs-rs: peer does not support --relative");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if cli.options.filters.needs_extended() && features & feature::FILTERS == 0 {
-        eprintln!("xs-rs: peer does not support extended filters");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
-        eprintln!("xs-rs: protocol error: xattr streaming requires xattr metadata");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(2);
-    }
-    if !list_only && cli.options.xattrs != 0 && features & feature::XATTRS == 0 {
-        eprintln!("xs-rs: peer does not support --xattrs");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if features & feature::XATTRS != 0 && features & feature::XATTR_STREAM == 0 {
-        eprintln!("xs-rs: peer does not support streamed --xattrs");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if !list_only && cli.options.acls && features & acls::NATIVE_ACL == 0 {
-        eprintln!("xs-rs: peer does not support the required ACL style");
-        let _ = child.kill();
-        let _ = child.wait();
-        return Ok(4);
-    }
-    if features & feature::IO_CONTROL != 0 {
-        let config = Config::Io { bwlimit: cli.options.bwlimit, timeout: u64::from(cli.options.timeout) }.encode();
-        control.configure(cli.options.bwlimit, cli.options.timeout, true);
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::COMPRESS_POLICY != 0 {
-        let config = Config::Compress {
-            explicit_level: cli.options.compress_level_explicit,
-            skip_compress: cli.options.skip_compress.clone(),
-        }
-        .encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::XATTRS != 0 {
-        let config = Config::Xattr(cli.options.xattrs).encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & acls::NATIVE_ACL != 0 {
-        let config = Config::Acl.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::CHOWN != 0 {
-        let (user, group) = if push {
-            (cli.options.ownership.user.clone(), cli.options.ownership.group.clone())
-        } else {
-            (Vec::new(), Vec::new())
-        };
-        let config = Config::Chown { user, group }.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::SPARSE != 0 {
-        let config = Config::Sparse.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::RELATIVE != 0 {
-        let config = Config::Relative.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::FILES_FROM != 0 {
-        let config = Config::Files { mode: 1, from0: cli.options.from0, path: Vec::new() }.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        let mut written = 0;
-        while written < files_content.len() {
-            let end = (written + 65536).min(files_content.len());
-            let frame = xs_wire::config::files_data(&files_content[written..end]).map_err(protocol::decode_err)?;
-            xs_wire::write_frame(&mut output, frame.kind, &frame.payload)?;
-            written = end;
-        }
-        let end = xs_wire::config::files_end(files_content.len() as u64);
-        xs_wire::write_frame(&mut output, end.kind, &end.payload)?;
-        output.flush()?;
-        let Some(frame) = protocol::read_checked(&mut input, true, features)? else {
-            return Ok(12);
-        };
-        if frame.kind == frame_type::MSG {
-            let message = xs_wire::Message::decode(&frame.payload).map_err(protocol::decode_err)?;
-            if !message.text.is_empty() {
-                eprintln!("xs-rs: {}", message.text);
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(message.code as i32);
-        }
-        if frame.kind != frame_type::FILES_CONFIG || frame.payload.len() != 1 || frame.payload[0] > 1 {
-            return protocol::bad("protocol error: malformed files-from acknowledgement");
-        }
-        control.note_write(true);
-    }
-    if features & feature::FILTERS != 0 {
-        let cvs = if features & feature::CVS_FILTERS != 0 { Some(cli.options.cvs_exclude) } else { None };
-        let config = Config::Filter { cvs, rules: cli.options.filters.to_strings() }.encode();
-        if config.payload.len() > 1024 * 1024 {
-            eprintln!("xs-rs: filter configuration exceeds 1 MiB");
-            let _ = child.kill();
-            let _ = child.wait();
-            return Ok(4);
-        }
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::DELETE_AFTER != 0 {
-        let config = Config::Delete.encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
-    if features & feature::DIR_OUTPUT != 0 {
-        let config = Config::Output {
-            attrs: cli.options.output_attrs,
-            unchanged: cli.options.output_unchanged,
-            mkpath: cli.options.mkpath,
-            delete_before: cli.options.delete_before,
-        }
-        .encode();
-        xs_wire::write_frame(&mut output, config.kind, &config.payload)?;
-        output.flush()?;
-        control.note_write(true);
-    }
+    let Peer { mut child, control, watchdog: _watchdog, mut input, mut output, features } = peer;
     let mut direct_streams = direct::Streams::default();
     if !list_only && features & feature::DIRECT_TCP != 0 {
         match request_direct(&mut input, &mut output, cli, features, control.keepalive_enabled(), push)? {
@@ -1551,7 +1667,8 @@ mod worker_tests {
     fn dry_run_is_the_hello_option_in_slot_11_and_asks_for_confirmation() {
         let cli = cli::parse(["-an", "src", "host:dst"].iter().map(OsString::from).collect()).unwrap();
         assert!(cli.options.dry_run);
-        let (features, flags) = hello_flags(&client_hello(&cli, b'R', &[OsString::from("dst")]));
+        let (features, flags) =
+            hello_flags(&client_hello(&cli, b'R', &[OsString::from("dst")], client_advertised(&cli.options, cli.verbose, b'R')));
         assert_eq!(flags[11], 1);
         assert_eq!(xs_wire::BOOL_OPTIONS[11], "dry_run");
         // The receiver must confirm it honours the option, and a pushing summary
@@ -1568,7 +1685,12 @@ mod worker_tests {
         assert_eq!(advertised & feature::PROGRESS_ACK, 0, "-q prints no summary, so needs no totals");
 
         let real = cli::parse(["-a", "src", "host:dst"].iter().map(OsString::from).collect()).unwrap();
-        let (features, flags) = hello_flags(&client_hello(&real, b'R', &[OsString::from("dst")]));
+        let (features, flags) = hello_flags(&client_hello(
+            &real,
+            b'R',
+            &[OsString::from("dst")],
+            client_advertised(&real.options, real.verbose, b'R'),
+        ));
         assert_eq!(flags[11], 0);
         assert_eq!(features & (feature::DRY_RUN | feature::PROGRESS_ACK), 0);
         // A pull's dry run is decided here, the receiver: nothing to confirm.
@@ -1582,7 +1704,7 @@ mod worker_tests {
             ["-a", "--jobs=3", "src", "dst"].iter().map(OsString::from).collect(),
         )
         .unwrap();
-        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")]);
+        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")], client_advertised(&cli.options, cli.verbose, b'R'));
         let mut d = Decoder::new(&bytes);
         assert_eq!(d.raw(MAGIC.len()).unwrap(), MAGIC);
         assert_eq!(d.var().unwrap(), VERSION);
@@ -1601,7 +1723,7 @@ mod worker_tests {
         assert!(cli.options.partial && cli.progress == Some(true));
         let advertised = client_advertised(&cli.options, cli.verbose, b'R');
         assert_ne!(advertised & feature::RESUME, 0);
-        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")]);
+        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")], client_advertised(&cli.options, cli.verbose, b'R'));
         let mut d = Decoder::new(&bytes);
         d.raw(MAGIC.len()).unwrap();
         d.var().unwrap();
@@ -1616,7 +1738,7 @@ mod worker_tests {
     #[test]
     fn a_zero_jobs_hello_matches_the_default_the_cpp_sends() {
         let cli = cli::parse(["-a", "src", "dst"].iter().map(OsString::from).collect()).unwrap();
-        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")]);
+        let bytes = client_hello(&cli, b'R', &[OsString::from("dst")], client_advertised(&cli.options, cli.verbose, b'R'));
         let mut d = Decoder::new(&bytes);
         d.raw(MAGIC.len()).unwrap();
         d.var().unwrap();
