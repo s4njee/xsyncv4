@@ -412,11 +412,10 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         // -jN (N > 1) asked for range concurrency; the default budget is for files.
         data: Mutex::new(DataState {
             infiles: HashMap::new(),
-            pool: WritePool::new(if crate::parallel::explicit_ranges(opts.jobs) {
-                crate::parallel::effective_jobs(opts.jobs)
-            } else {
-                1
-            }),
+            pool: WritePool::new(
+                if crate::parallel::explicit_ranges(opts.jobs) { crate::parallel::effective_jobs(opts.jobs) } else { 1 },
+                opts.fsync,
+            ),
         }),
         progress_bytes: AtomicU64::new(0),
     };
@@ -583,7 +582,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
         let Some(done) = pool.recv_done() else {
             break;
         };
-        if let Some(key) = apply_write(done, infiles)? {
+        if let Some(key) = apply_write(Some(r), done, infiles)? {
             let finished = finish_ready(r, &mut table.dirs, infiles, key)?;
             r.created_files.fetch_add(finished, Ordering::Relaxed);
             crate::progress::STATS.done_files.fetch_add(finished, Ordering::Relaxed);

@@ -13,7 +13,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -197,29 +197,42 @@ fn write_all_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
     Ok(())
 }
 
+/// Range writes queued per writer before `submit` waits. Each holds a reference to its
+/// DATA frame (up to 1 MiB), so this bounds the receiver's memory when the destination
+/// is slower than the link, and keeps progress, which counts completed writes, close to
+/// what is on disk.
+const QUEUED_WRITES: usize = 8;
+
 /// A pool of receiving writers. Files are only published after every queued
 /// write has completed, so the event loop can keep parsing DATA frames while
 /// several ranges of one file are written at once.
 pub struct WritePool {
-    jobs: Vec<Sender<WriteJob>>,
+    jobs: Vec<SyncSender<WriteJob>>,
     done: Receiver<WriteDone>,
     workers: Vec<JoinHandle<()>>,
     next: usize,
 }
 
 impl WritePool {
-    pub fn new(count: usize) -> Self {
+    /// `sync`: write each range out to the device before reporting it done (`--fsync`),
+    /// so progress counts bytes on the device rather than in the page cache.
+    pub fn new(count: usize, sync: bool) -> Self {
         let count = count.clamp(1, MAX_WORKERS);
+        // Unbounded: a writer must never wait to report, since `submit` may be waiting on it.
         let (done_tx, done) = channel();
         let mut jobs = Vec::with_capacity(count);
         let mut workers = Vec::with_capacity(count);
         for _ in 0..count {
-            let (tx, rx) = channel::<WriteJob>();
+            let (tx, rx) = sync_channel::<WriteJob>(QUEUED_WRITES);
             jobs.push(tx);
             let done_tx = done_tx.clone();
             workers.push(std::thread::spawn(move || {
                 while let Ok(job) = rx.recv() {
-                    let result = write_at(job.fd, &job.records[job.bytes.clone()], job.offset);
+                    let bytes = &job.records[job.bytes.clone()];
+                    let mut result = write_at(job.fd, bytes, job.offset);
+                    if sync && result.is_ok() {
+                        result = crate::ffi::sync_range(job.fd, job.offset, bytes.len() as i64);
+                    }
                     let _ = done_tx.send(WriteDone { key: job.key, start: job.offset, end: job.end, result });
                 }
             }));
@@ -227,6 +240,8 @@ impl WritePool {
         Self { jobs, done, workers, next: 0 }
     }
 
+    /// Queue one range write. Waits while that writer already has `QUEUED_WRITES` queued,
+    /// which holds back the DATA frames behind it, and so the sender.
     pub fn submit(&mut self, fd: c_int, records: Arc<Vec<u8>>, bytes: Range<usize>, offset: i64, end: i64, key: (u32, u32, u32)) {
         let index = self.next % self.jobs.len();
         self.next = self.next.wrapping_add(1);
