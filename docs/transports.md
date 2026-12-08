@@ -11,6 +11,7 @@ how xs works inside.
 |---|---|
 | Which transport to use | [At a glance](#at-a-glance) |
 | ssh, and what xs-rs runs on the far side | [ssh](#ssh) |
+| File data on its own TCP connections, with ssh for the login (`--direct`) | [Direct TCP beside ssh](#direct-tcp-beside-ssh) |
 | What iroh and QUIC are, and why they help | [iroh and QUIC](#iroh-and-quic) |
 | Setting up a machine to receive over iroh | [Setting up iroh](#setting-up-iroh) |
 | `iroh:` addresses | [Copying over iroh](#copying-over-iroh) |
@@ -22,7 +23,8 @@ how xs works inside.
 
 > [!NOTE]
 > **Status.** `iroh:` addresses, `xs-helper` and data streams are on branch
-> `features/f1-zfs-journal`, merged there from the `iroh` branch. None of it is in a release yet.
+> `features/f1-zfs-journal`, merged there from the `iroh` branch, and `--direct` was built there.
+> None of it is in a release yet.
 > `xs-helper` is not built by default (see [Setting up iroh](#setting-up-iroh)).
 
 ---
@@ -33,6 +35,7 @@ how xs works inside.
 |---|---|---|---|
 | Local | `SRC/ DST/` | Both ends are on this machine | Nothing |
 | ssh | `host:PATH` | The usual case: you can already ssh to the machine | sshd and xs-rs |
+| ssh with `--direct` | `--direct host:PATH` | A fast network (10 Gb/s and up) where ssh's encryption is what limits the copy | sshd and xs-rs, and a TCP port the client can reach |
 | iroh | `iroh:ID/PATH` | No ssh login, no port forward or VPN, a laptop or machine behind NAT, a changing network | `xs-helper listen` and xs-rs |
 | rsync fallback | `host:PATH` | The far side has no xs-rs: xs-rs runs rsync for you | rsync |
 
@@ -57,6 +60,93 @@ If none is there, xs-rs falls back to rsync with the same options, unless `--no-
 The ssh command is `-e COMMAND`, `$XSYNC_RSH`, `$RSYNC_RSH`, or plain `ssh`, as with rsync. Your
 `~/.ssh/config` applies as usual: ports, keys, jump hosts, and `ControlMaster` to reuse one
 login for many runs (see [watch.md](watch.md#over-ssh)).
+
+---
+
+## Direct TCP beside ssh
+
+ssh encrypts everything it carries on one CPU core. On a gigabit network that is plenty. On a
+10 Gb/s or faster link, that one core is often what limits the copy, however many cores
+the two machines have.
+
+`--direct` keeps ssh for the login and for everything except file contents. ssh still starts
+xs-rs on the far side and carries the file lists, the requests and the progress. The file
+contents go over separate TCP connections that xs-rs opens itself, one per sending worker.
+Each connection is encrypted on its own core.
+
+```bash
+xs-rs -a --direct src/ host:dst/          # push
+xs-rs -a --direct host:src/ dst/          # pull
+xs-rs -a --direct --direct-port=7400 src/ host:dst/
+```
+
+### What happens
+
+1. ssh starts xs-rs on the far side, as usual.
+2. The far side listens on a TCP port at the address your ssh connection reached. It finds
+   that address in `SSH_CONNECTION`, which sshd sets. The port is a random free one, or the
+   one `--direct-port=N` names.
+3. Inside ssh, it sends back that address, the port, and a random 256-bit key made for this
+   transfer only.
+4. Your side opens the connections: as many as the sending side has workers (`-j`, 8 by
+   default), at most 16. On each one, the two ends prove they hold the key before any file
+   data moves.
+5. If every connection came up, the file data goes over them. If any did not, all of them
+   are closed, xs-rs prints one line saying why, and the copy goes over ssh as it would have
+   without `--direct`.
+
+So `--direct` never makes a copy fail. At worst it costs a few seconds while a blocked
+connection times out (3 s to connect, 5 s for the key check).
+
+### What you need
+
+- **xs-rs on both machines,** built with `--direct`. With an older xs-rs or the C++ `xs` on
+  the far side you see `--direct: the server cannot offer it`, and the copy runs over ssh.
+  The rsync fallback ignores `--direct`.
+- **A TCP port your machine can reach on the far side.** A host firewall (`ufw`, `firewalld`,
+  `nftables`) that drops unknown ports makes `--direct` fall back every time. To let it
+  through, open one port and name it with `--direct-port`:
+
+  ```bash
+  sudo ufw allow from 192.168.1.0/24 to any port 7400 proto tcp
+  xs-rs -a --direct --direct-port=7400 src/ host:dst/
+  ```
+
+  A fixed port serves one transfer at a time: a second run to the same machine while the
+  first is still setting up finds the port taken and goes over ssh.
+- **A route to the address sshd sees.** Over `ProxyJump`, a bastion or a port forward, sshd
+  sees the jump host's side of the connection. Your machine usually cannot reach that
+  address, so `--direct` falls back. The same happens behind NAT, when sshd is reached through
+  a forwarded port.
+
+### What you see
+
+Nothing, when it works. `-vv` adds a line such as
+`xs-rs: --direct: file data on 8 TCP connections to 192.168.1.219`. When it falls back, one
+line says why and ends with `file data stays on ssh`:
+
+| Message | Why |
+|---|---|
+| `--direct: the server cannot offer it ...` | The far side's xs-rs is older, or it was not started by sshd (no `SSH_CONNECTION`) |
+| `--direct: cannot listen on ADDR:PORT: ...` (from the far side) | The `--direct-port` is in use, or the far side may not listen on it |
+| `--direct: the server cannot listen for it` | Follows the line above |
+| `--direct: no connection to ADDR:PORT: ...` | A firewall, NAT or a jump host is in the way |
+| `--direct is for a remote host over ssh; ignored for ...` | A local copy or an `iroh:` address |
+
+`--stats` and the progress rate count the bytes on the direct connections as well as on ssh.
+
+### How safe it is
+
+- **The key never crosses the network in the clear.** It travels inside ssh and is new for
+  every transfer.
+- **Every chunk of file data is sealed with AES-256-GCM.** A changed, reordered, replayed or
+  missing chunk stops the transfer with an error. A connection that someone cuts cannot pass
+  for one that finished: each connection ends with a sealed end mark.
+- **Only the connections that prove the key are used.** A port scanner, another program on
+  that port, or a stranger who guesses the port is dropped. The port is open only while the
+  connections are being set up, at most 10 seconds, and is then closed.
+- **What an observer still sees** is what they see with ssh: that the two machines talk, how
+  much, and when. They now also see the extra connections and their port.
 
 ---
 
@@ -200,6 +290,7 @@ xs-helper: path direct Ip(192.168.1.20:47123) rtt 1.67ms
   packets.
 - **`XS_HELPER_TCP=plain` is the exception:** file data goes unencrypted over TCP. Use it only
   on a network you trust. `aes` encrypts it (see below).
+- **`--direct` over ssh** has its own notes: [How safe it is](#how-safe-it-is).
 
 ---
 
@@ -255,6 +346,19 @@ cable, copying 8 files of 256 MiB with xs-rs. No Linux-to-Linux numbers are reco
 - **On this machine (loopback):** a push, a pull and a 4-stream push of a 20 MB file and 200
   small files each finished in about 110 ms, over a direct path.
 
+**`--direct` over ssh,** 2026-12-08, from freya (x86-64) to neo (aarch64) over a 1 Gb/s LAN,
+4 files of 128 MiB, two runs of each:
+
+| | Push | Pull |
+|---|---|---|
+| ssh | 107–113 MB/s | 107–108 MB/s |
+| `--direct`, 8 connections | 113 MB/s | 113 MB/s |
+
+Both fill the gigabit link, so this shows only that `--direct` works on a real network, through
+a real sshd, at full speed. The gain is expected where ssh's one core is the limit: 10 Gb/s
+and up. The helper's TCP streams above are the same idea and beat ssh on the pull there. No
+10 Gb/s figure for `--direct` itself is recorded yet.
+
 ---
 
 ## Limits
@@ -268,6 +372,9 @@ cable, copying 8 files of 256 MiB with xs-rs. No Linux-to-Linux numbers are reco
 - **QUIC through iroh is slower than ssh on a fast LAN.** For speed there, use ssh, or the
   helper's parallel TCP streams.
 - **With the C++ `xs` as `--program`** it works, without data streams.
+- **`--direct` needs a route from the client to the address sshd sees** (no jump host, no NAT
+  in between) and xs-rs on both ends. Otherwise it falls back to ssh. It does nothing for
+  `--list-only`, local copies or `iroh:` addresses.
 
 ---
 
@@ -279,6 +386,9 @@ cable, copying 8 files of 256 MiB with xs-rs. No Linux-to-Linux numbers are reco
 | Data streams in xs-rs: pipes, the hello bit | `DataStreams` in `rs/xs-rs/src/main.rs` |
 | Data streams: sending and receiving | `data_tx`, `finish_data` in `rs/xs-rs/src/transfer/sender.rs`; `data_reader` in `rs/xs-rs/src/transfer/receiver.rs` |
 | The helper: keys, listener, connect, TCP streams | `rs/xs-helper/src/main.rs` (its header comment has the wire format) |
+| `--direct`: listening, the key check, sealed records | `rs/xs-rs/src/direct.rs` (its header comment has the wire format) |
+| `--direct`: when it is asked for and settled | `serve_direct`, `request_direct` and `data_streams` in `rs/xs-rs/src/main.rs` |
+| `--direct` tests | `rs/xs-rs/tests/direct.rs` (through `tests/fakessh.sh`, with `SSH_CONNECTION` set) and the unit tests in `direct.rs` |
 | The UDP prototype | `rs/xs-blast/` |
 | Benchmarks | `rs/xs-helper/bench.sh`, `quic-bench.sh`, `tcp-bench.sh`, `linux-bench.sh`; `rs/xs-blast/compare.sh` |
 | The media-source design that builds on this | `mc.md` |
@@ -288,6 +398,18 @@ cable, copying 8 files of 256 MiB with xs-rs. No Linux-to-Linux numbers are reco
 `iroh` branch does not agree on it with this one. xs-rs advertises it only when the transport
 handed it data streams: `XS_DATA_STREAMS=N` on a client, or `XS_DATA_OUT_FDS` and
 `XS_DATA_IN_FDS` from the helper on a server.
+
+**`--direct` on the wire.** Feature bit `DIRECT_TCP` is `1 << 49`. A client sets it for
+`--direct`. A server keeps it only when `SSH_CONNECTION` gives it an address. After the
+configuration frames (not for a listing), the client sends `DIRECT_REQUEST` (66: streams, port).
+The server answers `DIRECT_OFFER` (67: address, port, 32-byte key; port 0 declines). The client
+then sends `DIRECT_DONE` (68: one byte, 1 if every connection came up). Each connection
+carries a one-byte stream index in the clear, then records: a u32 little-endian length and an
+AES-256-GCM record whose plaintext starts with its kind (data, end, hello, ack). The nonce is
+the direction, the index and a counter. From there, DATA frames flow as with `DATA_STREAMS`,
+one stream per sending worker. When both bits are negotiated and the direct connections came
+up, they are used instead of the transport's pipes. The cipher is `ring`, pinned in
+`rs/xs-rs/Cargo.toml`.
 
 **Data streams on the wire.** With the bit agreed, each sending worker puts its DATA frames on
 its own stream. Listings, NEEDs, xattr value streams, any DATA block that uses one, and the end
