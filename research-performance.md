@@ -469,7 +469,7 @@ Work:
 
 Work:
 
-- **Create directories as their files arrive** on slow-IOPS destinations. Creating every directory first costs about 40% more card writes and a third of the card's rate on a one-file-per-directory tree (§14). Target: tar's write-IO count.
+- **Create directories as their files arrive** on slow-IOPS destinations. Creating every directory first costs about 40% more card writes and a third of the card's rate on a one-file-per-directory tree (§14). *Done in 7db41ced: 67% → 89% of the card ceiling. The remaining gap to tar is about 13% more write IOs.*
 - **Choose the worker count from the machine.** The receiver's 4 workers were tuned on a Mac with 10 fast cores, and there -j8 was already worse than -j4. Sweep -j1 to -j4 on the Pi. Then size the default from the core count and measured write latency: add workers while files per second still rises.
 - **Cheaper stats.** Use `statx` with only the fields the comparison needs. Read directories with `getdents64` into large buffers.
 - **Sort `lstat` by inode number** for no-op and incremental runs. On ext4 the inode table is laid out by inode number, so stat order sets how many card reads a directory costs. Measure W6 no-op with and without.
@@ -657,3 +657,25 @@ and 7 MiB.
 - **PI-0 remaining:** the real Zero (calibrate `CORE_PCT`, the card model and the link),
   PI-1's scenario corpora, and no-op and incremental runs, where the per-file stat path,
   not the card, should bind.
+
+### Follow-up: directories made with their own listing (7db41ced)
+
+The receiver now makes a new subdirectory in its own `generate`, just before it asks for
+that directory's files, rather than in its parent's, with all of its siblings. A directory
+that gets no DIR frame of its own (a mount point under -x, a directory without -r) is
+still made at once. The sender sends a frame even for a directory it cannot read, and the
+unreadable-source test checks this, including from a C++ sender.
+
+| | Before | After | tar |
+|---|---|---|---|
+| Local copy on the stand-in, 3 runs (`lazy-mkdir-local.txt`) | 125.5–135.4 s, 73–75k write IOs | 100.2–101.6 s, 50–57k | 90.9–93.0 s, 47–51k |
+| Over the shaped link, median of 3 (`lazy-mkdir-wifi.jsonl`) | 132.4 s (67% of the card ceiling), 72.5k | 99.3 s (89%), 52.1k | 86.7 s, 45.9k |
+| csearchv3 to the Mac at -j4, 4 rounds (`lazy-mkdir-mac.txt`) | 118.3–137.1 s, median 129.9 | 131.6–138.5 s, median 133.6 | — |
+
+On the Pi model this is 25% faster, and the write count is within 13% of tar's. On the Mac
+the paired differences run from +14.8 s to −0.6 s, while the old receiver alone drifted
+from 118 to 137 s across rounds. So any cost on APFS is a few percent at most, inside the
+noise. One thing is consistent there and not explained: freya's system CPU is 1–8 s
+higher with the new order. The new order is the default on every platform. The rest of
+the gap to tar (52k against 46k IOs, and 99 s against 87 s) is the next per-file item for
+PI-5.

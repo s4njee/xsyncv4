@@ -1,0 +1,13 @@
+Local copies on neo inside the zero profile, as in directory-order.txt, 2026-12-07: the receiver before
+7db41ced (every new subdirectory made with its parent's listing, 'eager') and at 7db41ced (made
+with its own listing, 'lazy'), with tar for reference, interleaved.
+
+eager 125.54s io_wbytes=340500480 io_wios=74640  files=26224
+lazy 100.15s io_wbytes=238850048 io_wios=49819  files=26224
+tar 91.371s io_wbytes=229249024 io_wios=47476  files=26224
+eager 130.90s io_wbytes=333475840 io_wios=72926  files=26224
+lazy 100.65s io_wbytes=269369344 io_wios=57271  files=26224
+tar 90.935s io_wbytes=242495488 io_wios=50709  files=26224
+eager 135.44s io_wbytes=332435456 io_wios=72673  files=26224
+lazy 101.61s io_wbytes=249409536 io_wios=52399  files=26224
+tar 92.975s io_wbytes=232321024 io_wios=48223  files=26224

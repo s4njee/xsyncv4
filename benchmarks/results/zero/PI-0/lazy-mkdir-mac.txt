@@ -1,0 +1,13 @@
+csearchv3 initial copies freya -> MacBook Pro (5 Gb/s, APFS), xs-rs -az -j4, 2026-12-07. 'direct' is
+the receiver at b5c2eb7e (subdirectories made with the parent's listing), 'lazy' at 7db41ced (made
+with their own). Each round runs direct then lazy; 1,345,908 files arrived in every run.
+Wall and freya-side CPU from bench/run.py.
+
+direct-j4-initial-1            initial    wall   125.24s  user   28.78s  sys   59.16s  exit 0
+lazy-j4-initial-1              initial    wall   131.62s  user   30.94s  sys   64.75s  exit 0
+direct-j4-initial-2            initial    wall   118.29s  user   30.45s  sys   69.86s  exit 0
+lazy-j4-initial-2              initial    wall   133.10s  user   31.90s  sys   70.52s  exit 0
+direct-j4-initial-3            initial    wall   137.13s  user   30.36s  sys   69.17s  exit 0
+lazy-j4-initial-3              initial    wall   138.47s  user   33.57s  sys   76.00s  exit 0
+direct-j4-initial-4            initial    wall   134.61s  user   30.81s  sys   67.50s  exit 0
+lazy-j4-initial-4              initial    wall   134.01s  user   32.94s  sys   75.38s  exit 0
