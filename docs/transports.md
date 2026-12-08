@@ -12,6 +12,7 @@ how xs works inside.
 | Which transport to use | [At a glance](#at-a-glance) |
 | ssh, and what xs-rs runs on the far side | [ssh](#ssh) |
 | File data on its own TCP connections, with ssh for the login (`--direct`) | [Direct TCP beside ssh](#direct-tcp-beside-ssh) |
+| Copying from one server to another (`hostA:src/ hostB:dst/`) | [Between two hosts](#between-two-hosts) |
 | What iroh and QUIC are, and why they help | [iroh and QUIC](#iroh-and-quic) |
 | Setting up a machine to receive over iroh | [Setting up iroh](#setting-up-iroh) |
 | `iroh:` addresses | [Copying over iroh](#copying-over-iroh) |
@@ -23,9 +24,9 @@ how xs works inside.
 | Code, wire format and tests | [For developers](#for-developers) |
 
 > [!NOTE]
-> **Status.** `iroh:` addresses, `xs-helper` and data streams are on branch
-> `features/f1-zfs-journal`, merged there from the `iroh` branch, and `--direct` was built there.
-> None of it is in a release yet.
+> **Status.** `iroh:` addresses, `xs-helper`, data streams and `--direct` are in `main`, merged
+> from branch `features/f1-zfs-journal` on 2026-12-08. Copying between two hosts is on that
+> branch and not merged yet. None of it is in a release yet.
 > `xs-helper` is not built by default (see [Setting up iroh](#setting-up-iroh)).
 
 ---
@@ -38,6 +39,7 @@ how xs works inside.
 | ssh | `host:PATH` | The usual case: you can already ssh to the machine | sshd and xs-rs |
 | ssh with `--direct` | `--direct host:PATH` | A fast network (10 Gb/s and up) where ssh's encryption is what limits the copy | sshd and xs-rs, and a TCP port the client can reach |
 | iroh | `iroh:ID/PATH` | No ssh login, no port forward or VPN, a laptop or machine behind NAT, a changing network | `xs-helper listen` and xs-rs |
+| Between two hosts | `hostA:PATH hostB:PATH` | Copying from one server to another, run from your own machine | sshd and xs-rs on both |
 | rsync fallback | `host:PATH` | The far side has no xs-rs: xs-rs runs rsync for you | rsync |
 
 ssh is the fastest and the most tested. Use iroh to reach a machine you otherwise could
@@ -148,6 +150,72 @@ line says why and ends with `file data stays on ssh`:
   connections are being set up, at most 10 seconds, and is then closed.
 - **What an observer still sees** is what they see with ssh: that the two machines talk, how
   much, and when. They now also see the extra connections and their port.
+
+---
+
+## Between two hosts
+
+rsync refuses a copy whose source and destination are both on other machines. xs-rs runs it
+from your machine:
+
+```bash
+xs-rs -a nas:/data/photos/ vps:/backup/photos/            # through your machine
+xs-rs -a --direct nas:/data/photos/ vps:/backup/photos/   # from host to host, when it can
+```
+
+Use it when you can ssh to both servers but they have no login on each other. You would
+otherwise have to copy each server's ssh key to the other or forward your ssh agent.
+
+### What happens
+
+1. xs-rs starts xs-rs on both hosts over ssh: a receiver on the destination's host (B), then a
+   sender on the source's host (A). Each one runs as it would for an ordinary push or pull.
+2. Your machine passes everything between them. Neither server can tell that the other end
+   is not you.
+3. B's file list output (`-v`, `-i`), progress, errors and `--stats` are printed on your
+   machine, as for a push.
+
+Without `--direct`, the file data goes A → your machine → B, over both ssh connections. That
+is fine on a LAN or when your machine sits next to the servers. From a laptop on a home
+connection, every byte goes down to the laptop and back up again.
+
+With `--direct`, A listens as it would for `--direct` (at the address your ssh reached it on)
+and B connects to it: the file data goes straight from A to B, sealed as in
+[How safe it is](#how-safe-it-is). Only the file lists and requests still pass through your
+machine. If B cannot reach that address, xs-rs says so in one line and the data goes
+through your machine instead.
+
+Since B connects out to A, `--direct` also works when only A accepts connections. Copying
+from a public server down to a NAS behind a home router works; the other way round does not.
+
+### What you need
+
+- **ssh from your machine to both hosts,** and xs-rs on both. There is no rsync fallback
+  here, since rsync cannot do this either. One ssh host and one `iroh:` address is refused.
+  Two `iroh:` addresses go the same way as two ssh hosts, but that has not been tested yet.
+- **All the sources on one host.** `hostA:x hostA:y hostB:dst/` works; sources on two hosts, or
+  on your machine and a host, are refused.
+- **For `--direct`, a route from B to the address your ssh reached A at.** If you reach A by
+  a name that only works from your machine (an entry in your `/etc/hosts`, a VPN address, a
+  `ProxyJump`), B probably cannot use it. Reach A by an address B can use too.
+
+### What you see
+
+| Message | Why |
+|---|---|
+| `--direct: from the receiving host, no connection to ADDR:PORT: ...; file data passes through this machine` | B cannot reach A at the address your ssh used: a firewall, NAT or a private address in between |
+| `--direct: the sending host cannot offer it ...; file data passes through this machine` | A's xs-rs is older, or it was not started by sshd |
+| `--direct: the receiving host's xs-rs cannot connect for it; ...` | B's xs-rs is older than this feature |
+| `a copy to another host takes its sources from one host, or from this machine: not both` | Some sources are local and some remote |
+| `the sources of a copy between two hosts must all be on one host` | Sources on two different hosts |
+| `--journal and --watch run on the source's host: run them there, as a push` | `--journal` and `--watch` need the source on your machine |
+
+`-vv` says where the file data goes: `file data passes through this machine`, or
+`--direct: file data on 8 TCP connections from the receiving host to ADDR`.
+
+In `--stats`, "Total bytes sent" and "received" count what passed through your machine, in
+both directions. Without `--direct`, each is about the size of the copied data. With it, they
+are only the lists and requests. The file counts and sizes are B's.
 
 ---
 
@@ -426,6 +494,10 @@ and up. The helper's TCP streams above are the same idea and beat ssh on the pul
 - **`--direct` needs a route from the client to the address sshd sees** (no jump host, no NAT
   in between) and xs-rs on both ends. Otherwise it falls back to ssh. It does nothing for
   `--list-only`, local copies or `iroh:` addresses.
+- **Between two hosts,** both must be reached the same way (ssh or `iroh:`), with all the
+  sources on one of them. `--journal`, `--watch` and the rsync fallback are not available.
+  With an older xs-rs on the receiving host, `--stats` shows 0 for its file counts and sizes.
+  It has been tested through a stand-in for ssh on one machine, not yet between two real hosts.
 
 ---
 
@@ -443,6 +515,8 @@ and up. The helper's TCP streams above are the same idea and beat ssh on the pul
 | Post-quantum in the helper: group order, the check after each handshake | `crypto_provider` and `KeyExchange` in `rs/xs-helper/src/main.rs`; its tests run two endpoints on loopback |
 | `--require-pq` tests | `rs/xs-rs/tests/post_quantum.rs` (a fake `ssh` that answers `-Q kex`) |
 | `--direct` tests | `rs/xs-rs/tests/direct.rs` (through `tests/fakessh.sh`, with `SSH_CONNECTION` set) and the unit tests in `direct.rs` |
+| Between two hosts: starting both servers, passing frames, `--direct` from host to host | `rs/xs-rs/src/relay.rs`; `open_peer` and `configure_peer` (the client's half of the handshake, shared with ordinary runs) and `connect_for_relay` in `rs/xs-rs/src/main.rs` |
+| Between-two-hosts tests | `rs/xs-rs/tests/between_hosts.rs` (fakessh for both hosts; one host in a network namespace of its own, `unshare -rn`, for the unreachable case) |
 | The UDP prototype | `rs/xs-blast/` |
 | Benchmarks | `rs/xs-helper/bench.sh`, `quic-bench.sh`, `tcp-bench.sh`, `linux-bench.sh`; `rs/xs-blast/compare.sh` |
 | The media-source design that builds on this | `mc.md` |
@@ -464,6 +538,21 @@ the direction, the index and a counter. From there, DATA frames flow as with `DA
 one stream per sending worker. When both bits are negotiated and the direct connections came
 up, they are used instead of the transport's pipes. The cipher is `ring`, pinned in
 `rs/xs-rs/Cargo.toml`.
+
+**Between two hosts on the wire.** Each server gets the HELLO it would get from an ordinary
+client: the receiver one for a push, the sender one for a pull. Bits that only one end acts on
+(progress acknowledgments, sparse, fsync, the dest index and so on) may differ between them.
+All others must match, or the receiver is started again with the sender's set. The client
+passes every frame on, except the receiver's OUTPUT, PROGRESS and TOTALS, which it keeps, and
+non-fatal MSG frames, which it prints. A fatal MSG is printed and passed on without its text,
+so the other server stops without printing it a second time. Two xs-rs-only bits go to the
+receiver only. `TOTALS` (`1 << 51`) asks it to send its `--stats` counts in a TOTALS frame (70)
+before DONE. `DIRECT_RELAY` (`1 << 50`, with `--direct`) makes it wait, after the configuration
+frames, for DIRECT_CONNECT (69). That frame holds a u32 big-endian stream count, then the
+sender's DIRECT_OFFER. The receiver connects as a `--direct` client would and answers
+DIRECT_DONE: one byte, then the reason as text when it is 0. The client passes the byte on to
+the sender as its own DIRECT_DONE. A sender that cannot offer is skipped: the receiver gets a
+declined offer (port 0).
 
 **Crypto libraries.** `xs-helper` and `xs-blast` use aws-lc-rs: iroh with its `tls-aws-lc-rs`
 feature in place of `tls-ring`, and aws-lc-rs's `aead` for their own AES-256-GCM. aws-lc-rs has

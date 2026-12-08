@@ -202,6 +202,7 @@ xs-rs -a --chown=www:www src/ host:/srv/     # set ownership on the receiver
 xs-rs -a --bwlimit=20M --timeout=60 src/ host:/dst/
 xs-rs -a -j 8 src/ dst/                      # pin the worker count
 xs-rs -r host:/srv/www/                      # one path and no destination lists it, as rsync's ls -l
+xs-rs -a --direct nas:/data/ vps:/backup/    # between two hosts, which rsync refuses; --direct sends host to host
 ```
 
 ### Options

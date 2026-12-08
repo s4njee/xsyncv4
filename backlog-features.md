@@ -282,6 +282,23 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** M with the relay. L with direct connections.
 
+**Status (2026-12-08): done, both parts.** Branch `features/f1-zfs-journal`, not merged into `main` yet.
+
+- **Built:** `xs-rs hostA:src/ hostB:dst/`. The client starts a receiver on B and a sender on A, each with the HELLO an ordinary push or pull would send, and passes the frames between them. Neither server knows it is relayed.
+  - The receiver's file events (`-v`, `-i`), progress and messages are printed on the client, as for a push.
+  - Its `--stats` counts come in a new TOTALS frame (feature bit `1 << 51`).
+- **Direct, as the sketch asked:** with `--direct`, A listens as F9 does and B connects to it (new DIRECT_CONNECT frame, bit `1 << 50`). Only the control frames pass through the client: about 12 KB for a 30 MB tree. When B cannot reach A, or either side is too old, one line says so and the data goes through the client.
+- **The client's handshake** was pulled out of `run_client` into `open_peer` and `configure_peer`, shared by ordinary runs and the relay.
+- **Tested** (`rs/xs-rs/tests/between_hosts.rs`) through fakessh on one machine:
+  - a copy, an update with `--delete` and `-i`, and `--stats`;
+  - `--direct`, its fallback when A cannot offer, and its fallback when B cannot reach A (B in its own network namespace);
+  - a missing source (exit 23), refused source mixes, and a write error on B (exit 11, no hang, with and without `--direct`).
+- **Not done:**
+  - A run between two real hosts: neo was offline, and this machine has no ssh login to itself.
+  - Two `iroh:` hosts (should work, untested). One `iroh:` host with one ssh host is refused.
+  - `--journal` and `--watch` (they need the source on the client).
+- **Docs:** [docs/transports.md](docs/transports.md#between-two-hosts).
+
 ### F12. Object storage as an endpoint
 
 **For.** Off-site copies to S3-compatible storage, B2 or R2.

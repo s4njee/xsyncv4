@@ -1,8 +1,8 @@
 # xsync features
 
 What xs-rs does today, grouped by what a user wants from it, with the features that are being built
-or planned shown in the same places. Written 2026-12-08 against the source tree: `main` plus the
-unreleased work on `rs/p2`. The 0.1.0 release predates much of it.
+or planned shown in the same places. Written 2026-12-08 against the source tree: `main` (which has
+had branch `features/f1-zfs-journal` merged) plus the unreleased work on `rs/p2`. The 0.1.0 release predates much of it.
 
 xs-rs (in `rs/`) is the maintained implementation. The C++ `xs` in `src/` is deprecated and kept as
 the wire-protocol reference and interop peer; its own features are in [reference.md](reference.md).
@@ -63,7 +63,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Dry run | `-n`, `--dry-run` | Available | Ends with `would transfer N files (SIZE), delete M`. Pushing one needs a receiver that confirms it honours `-n`; xs-rs refuses to push to one that doesn't (exit 4) |
 | List instead of copy | `--list-only`, or one path with no destination | Available | rsync's `ls -l` style, locally or from a server; opens no file |
 | Wildcards in remote sources | `host:'dir/*.log'` | Planned (P1-8) | |
-| Remote to remote | `hostA:src/ hostB:dst/` | Planned (F11) | |
+| Remote to remote | `hostA:src/ hostB:dst/`, with `--direct` to skip this machine | Branch (`features/f1-zfs-journal`) | rsync refuses it. Your machine starts a sender on A and a receiver on B and passes everything between them, so the file data goes through it. With `--direct`, B connects to A and the data goes from host to host, falling back to your machine if B cannot reach A. See [transports.md](transports.md#between-two-hosts) |
 | Archives as source or destination | `src/ host:backup.tar.zst` | Planned (F21) | The C++ engine packed archives |
 | Block devices and disk images | | Planned (F23) | Sparse-aware, with delta against the previous image |
 | Object storage (S3-compatible) | | Planned (F12) | |
@@ -94,7 +94,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Ignore times | `-I` | Available | |
 | Whole files, no delta | `-W` | Available | |
 | Change journals as the source of the walk | | Planned (F1) | ZFS, btrfs, FSEvents, NTFS USN |
-| A persistent index of the destination | `--dest-index` | Branch (`features/f1-zfs-journal`) | See section 13 |
+| A persistent index of the destination | `--dest-index` | Available | See section 13 |
 
 ## 4. Deleting
 
@@ -203,10 +203,10 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | ssh options | `-4`, `-6`, `--port`, `--contimeout`, `-M` | Planned (P2-8) | |
 | Filename conversion | `--iconv` | Planned (P2-9) | |
 | Serve a tree to many small requests | `xs-rs --serve-fs` | Branch (`mount/serve-fs`) | The request/response mode behind the mount (section 15) |
-| iroh/QUIC transport | `iroh:ID/PATH`, `iroh:ID:PATH`; `xs-helper listen --allow ID` on the far side | Branch (`features/f1-zfs-journal`) | Dial a machine by public key, through NAT or a relay, QUIC with TLS 1.3, no sshd. Through `xs-helper`, built with `cargo build -p xs-helper`. Slower than ssh on a fast LAN so far. See [transports.md](transports.md) |
-| File data on several streams | `XS_DATA_STREAMS=N` (iroh only) | Branch (`features/f1-zfs-journal`) | One stream per sending worker beside the control stream (feature bit `DATA_STREAMS`). See [transports.md](transports.md#going-faster) |
-| Direct TCP beside ssh, several streams | `--direct`, `--direct-port=N` | Branch (`features/f1-zfs-journal`) | ssh logs in and carries the listings; file data goes on one TCP connection per sending worker (up to 16) to the address ssh reached, each sealed with AES-256-GCM under a key made for that transfer and handed over inside ssh. Falls back to ssh by itself when the port is blocked. Over iroh, `xs-helper` has its own form (`XS_HELPER_TCP=plain\|aes`). See [transports.md](transports.md#direct-tcp-beside-ssh) |
-| Post-quantum key exchange | default; `--require-pq` to refuse a classical one; `xs-helper listen --require-pq` | Branch (`features/f1-zfs-journal`) | iroh: X25519MLKEM768 through rustls on aws-lc-rs. ssh: OpenSSH's own (`mlkem768x25519-sha256` from 10.0, `sntrup761x25519-sha512` from 9.0); `--require-pq` passes only those as `KexAlgorithms` and turns off the rsync fallback. Identities and signatures stay ed25519. See [transports.md](transports.md#post-quantum-key-exchange) |
+| iroh/QUIC transport | `iroh:ID/PATH`, `iroh:ID:PATH`; `xs-helper listen --allow ID` on the far side | Available | Dial a machine by public key, through NAT or a relay, QUIC with TLS 1.3, no sshd. Through `xs-helper`, built with `cargo build -p xs-helper`. Slower than ssh on a fast LAN so far. See [transports.md](transports.md) |
+| File data on several streams | `XS_DATA_STREAMS=N` (iroh only) | Available | One stream per sending worker beside the control stream (feature bit `DATA_STREAMS`). See [transports.md](transports.md#going-faster) |
+| Direct TCP beside ssh, several streams | `--direct`, `--direct-port=N` | Available | ssh logs in and carries the listings; file data goes on one TCP connection per sending worker (up to 16) to the address ssh reached, each sealed with AES-256-GCM under a key made for that transfer and handed over inside ssh. Falls back to ssh by itself when the port is blocked. Over iroh, `xs-helper` has its own form (`XS_HELPER_TCP=plain\|aes`). See [transports.md](transports.md#direct-tcp-beside-ssh) |
+| Post-quantum key exchange | default; `--require-pq` to refuse a classical one; `xs-helper listen --require-pq` | Available | iroh: X25519MLKEM768 through rustls on aws-lc-rs. ssh: OpenSSH's own (`mlkem768x25519-sha256` from 10.0, `sntrup761x25519-sha512` from 9.0); `--require-pq` passes only those as `KexAlgorithms` and turns off the rsync fallback. Identities and signatures stay ed25519. See [transports.md](transports.md#post-quantum-key-exchange) |
 | A long-running server with keys and exports | `xs-rs serve` | Planned (F10) | |
 | Windows as a sender and receiver | | Planned (F13) | |
 
@@ -251,9 +251,9 @@ stats the destination in full.
 
 | Feature | Use | Status | Notes |
 |---|---|---|---|
-| Change journals as the source of the walk | `--journal` | Branch (`features/f1-zfs-journal`) for ZFS; Planned (F1) for the rest | Lists only the directories `zfs diff` names since the last clean run. See [zfs.md](zfs.md) |
-| A persistent index of the destination | `--dest-index` | Branch (`features/f1-zfs-journal`) | The receiver keeps each directory's listing between runs and stats a directory once instead of every entry in it. Works on any filesystem. Needs that nothing but xs-rs changes files in place in the destination. See [zfs.md](zfs.md#dest-index) |
-| Watch mode: continuous one-way sync | `--watch`, `--watch-delay=SECONDS` | Branch (`features/f1-zfs-journal`) | Copies once, then copies what inotify sees change, a second after the source goes quiet. Linux; elsewhere a full check every minute. Local copies and pushes. Pairs with `--dest-index`. See [watch.md](watch.md) |
+| Change journals as the source of the walk | `--journal` | Available for ZFS; Planned (F1) for the rest | Lists only the directories `zfs diff` names since the last clean run. See [zfs.md](zfs.md) |
+| A persistent index of the destination | `--dest-index` | Available | The receiver keeps each directory's listing between runs and stats a directory once instead of every entry in it. Works on any filesystem. Needs that nothing but xs-rs changes files in place in the destination. See [zfs.md](zfs.md#dest-index) |
+| Watch mode: continuous one-way sync | `--watch`, `--watch-delay=SECONDS` | Available | Copies once, then copies what inotify sees change, a second after the source goes quiet. Linux; elsewhere a full check every minute. Local copies and pushes. Pairs with `--dest-index`. See [watch.md](watch.md) |
 
 ## 14. Backup, history and verification
 
@@ -285,7 +285,7 @@ stats the destination in full.
 | Pause, resume, restart after a crash | | Planned (F19) | |
 | Live dashboard and runtime controls | | Planned (F20) | |
 | Background mode | low CPU and IO priority | Planned (D2) | |
-| Keep a copy in step all the time, as a service | `--watch` under systemd | Branch (`features/f1-zfs-journal`) | A user unit, retries after failures, exit 0 when stopped. See [watch.md](watch.md#as-a-service) |
+| Keep a copy in step all the time, as a service | `--watch` under systemd | Available | A user unit, retries after failures, exit 0 when stopped. See [watch.md](watch.md#as-a-service) |
 
 ## 17. Filesystem-specific features
 
@@ -295,8 +295,8 @@ and what to do when it falls back.
 
 | Feature | Use | Status | Notes |
 |---|---|---|---|
-| ZFS: list only what changed since the last run | `--journal` | Branch (`features/f1-zfs-journal`) | Snapshots the source's dataset and asks `zfs diff`. Needs `zfs allow ... snapshot,destroy,mount,diff`. See [zfs.md](zfs.md) |
-| ZFS: skip the destination's listing on an unchanged run | `--journal --dest-index` | Branch (`features/f1-zfs-journal`) | Together they turn a no-change run into a few stats on each side. `--dest-index` itself works on any filesystem. See [zfs.md](zfs.md#dest-index) |
+| ZFS: list only what changed since the last run | `--journal` | Available | Snapshots the source's dataset and asks `zfs diff`. Needs `zfs allow ... snapshot,destroy,mount,diff`. See [zfs.md](zfs.md) |
+| ZFS: skip the destination's listing on an unchanged run | `--journal --dest-index` | Available | Together they turn a no-change run into a few stats on each side. `--dest-index` itself works on any filesystem. See [zfs.md](zfs.md#dest-index) |
 | ZFS: snapshot the destination after a run, or copy from a snapshot of the source | `--snapshot-dest`, `--snapshot-source` | Planned (F4) | See [zfs.md](zfs.md#planned) |
 | btrfs: list only what changed | `--journal` | Planned (F1) | `btrfs subvolume find-new` |
 | APFS: list only what changed | `--journal` | Planned (F1) | FSEvents history |
