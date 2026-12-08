@@ -27,6 +27,7 @@ Rust is the only implementation under development, so everything here is about `
   - §14. PI-0 on a stand-in: first ceilings and baselines
   - §15. PI-2, first step: S1, R1 and R2
   - §16. PI-2, second step: S3, and what the sender holds besides listings
+  - §17. PI-2, third step: the sender's allocator (M5)
 
 # Part I: Memory on the LAN
 
@@ -285,7 +286,7 @@ A1 and A2 only pay off once S1 to R3 have removed tree-sized retention. Do them 
 2. ~~**R2 and R1.**~~ Done: the receiver on the Mac went from 1.4–1.5 GB to 290–333 MiB on csearchv3 (§15).
 3. ~~**S3.**~~ Done (§16): the stand-in's receiver went from 113–158 MiB to about 40 on 400k-file copies. S2 can wait: with the window, few listings are alive at once.
 4. **R3.** About 200 MiB of what remains on csearchv3 is one `FinalDir` for each of its 472k directories. The Mac's receiver stayed near 320 MiB with S3.
-5. **A2 before A1.** The sender's remaining peaks on real trees are glibc arena retention of 1 MiB DATA buffers (§16). Reuse the buffers.
+5. ~~**A2.**~~ Done (§17): two glibc arenas and reused DATA buffers took the sender's local csearchv3 peak from 241–249 MiB to 145–181, at the same speed.
 6. **A1.**
 
 Each step is measured on the csearchv3 initial and no-op runs. Wall time must not regress by more than run-to-run noise (±2 s on the initial copy, ±1 s on no-op).
@@ -440,7 +441,7 @@ Work:
 
 **Done when:** W6 (backup dataset size) and W7 complete on the Pi with peak RSS under 64 MiB. Peak RSS also stays flat between a 100k-entry and a 1M-entry synthetic tree.
 
-**Status (2026-12-08):** S1, R1, R2 (§15) and S3 (§16) are in. On the stand-in the receiver peaks at 13 MiB on a 400k-file no-op, 43–54 MiB on the small corpus, about 40 MiB on 100k–400k-file copies, and 49 and 76 MiB on a 1M-file copy. Next: reuse DATA buffers (the allocator, A2), size buffers by link rate, then R3.
+**Status (2026-12-08):** S1, R1, R2 (§15), S3 (§16) and the sender's allocator (§17) are in. On the stand-in the receiver peaks at 13 MiB on a 400k-file no-op, 43–54 MiB on the small corpus, about 40 MiB on 100k–400k-file copies, and 49 and 76 MiB on a 1M-file copy. Next: size buffers by link rate, then R3. The allocator change is not yet measured on the stand-in.
 
 ### PI-3 · Spend freya's CPU to save Wi-Fi bytes
 
@@ -546,7 +547,7 @@ Work:
 ## 13. Order of work
 
 1. **PI-0 and PI-1.** Without ceilings and corpora, no result can be judged.
-2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. S1, R1, R2 and S3 are done (§15, §16). The allocator, rate-sized buffers and R3 are next.
+2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. S1, R1, R2, S3 and the sender's allocator are done (§15–§17). Rate-sized buffers and R3 are next.
 3. **PI-3.** The biggest lever on a slow link, and its CPU is spent on freya.
 4. **PI-5, then PI-4.** The first breakdown (§14) puts the per-file path first: the card binds small files and the receiver's directory order wastes a third of it, while large files already reach 95% of the link.
 5. **PI-7 and PI-6.**
@@ -874,3 +875,62 @@ RTT is still to be measured (backlog-optimize L2).
   1. Reuse DATA buffers, for the allocator (M5).
   2. Size the outbox and queues by link rate (M6). 48 MiB is a tenth of the Pi's RAM.
   3. R3, for trees with many directories.
+
+## 17. PI-2, third step: the sender's allocator (M5)
+
+Done in ee501220. §16 found that the sender's csearchv3 peak is set by glibc, not by what the
+sender holds: about 70 MiB was live at the peak against 210–245 MiB resident.
+
+### What changed
+
+- **Two malloc arenas.** At startup, on Linux with glibc, xs-rs calls `mallopt(M_ARENA_MAX, 2)`
+  unless `MALLOC_ARENA_MAX` is already set. By default glibc gives each thread its own arena,
+  up to eight per core, and memory freed in one arena serves only that arena. DATA buffers are
+  built by workers and freed by the writer thread, so they strand memory across arenas.
+- **Reused buffers.** A small pool (`buffers.rs`, at most 32 MiB held) takes back written
+  payloads, file-read buffers and compression scratch.
+- **Frames at their size.** Compression goes into a reused buffer and is sent as a copy at its
+  own size. A small block (an idle worker's flush) is sent as a copy and the worker keeps its
+  buffer. The outbox counts frames by capacity, which is what they hold.
+- **One zstd context per thread**, instead of one created and freed for every frame.
+
+### Results
+
+Local csearchv3 copy, sender peak and wall time (`benchmarks/results/zero/PI-2/m5/local/`):
+
+| Sender | Peak RSS, MiB | Wall, s |
+|---|---|---|
+| s3c (§16), glibc as it is | 239–249 (7 runs) | 66–75 |
+| m5 pool alone, glibc as it is | 199–250 (8 runs) | 64–80 |
+| m5 with `malloc_trim(0)` every second | 220 | 66 |
+| m5 with `MALLOC_MMAP_THRESHOLD_=262144` | 120 | 81 |
+| m5 with mimalloc | 231–308 | 74–82 |
+| m5 with `MALLOC_ARENA_MAX=1` | 148, 161 | 70, 77 |
+| m5 with `MALLOC_ARENA_MAX=4` | 161, 211 | 64, 80 |
+| m5 with `MALLOC_ARENA_MAX=2` | 153–184 (5 runs) | 66–76 |
+| **ee501220 (two arenas built in)** | **145, 162, 181** | **74, 64, 73** |
+
+Against s3c in the same alternating set (241, 243, 249 MiB; 68, 71, 72 s), the peak falls by
+a third and wall time does not move. Run-to-run spread on this machine is ±6 s.
+
+- **The pool alone did nothing measurable.** The arena limit is what moved the peak. The pool
+  stays: it did no harm, and with two arenas shared by every thread it keeps most large
+  allocations off their locks. That is not measured on its own.
+- **mimalloc** held more and ran slower. **A pinned mmap threshold** held least but cost
+  every buffer a map and an unmap, 15–25% of wall time. **`malloc_trim`** returns only the
+  top of each heap, which fragmentation keeps in use.
+
+### Not measured
+
+- **The stand-in.** The 1M-file receiver peaked at 49 and 76 MiB with S3, and the spread looks
+  like the same arena effect. The receiver runs the same `mallopt`, so it should narrow. The
+  script is in `benchmarks/results/zero/PI-2/m5/pi.sh`; it has not run, because neo was
+  unreachable after a network change.
+- **The Mac.** macOS has no glibc, so only the pool and the frame changes apply there.
+
+### Next
+
+1. Size the outbox and queues by link rate (M6). 48 MiB is a tenth of the Pi's RAM, and is now
+   most of the sender's live memory.
+2. R3, for trees with many directories.
+3. The stand-in's 1M-file copy, three runs, with this build.

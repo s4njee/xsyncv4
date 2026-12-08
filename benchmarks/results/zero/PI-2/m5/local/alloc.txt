@@ -1,0 +1,9 @@
+base r1 peak=225MiB wall=69910ms rc=0
+mi r1 peak=308MiB wall=82072ms rc=0
+a2 r1 peak=162MiB wall=72408ms rc=0
+base r2 peak=245MiB wall=75496ms rc=0
+mi r2 peak=231MiB wall=80038ms rc=0
+a2 r2 peak=184MiB wall=72834ms rc=0
+base r3 peak=238MiB wall=68713ms rc=0
+mi r3 peak=247MiB wall=73516ms rc=0
+a2 r3 peak=153MiB wall=66300ms rc=0

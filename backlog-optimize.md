@@ -47,7 +47,7 @@ whatever the build.
 | csearchv3 (1.82M entries) to the Mac, receiver peak | 290–333 MiB after S1, R1 and R2 | 1.4–1.5 GB before; rsync 26–64 MB |
 | Pi stand-in, 400k-file copy, receiver peak | 39–43 MiB after S3 | 113–158 MiB before S3 |
 | Pi stand-in, 1M-file copy, receiver peak | 49, 76 MiB | target 64 MiB |
-| csearchv3 sender peak, local copy | 239–247 MiB | 129–139 with the glibc mmap threshold pinned |
+| csearchv3 sender peak, local copy | 145–181 MiB after M5 | 241–249 before |
 | Pi stand-in, small corpus over the shaped link | 89% of the card ceiling | tar 100% |
 | Large files over the shaped link | 95% of the link | every tool 95–96% |
 
@@ -88,17 +88,14 @@ fixed buffers sized for a LAN, and per-file costs on slow storage.
 - **Why.** `Attrs` is in every entry on both ends, in every `FinalDir`, and in every walk task.
 - **Size.** S–M, mechanical.
 
-### M5. Allocator behaviour (A2): reuse DATA buffers
+### M5. Allocator behaviour (A2): two arenas and reused DATA buffers
 
-- **What.** Recycle DATA payload buffers: the writer thread returns each written payload to a small pool, and `flush_data` and the large-file reads take from it. Then measure mimalloc as a build option, and `MALLOC_ARENA_MAX=2`.
-- **On the Mac.** Measure with `footprint` or `vmmap --summary`, not only RSS.
-- **Why. This is now the sender's largest cost on real trees** (research-performance.md §16).
-  - After the first large buffer is freed, glibc raises its mmap threshold, so later 1 MiB DATA buffers come from per-thread arenas, which fragment and do not shrink.
-  - On a local csearchv3 copy the sender peaks at 239–247 MiB. With `MALLOC_MMAP_THRESHOLD_=262144` it peaks at 129–139, but runs 11% slower, because every buffer is then mapped and unmapped.
-  - A pool would get the memory without the cost.
-  - The stand-in's 1M-file receiver peaked at 49 and 76 MiB on identical runs, which looks like the same effect.
-- **Measure.** A local csearchv3 copy (`benchmarks/results/zero/PI-2/s3/local/fast.sh`), peak and wall. Also the stand-in's wide1m copy, three runs.
-- **Size.** M.
+**Done (ee501220).**
+
+- **What it does.** On Linux with glibc, xs-rs limits malloc to two arenas unless `MALLOC_ARENA_MAX` is set. Large buffers are reused through a small pool, compressed frames go out at their own size, and each thread keeps one zstd context.
+- **Results.** A local csearchv3 copy's sender went from 241–249 MiB to 145–181 at the same speed (research-performance.md §17). The arena limit did it; the pool alone did not move the peak.
+- **Rejected.** mimalloc (higher and slower), a pinned mmap threshold (15–25% slower), `malloc_trim` every second (no effect).
+- **Open.** The stand-in's 1M-file receiver (49 and 76 MiB with S3), which should narrow with the same arena limit. Not yet run: neo was unreachable.
 
 ### M6. Size buffers by link rate, from one budget
 
@@ -425,13 +422,13 @@ These make every item above cheaper to decide, and keep wins from regressing.
 
 ## Suggested order
 
-1. **M5 (reuse DATA buffers), then M2 (R3).** The first is most of what is left on the sender, and likely the 1M-file spread on the receiver. The second is most of what is left on the Mac's receiver.
+1. **M2 (R3).** Most of what is left on the Mac's receiver. M5 is done; its stand-in check waits for neo.
 2. **C1 and C2.** Profiles and syscall counts make the CPU items concrete. Without them, C3–C8 are guesses.
 3. **L1 and L2.** Cheap to measure, and they decide whether the S3 window or per-directory round trips limit long links.
 4. **M6 and M7, then W1.** Buffers by rate and the window cap, then the compression ladder. This is the biggest lever on slow links.
 5. **F1 and F2.** The rest of the card gap, and cold no-ops.
 6. **B1.** Local copies, the one row where xs-rs is behind.
-7. **M3, M4 and M5.** Shrink what is left, then measure the allocator.
+7. **M3 and M4.** Shrink what is left.
 8. **G1 and G2** as soon as the first of these lands, so its win stays.
 
 The rest is in order of evidence: measure first, and promote an item when a measurement shows it binds.

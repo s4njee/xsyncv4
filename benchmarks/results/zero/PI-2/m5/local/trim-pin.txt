@@ -1,0 +1,4 @@
+trim r1 peak=220MiB wall=65689ms rc=0
+pin r1 peak=120MiB wall=81254ms rc=0
+trim r2 peak=228MiB wall=76322ms rc=0
+pin r2 peak=108MiB wall=25727ms rc=2
