@@ -1,0 +1,8 @@
+s3-initial-1 rc=0 wall=134786ms
+mem-initial-1 rc=0 wall=123899ms
+s3-initial-2 rc=0 wall=124024ms
+mem-initial-2 rc=0 wall=121315ms
+s3-noop-1 rc=0 wall=24101ms
+mem-noop-1 rc=0 wall=28235ms
+s3-noop-2 rc=0 wall=19210ms
+mem-noop-2 rc=0 wall=19665ms

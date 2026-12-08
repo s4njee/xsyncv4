@@ -1,0 +1,9 @@
+copy1m s3 cpu   wide1m   xs        rep1    80.9s settled=81.2s exit=0 pi_cpu=43.0s rss=49.0MiB cg=403.0MiB files=1000000
+copy1m s3 cpu   wide1m   xs        rep1    76.2s settled=76.4s exit=0 pi_cpu=43.1s rss=76.1MiB cg=402.9MiB files=1000000
+small r1h wifi  small    xs        rep1    83.4s settled=93.3s exit=0 pi_cpu=6.1s rss=49.8MiB cg=401.9MiB files=26224
+small s3 wifi  small    xs        rep1    76.7s settled=95.5s exit=0 pi_cpu=6.3s rss=43.3MiB cg=401.8MiB files=26224
+small r1h wifi  small    xs        rep1    74.4s settled=86.9s exit=0 pi_cpu=6.3s rss=51.2MiB cg=401.3MiB files=26224
+small s3 wifi  small    xs        rep1    75.8s settled=87.6s exit=0 pi_cpu=6.5s rss=54.2MiB cg=402.0MiB files=26224
+wifi=off
+zero=off
+S3-PI2-DONE

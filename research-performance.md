@@ -26,6 +26,7 @@ Rust is the only implementation under development, so everything here is about `
   - §13. Order of work
   - §14. PI-0 on a stand-in: first ceilings and baselines
   - §15. PI-2, first step: S1, R1 and R2
+  - §16. PI-2, second step: S3, and what the sender holds besides listings
 
 # Part I: Memory on the LAN
 
@@ -216,6 +217,8 @@ Count the entries in `SentDir`s that have been sent but not yet NEEDed. When the
 
 With S2 and S3 together, the sender lands around 50 MB here.
 
+**Done (412e6d6c), without S2.** The window is 32k entries, counted until each listing's files have been read. It bounded the receiver as well: the stand-in's 400k-file copies went from 113–158 MiB to about 40. The sender's csearchv3 copy peak did not fall, because what sets it is glibc's retention of DATA buffers, not listings (§16).
+
 ### R1. Bound the reader's DIR intake (receiver, small change)
 
 Charge each queued `ParsedDir` its entry count, as DATA is charged by `data_charge`. The reader then waits in `wait_lanes` when parsed-but-ungenerated entries pass a limit, for example 128k, just as it already waits on `QUEUE_MAX` for DATA.
@@ -280,10 +283,10 @@ A1 and A2 only pay off once S1 to R3 have removed tree-sized retention. Do them 
 
 1. ~~**S1.**~~ Done; see §15.
 2. ~~**R2 and R1.**~~ Done: the receiver on the Mac went from 1.4–1.5 GB to 290–333 MiB on csearchv3 (§15).
-3. **S3, then S2.** The sender's walk window. It now bounds the receiver too: what the receiver still holds while copying is the directories the sender listed ahead of their data.
-4. **R3.** About 200 MiB of what remains on csearchv3 is one `FinalDir` for each of its 472k directories.
-5. **A1.**
-6. **A2**, measured on both hosts.
+3. ~~**S3.**~~ Done (§16): the stand-in's receiver went from 113–158 MiB to about 40 on 400k-file copies. S2 can wait: with the window, few listings are alive at once.
+4. **R3.** About 200 MiB of what remains on csearchv3 is one `FinalDir` for each of its 472k directories. The Mac's receiver stayed near 320 MiB with S3.
+5. **A2 before A1.** The sender's remaining peaks on real trees are glibc arena retention of 1 MiB DATA buffers (§16). Reuse the buffers.
+6. **A1.**
 
 Each step is measured on the csearchv3 initial and no-op runs. Wall time must not regress by more than run-to-run noise (±2 s on the initial copy, ±1 s on no-op).
 
@@ -437,7 +440,7 @@ Work:
 
 **Done when:** W6 (backup dataset size) and W7 complete on the Pi with peak RSS under 64 MiB. Peak RSS also stays flat between a 100k-entry and a 1M-entry synthetic tree.
 
-**Status (2026-12-08):** S1, R1 and R2 are in (§15). The small corpus now peaks at 48 MiB and a 400k-file no-op at 13 MiB. A 400k-file copy still peaks at about 160 MiB, so S3 comes next, then R3.
+**Status (2026-12-08):** S1, R1, R2 (§15) and S3 (§16) are in. On the stand-in the receiver peaks at 13 MiB on a 400k-file no-op, 43–54 MiB on the small corpus, about 40 MiB on 100k–400k-file copies, and 49 and 76 MiB on a 1M-file copy. Next: reuse DATA buffers (the allocator, A2), size buffers by link rate, then R3.
 
 ### PI-3 · Spend freya's CPU to save Wi-Fi bytes
 
@@ -543,7 +546,7 @@ Work:
 ## 13. Order of work
 
 1. **PI-0 and PI-1.** Without ceilings and corpora, no result can be judged.
-2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. S1, R1 and R2 are done (§15). S3 and R3 are next.
+2. **PI-2.** Until memory is bounded, W6 and the larger trees cannot run on the Pi at all. S1, R1, R2 and S3 are done (§15, §16). The allocator, rate-sized buffers and R3 are next.
 3. **PI-3.** The biggest lever on a slow link, and its CPU is spent on freya.
 4. **PI-5, then PI-4.** The first breakdown (§14) puts the per-file path first: the card binds small files and the receiver's directory order wastes a third of it, while large files already reach 95% of the link.
 5. **PI-7 and PI-6.**
@@ -768,3 +771,106 @@ then is both safe and worth it. When files are owed, R1 now lets the reader run.
 
 Against PI-2's 64 MiB: the small corpus (48 MiB) and any no-op of a tree with few
 directories now fit. Copies of large trees do not. S3 comes next, then R3.
+
+## 16. PI-2, second step: S3, and what the sender holds besides listings
+
+Measured 2026-12-08. Raw records are in
+[`benchmarks/results/zero/PI-2/s3/`](benchmarks/results/zero/PI-2/s3/).
+
+### What changed
+
+- **S3 (412e6d6c).** The walk lists no further while the listings sent and not yet finished
+  hold 32k entries. A listing is finished once its NEED is back and every file it asked for
+  has been read, which is when both ends free it. With nothing listed, one listing goes out
+  whatever its size. The gate is in the workers' choice of job, so a worker that may not walk
+  reads instead, and `-j1` cannot wait on itself. A new test copies a tree with one directory
+  larger than the window, and the whole suite and difftest also pass with the window at 16
+  entries. 300 copies of the short-chains tree and 16 wide100k copy/no-op pairs with that
+  16-entry window did not hang.
+- **Range readers bounded (72c24b92).** A lone large file under an explicit `-jN` is read in
+  4 MiB ranges by several threads. They handed ranges over an unbounded channel, so a whole
+  file could wait in memory. Now each reader holds at most two.
+- **The outbox bound made real (a8aea179).** The writer zeroed the queue's byte count when it
+  took the queued frames, before writing them, so 96 MiB could be held, not 48. Frames now
+  count until written.
+
+Tests: 182 pass. Clippy is clean. Difftest is unchanged at 185/43.
+
+### The receiver
+
+| Peak RSS, MiB | Before S3 (r1h) | S3 |
+|---|---|---|
+| Stand-in, wide400k copy (card limits off) | 113, 149, 158 | **39, 42, 43** |
+| Stand-in, wide100k copy | 72 | 32 |
+| Stand-in, wide1m copy | — (would not fit the cgroup's 400 MB before R2) | 49, 76 |
+| Stand-in, wide400k no-op | 13.0, 13.5 | 13.0, 13.5 |
+| Stand-in, small corpus over the shaped link | 50, 50, 51 | 43, 46, 54 |
+| freya, local wide400k copy, -j4 (receiver) | 66, 119 | 33, 39 |
+| Mac, csearchv3 copy (`-az -j4`) | 396, 407 | 312–327 (4 runs) |
+| Mac, csearchv3 no-op | 196, 247 | 235, 235 |
+
+On the stand-in, S3 is what PI-2 needed: copies of synthetic trees came down from 113–158
+MiB to about 40, and the window now bounds what the receiver holds for files still to come.
+
+Two things remain:
+
+- **The Mac's receiver stayed near 320 MiB.** csearchv3 has 472k directories, and every one
+  keeps a `FinalDir` until the end (R3). The receiver's RSS climbs steadily through the copy and
+  peaks at the end, as it did before. The window cannot bound that.
+- **The 1M-file tree peaked at 49 and 76 MiB.** That is short of doubling from 400k files (and 100k to
+  400k went 32 → 41), so there is no per-file state left. But one run is over the 64 MiB target,
+  and the spread between two identical runs points at the allocator, as on the sender below.
+  PI-2's "flat from 100k to 1M" is close, not met.
+
+### The sender
+
+| Peak RSS, MiB | Before S3 (r1h) | S3 |
+|---|---|---|
+| freya, local wide400k copy, -j4 | 71, 110 | 27, 27 |
+| freya, local wide400k copy, -j1 | 79, 33 | 21, 20 |
+| freya to the Mac, csearchv3 no-op | 180, 440 | 102, 107 |
+| freya to the Mac, csearchv3 copy | 356, 431 | 344–394 (4 runs); 305, 332 with the range fix |
+| The stand-in sending (a pull of wide400k) | 13.4–13.6 | 13.0–13.6 |
+
+The no-op and the synthetic copies show the window working. The csearchv3 copy did not move,
+and its time series says why: the sender sits at about 100 MiB for most of the run and jumps
+to 300–400 near the end. That is where the tree's 30–113 MiB zip files are. Reproduced
+locally (csearchv3 to freya's NVMe over `fakessh`):
+
+| Sender, local csearchv3 copy | Peak RSS | Wall |
+|---|---|---|
+| s3b, default jobs | 260–265 MiB | 66–77 s |
+| s3c (outbox fixed) | 239–247 MiB | 66–75 s |
+| s3c with `MALLOC_MMAP_THRESHOLD_=262144` | **129–139 MiB** | 78 s |
+
+The range fix and the outbox fix removed real excess, but most of the spike is glibc. After
+the first large buffer is freed, glibc raises its mmap threshold, so later 1 MiB DATA buffers
+come from per-thread arenas. Those fragment, and the arenas do not shrink. Pinning the threshold
+halves the peak, but costs about 11% of wall time on a fast local copy (both ends mapped and
+unmapped every buffer). The better fix is to stop churning: reuse DATA buffers through a small
+pool, so neither the arenas nor mmap see them (backlog-optimize M5).
+
+### Speed
+
+Unchanged within noise:
+
+- **Stand-in wide400k copies.** 31.8–37.1 s with S3, against 29.3–36.5 s.
+- **The small corpus over the shaped link.** S3 settled in 67.4, 87.6 and 95.5 s, against
+  86.9–93.3 s.
+- **Mac csearchv3 copies.** 124 and 135 s against 121 and 124 s in one set, and 147–156 s for
+  every build in a later set. The Mac was slower for all of them that hour.
+- **Mac no-ops.** 19.2 and 24.1 s against 19.7 and 28.2 s.
+
+A window of 32k entries did not slow a no-op on the LAN. Whether it limits a no-op at 20 ms of
+RTT is still to be measured (backlog-optimize L2).
+
+### Where PI-2 stands
+
+- **The receiver on the stand-in.** 40–50 MiB for 100k–1M-file copies, with one run at 76 MiB.
+  The 13 MiB no-op and the 43–54 MiB small corpus fit too.
+- **The sender.** About 100 MiB on a large real tree between spikes. Most of that is the 48 MiB
+  outbox and per-worker buffers. The rest is allocator retention.
+- **Next.**
+  1. Reuse DATA buffers, for the allocator (M5).
+  2. Size the outbox and queues by link rate (M6). 48 MiB is a tenth of the Pi's RAM.
+  3. R3, for trees with many directories.

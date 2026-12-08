@@ -45,7 +45,9 @@ whatever the build.
 | Fresh copy over a pipe, 77k files, `-az` | 1.03 s | rsync 7.08 s |
 | Local fresh copy, same tree | 1.16 s | C++ xs 0.39 s (clones and `copy_file_range`) |
 | csearchv3 (1.82M entries) to the Mac, receiver peak | 290–333 MiB after S1, R1 and R2 | 1.4–1.5 GB before; rsync 26–64 MB |
-| Pi stand-in, 400k-file copy, receiver peak | 39–42 MiB after S3 | 113–158 MiB before S3 |
+| Pi stand-in, 400k-file copy, receiver peak | 39–43 MiB after S3 | 113–158 MiB before S3 |
+| Pi stand-in, 1M-file copy, receiver peak | 49, 76 MiB | target 64 MiB |
+| csearchv3 sender peak, local copy | 239–247 MiB | 129–139 with the glibc mmap threshold pinned |
 | Pi stand-in, small corpus over the shaped link | 89% of the card ceiling | tar 100% |
 | Large files over the shaped link | 95% of the link | every tool 95–96% |
 
@@ -62,7 +64,9 @@ fixed buffers sized for a LAN, and per-file costs on slow storage.
 
 - **What it does.** The walk lists no further while 32k listed entries wait for their NEED and their reads.
 - **Results.** On the Pi stand-in, a 400k-file copy's receiver went from 113–158 MiB to 39–42 MiB. A local 400k-file copy on freya went from 71–119 MiB per side to 20–39. Speed did not change.
-- **Open.** The csearchv3 result on the Mac. The window's size against round-trip time, in L3.
+- **Mac.** The receiver went from 396–407 MiB to 312–327 on csearchv3. What is left is R3's `FinalDir`s.
+- **Sender.** Peaks on csearchv3 copies did not fall. They are set by allocator retention (M5), not listings (research-performance.md §16).
+- **Open.** The window's size against round-trip time (L2).
 
 ### M2. Apply directory finals as subtrees finish (R3)
 
@@ -84,15 +88,21 @@ fixed buffers sized for a LAN, and per-file costs on slow storage.
 - **Why.** `Attrs` is in every entry on both ends, in every `FinalDir`, and in every walk task.
 - **Size.** S–M, mechanical.
 
-### M5. Allocator behaviour (A2)
+### M5. Allocator behaviour (A2): reuse DATA buffers
 
-- **What.** Try `MALLOC_ARENA_MAX=2` on glibc, then mimalloc as a build option.
+- **What.** Recycle DATA payload buffers: the writer thread returns each written payload to a small pool, and `flush_data` and the large-file reads take from it. Then measure mimalloc as a build option, and `MALLOC_ARENA_MAX=2`.
 - **On the Mac.** Measure with `footprint` or `vmmap --summary`, not only RSS.
-- **Why.** Freed listing memory may stay in per-thread arenas. The 32 MiB of 100k-file copies against 42 MiB at 400k on the stand-in may be arena growth, not live data.
-- **Size.** S to measure.
+- **Why. This is now the sender's largest cost on real trees** (research-performance.md §16).
+  - After the first large buffer is freed, glibc raises its mmap threshold, so later 1 MiB DATA buffers come from per-thread arenas, which fragment and do not shrink.
+  - On a local csearchv3 copy the sender peaks at 239–247 MiB. With `MALLOC_MMAP_THRESHOLD_=262144` it peaks at 129–139, but runs 11% slower, because every buffer is then mapped and unmapped.
+  - A pool would get the memory without the cost.
+  - The stand-in's 1M-file receiver peaked at 49 and 76 MiB on identical runs, which looks like the same effect.
+- **Measure.** A local csearchv3 copy (`benchmarks/results/zero/PI-2/s3/local/fast.sh`), peak and wall. Also the stand-in's wide1m copy, three runs.
+- **Size.** M.
 
 ### M6. Size buffers by link rate, from one budget
 
+- **Done first (a8aea179).** The outbox's bound was 96 MiB in practice: frames stopped counting when the writer took them, not when they were written. Now they count until written.
 - **What.**
   - The outbox's `MAX_QUEUED` is a fixed 48 MiB. Make it about 2 s of the measured rate, between 1 and 48 MiB.
   - The receiver's `QUEUE_MAX` (16 MiB), the 256 KiB DATA batches and the per-worker buffers should come from one memory budget.
@@ -415,7 +425,7 @@ These make every item above cheaper to decide, and keep wins from regressing.
 
 ## Suggested order
 
-1. **M2 (R3), then the PI-2 check at 1M entries.** This finishes bounded memory on the receiver.
+1. **M5 (reuse DATA buffers), then M2 (R3).** The first is most of what is left on the sender, and likely the 1M-file spread on the receiver. The second is most of what is left on the Mac's receiver.
 2. **C1 and C2.** Profiles and syscall counts make the CPU items concrete. Without them, C3–C8 are guesses.
 3. **L1 and L2.** Cheap to measure, and they decide whether the S3 window or per-directory round trips limit long links.
 4. **M6 and M7, then W1.** Buffers by rate and the window cap, then the compression ladder. This is the biggest lever on slow links.
