@@ -207,7 +207,42 @@ pub fn local_name(name: &[u8], filters: &FilterList) -> Vec<u8> {
     }
 }
 
+/// Where a destination keeps its journal mark (journal.rs): this end's own record, never
+/// sent by a sender nor removed by a receiver applying a source's attributes.
+pub const JOURNAL_MARK: &[u8] = b"user.xs.journal";
+
+/// The destination root's journal mark, removed as it is read: whatever this run does,
+/// only a journal run that ends cleanly writes one back. `None` when there was none.
+pub fn take_journal_mark(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    match get(path, JOURNAL_MARK) {
+        Ok(value) => {
+            remove(path, JOURNAL_MARK)?;
+            Ok(Some(value))
+        }
+        Err(error) if error.raw_os_error() == Some(NO_ATTR) || unsupported(&error) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// The journal mark, read without removing it (a dry run's).
+pub fn peek_journal_mark(path: &Path) -> Option<Vec<u8>> {
+    get(path, JOURNAL_MARK).ok()
+}
+
+pub fn put_journal_mark(path: &Path, value: &[u8]) -> io::Result<()> {
+    set(path, JOURNAL_MARK, value)
+}
+
+/// ENODATA on Linux, ENOATTR on the BSDs and macOS: the name is not set.
+#[cfg(target_os = "linux")]
+const NO_ATTR: i32 = 61;
+#[cfg(not(target_os = "linux"))]
+const NO_ATTR: i32 = 93;
+
 fn eligible(name: &[u8], filters: &FilterList, source: bool, xattrs: u8, acls: bool) -> bool {
+    if name == JOURNAL_MARK {
+        return false;
+    }
     if source && xattrs < 2 && internal(name) {
         return false;
     }

@@ -54,6 +54,12 @@ pub mod frame_type {
     pub const APP_EVENT: u8 = 38;
     pub const APP_CONTROL: u8 = 39;
     pub const APP_END: u8 = 40;
+    /// xs-rs only (`feature::JOURNAL`): the receiver's journal mark, sent just before
+    /// F_DEST. Empty when the destination has none.
+    pub const JOURNAL: u8 = 64;
+    /// xs-rs only (`feature::JOURNAL`): the mark the receiver stores once the run ends
+    /// cleanly, sent by the sender before its first DIR.
+    pub const JOURNAL_BEGIN: u8 = 65;
 }
 
 /// Directory frame flags (`DF_*`).
@@ -143,6 +149,9 @@ pub mod feature {
     /// xs-rs only: the receiver writes a file into an existing device at its name rather
     /// than replacing the device (`--write-devices`).
     pub const WRITE_DEVICES: u64 = 1 << 45;
+    /// xs-rs only: the receiver keeps a journal mark on the destination root and trades it
+    /// with the sender (`--journal`), so the sender can list only what changed since then.
+    pub const JOURNAL: u64 = 1 << 46;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

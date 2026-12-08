@@ -128,6 +128,8 @@ struct Receiving<'a> {
     /// Large files being assembled from chunks, and their write pool. (Locked before `table`.)
     data: Mutex<DataState>,
     progress_bytes: AtomicU64,
+    /// `--journal`: the mark to keep on the destination if this run ends cleanly.
+    journal: Mutex<Option<Vec<u8>>>,
 }
 
 
@@ -317,10 +319,16 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
+    let dest_path = PathBuf::from(OsString::from_vec(dest.to_vec()));
+    // Before anything is written: this run changes the destination, so whatever mark it
+    // had no longer holds (journal.rs). A journal run gets it to compare.
+    let (mark, journal_notes) = crate::journal::receiver_start(&dest_path, opts);
+    if features & feature::JOURNAL != 0 {
+        output.send(frame_type::JOURNAL, &mark.unwrap_or_default())?;
+    }
     let mut identity = Encoder::new();
     identity.str(b"").str(b"").var(0).var(0);
     output.send(frame_type::DEST, &identity.bytes)?;
-    let dest_path = PathBuf::from(OsString::from_vec(dest.to_vec()));
     let r = Receiving {
         opts,
         features,
@@ -357,7 +365,11 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
             }),
         }),
         progress_bytes: AtomicU64::new(0),
+        journal: Mutex::new(None),
     };
+    for text in journal_notes {
+        r.notice(format!("journal: {text}"));
+    }
     let jobs = crate::parallel::effective_jobs(opts.jobs);
     let received = std::thread::scope(|scope| {
         let r = &r;
@@ -465,6 +477,14 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     bad("ID map without negotiated name-mapping support")
                 } else {
                     r.ids.lock().unwrap().learn(&frame.payload);
+                    Ok(())
+                }
+            }
+            frame_type::JOURNAL_BEGIN => {
+                if features & feature::JOURNAL == 0 || opts.dry_run || frame.payload.len() > crate::journal::MARK_MAX {
+                    bad("protocol error: unexpected journal mark")
+                } else {
+                    *r.journal.lock().unwrap() = Some(std::mem::take(&mut frame.payload));
                     Ok(())
                 }
             }
@@ -596,6 +616,13 @@ fn receive<R: Read, W: Write + Send + 'static>(
     } else {
         0
     };
+    // Last of all, once everything this run changes is in place: only a clean run's
+    // destination matches the snapshot its sender took.
+    if let Some(mark) = r.journal.lock().unwrap().take().filter(|_| code == 0) {
+        if let Err(text) = crate::journal::receiver_store(r.dest, &mark) {
+            r.notice(format!("journal: {text}"));
+        }
+    }
     let mut done = Encoder::new();
     done.var(code as u64);
     done.var(created_files)

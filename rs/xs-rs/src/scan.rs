@@ -1,7 +1,7 @@
 //! Walking the source: sorted listings, `statx`-equivalent metadata through
 //! `symlink_metadata`, and the root rules of `build_root` in local.cpp.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
@@ -34,6 +34,9 @@ pub struct Selection {
     pub dirs: BTreeMap<Vec<u8>, SelectedDir>,
     pub root_attrs: Option<Attrs>,
     pub root_base: PathBuf,
+    /// `--journal`'s new trees: walked whole as without a selection, each with the filter
+    /// context of the directory it is in.
+    pub walk: BTreeMap<Vec<u8>, std::sync::Arc<FilterList>>,
 }
 
 #[derive(Clone, Debug)]
@@ -678,6 +681,89 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
         single,
         selection: Some(selection),
     })
+}
+
+/// `--journal`'s listing of a source directory `base` (given with its trailing slash):
+/// the directories in `complete` are listed in full, the trees in `walk` are walked whole,
+/// and every directory on the way to them is implied, listing only that way down, so the
+/// receiver leaves the rest of it alone. Everything else is not listed at all. A target
+/// that is gone, is no longer a directory or is excluded is skipped: what changed after
+/// the snapshot is in the next run's journal.
+pub fn build_partial(
+    base: &Path,
+    complete: &BTreeSet<Vec<u8>>,
+    walk: &BTreeSet<Vec<u8>>,
+    opts: &Options,
+    filters: &FilterList,
+) -> io::Result<SourceRoot> {
+    let root_meta = stat_for(base, opts)?;
+    let root_attrs = attrs_from(&root_meta);
+    let mut selection = Selection { root_attrs: Some(root_attrs.clone()), root_base: base.to_path_buf(), ..Selection::default() };
+    selection.dirs.insert(Vec::new(), SelectedDir { attrs: Some(root_attrs.clone()), ..SelectedDir::default() });
+    // Each directory's filter context, folded down from the root as the walk would.
+    let mut contexts: BTreeMap<Vec<u8>, std::sync::Arc<FilterList>> = BTreeMap::new();
+    contexts.insert(Vec::new(), std::sync::Arc::new(filters.in_directory(base, false)));
+    let physical = |rel: &[u8]| if rel.is_empty() { base.to_path_buf() } else { base.join(OsStr::from_bytes(rel)) };
+    // Sorted, a directory comes before everything inside it.
+    let targets: BTreeSet<&Vec<u8>> = complete.iter().chain(walk.iter()).collect();
+    let mut walked: Vec<&[u8]> = Vec::new();
+    'targets: for target in targets {
+        let under = |root: &&[u8]| target.starts_with(root) && target.get(root.len()) == Some(&b'/');
+        if walked.iter().any(under) {
+            continue;
+        }
+        let walking = walk.contains(target);
+        // The way down: each step an implied directory, listed in its parent.
+        let mut rel: Vec<u8> = Vec::new();
+        for name in target.split(|&b| b == b'/').filter(|name| !name.is_empty()) {
+            let child = join_rel(&rel, name);
+            let path = physical(&child);
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue 'targets };
+            if kind_of(&meta) != T_DIR {
+                continue 'targets;
+            }
+            let context = contexts[&rel].clone();
+            if context.excluded(&child, true) {
+                continue 'targets;
+            }
+            let walk_root = walking && child == *target;
+            if !walk_root && !contexts.contains_key(&child) {
+                contexts.insert(child.clone(), std::sync::Arc::new(context.in_directory(&path, false)));
+            }
+            let entry = entry_from(&path, name.to_vec(), &meta, opts)?;
+            let slot = selection.dirs.entry(child.clone()).or_default();
+            if slot.attrs.is_none() {
+                slot.attrs = Some(entry.meta.attrs.clone());
+            }
+            insert_entry(&mut selection, &rel, entry);
+            if walk_root {
+                selection.dirs.remove(&child);
+                selection.walk.insert(child.clone(), context);
+            }
+            rel = child;
+        }
+        if walking {
+            walked.push(target);
+            continue;
+        }
+        let path = physical(target);
+        let listed = match scan_dir_filtered(&path, opts, &contexts[target.as_slice()], target) {
+            Ok(listed) => listed,
+            Err(error) => {
+                crate::errors::opendir_failed(&path, &error);
+                continue;
+            }
+        };
+        for entry in listed {
+            insert_entry(&mut selection, target, entry);
+        }
+        selection.dirs.entry(target.to_vec()).or_default().complete = true;
+    }
+    for dir in selection.dirs.values_mut() {
+        dir.entries.sort_by(|a, b| a.meta.name.cmp(&b.meta.name));
+    }
+    let entries = selection.dirs.get(&Vec::new()).map(|root| root.entries.clone()).unwrap_or_default();
+    Ok(SourceRoot { attrs: Some(root_attrs), entries, base: base.to_path_buf(), single: false, selection: Some(selection) })
 }
 
 pub fn join_rel(parent: &[u8], name: &[u8]) -> Vec<u8> {

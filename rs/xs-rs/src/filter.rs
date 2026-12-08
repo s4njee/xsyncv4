@@ -313,6 +313,19 @@ impl FilterList {
         self.rules.iter().any(|r| r.merge)
     }
 
+    /// The file names of the per-directory merge rules (`--filter='dir-merge .rsync-filter'`):
+    /// a change to one of them changes what its directory's whole tree lists.
+    pub fn merge_names(&self) -> Vec<Vec<u8>> {
+        self.rules
+            .iter()
+            .filter(|rule| rule.merge)
+            .map(|rule| match rule.text.iter().rposition(|&b| b == b'/') {
+                Some(at) => rule.text[at + 1..].to_vec(),
+                None => rule.text.clone(),
+            })
+            .collect()
+    }
+
     /// A per-directory `.cvsignore` merge (`:C`).
     pub fn has_cvs_merge(&self) -> bool {
         self.rules.iter().any(|r| r.merge && r.modifiers.contains(&b'C'))

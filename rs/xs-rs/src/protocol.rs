@@ -498,6 +498,11 @@ pub struct Options {
     pub max_delete: i64,
     /// `--ignore-errors`: delete even after the sender reported an I/O error.
     pub ignore_errors: bool,
+    /// `--journal`: on a local copy or a push, ask the source's filesystem what changed
+    /// since the destination's journal mark (journal.rs). The client's alone, not on the wire.
+    pub journal: bool,
+    /// The destination as the client named it, for the journal's snapshot names.
+    pub journal_dest: Vec<u8>,
 }
 
 impl Default for Options {
@@ -575,6 +580,8 @@ impl Default for Options {
             force: false,
             max_delete: -1,
             ignore_errors: false,
+            journal: false,
+            journal_dest: Vec::new(),
         }
     }
 }

@@ -159,6 +159,7 @@ impl Cli {
             "sparse" | "S" => self.options.sparse = on,
             "fsync" => self.options.fsync = on,
             "preallocate" => self.options.preallocate = on,
+            "journal" => self.options.journal = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -591,6 +592,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "sparse"
                 | "fsync"
                 | "preallocate"
+                | "journal"
                 | "executability"
                 | "atimes"
                 | "U"

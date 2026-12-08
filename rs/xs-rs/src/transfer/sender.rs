@@ -138,6 +138,9 @@ struct WalkTask {
     also: Vec<PathBuf>,
     attrs: Attrs,
     flags: u8,
+    /// Listed from the disk and its children walked, as without a selection: everything
+    /// but a selection's own directories (`--journal`'s new trees are walked inside one).
+    walking: bool,
     /// The root's entries, listed already; any other directory is listed by its walker.
     entries: Option<Vec<SourceEntry>>,
     /// The root's own filters, or a child's parent's.
@@ -244,15 +247,15 @@ impl Sending<'_> {
 /// can only go out after it.
 fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     let (opts, features, selection) = (s.opts, s.features, s.selection);
-    let WalkTask { parent_plus1, pidx, rel, path, also, attrs, mut flags, entries, filters } = task;
+    let WalkTask { parent_plus1, pidx, rel, path, also, attrs, mut flags, walking, entries, filters } = task;
     // A directory only partly listed (an implied parent of a selection, or one that could
     // not be read) must not have its other contents deleted.
-    if let Some(selection) = selection {
+    if let Some(selection) = selection.filter(|_| !walking) {
         if !selection.dirs.get(&rel).is_some_and(|dir| dir.complete) {
             flags |= protocol::DF_NODELETE;
         }
     }
-    let (entries, filters) = match (entries, selection) {
+    let (entries, filters) = match (entries, selection.filter(|_| !walking)) {
         (Some(entries), _) => (entries, filters),
         (None, Some(selection)) => (
             selection.dirs.get(&rel).map(|dir| dir.entries.clone()).unwrap_or_default(),
@@ -284,7 +287,7 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     attrs.xattrs = xattr::source_xattrs(path, T_DIR, &filters, opts);
     attrs.acls = acls::source_acls(path, T_DIR, opts);
     let attrs = &attrs;
-    let mut entries: Vec<SourceEntry> = if selection.is_some() {
+    let mut entries: Vec<SourceEntry> = if !walking {
         entries
     } else {
         entries
@@ -406,16 +409,23 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     if opts.recursive || selection.is_some() {
         let children = child_specs
             .into_iter()
-            .map(|(index, child_path, child_also, child_attrs)| WalkTask {
-                parent_plus1: id + 1,
-                pidx: index as u32,
-                rel: scan::join_rel(rel, &sent.dest_entries[index].meta.name),
-                path: child_path,
-                also: child_also,
-                attrs: child_attrs,
-                flags: protocol::DF_ATTRS,
-                entries: None,
-                filters: filters.clone(),
+            .map(|(index, child_path, child_also, child_attrs)| {
+                let rel = scan::join_rel(rel, &sent.dest_entries[index].meta.name);
+                // A new tree inside a journal's selection starts walking here, with the
+                // filters of the directory it is in.
+                let starts = if walking { None } else { selection.and_then(|selection| selection.walk.get(&rel)) };
+                WalkTask {
+                    parent_plus1: id + 1,
+                    pidx: index as u32,
+                    rel,
+                    path: child_path,
+                    also: child_also,
+                    attrs: child_attrs,
+                    flags: protocol::DF_ATTRS,
+                    walking: walking || starts.is_some(),
+                    entries: None,
+                    filters: starts.cloned().unwrap_or_else(|| filters.clone()),
+                }
             })
             .collect();
         s.push_walks(children);
@@ -967,12 +977,16 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
     let link = Arc::new(CompressionLink::new());
     let output = FrameOut::new(output, Some(link.clone()), control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
+    let mut mark: Option<Vec<u8>> = None;
     loop {
         let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
             return Ok(12);
         };
         match frame.kind {
             frame_type::DEST => break,
+            frame_type::JOURNAL if features & feature::JOURNAL != 0 && frame.payload.len() <= crate::journal::MARK_MAX => {
+                mark = Some(frame.payload);
+            }
             frame_type::MSG => {
                 if let Some(code) = msg_code(&frame)? {
                     return Ok(code);
@@ -993,12 +1007,23 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         }
     }
     let sources = &sources[..];
+    // Only the client's own run asks for a journal (`--journal`, on a local copy or a push).
+    let journal = if opts.journal && local_output.is_some() {
+        crate::journal::Run::start(opts, features, sources, mark.as_deref())
+    } else {
+        None
+    };
     let root = if opts.relative || opts.files_from_set {
         let names = if opts.files_from_set { Some(opts.file_names.as_slice()) } else { None };
         scan::build_selection(sources, names, opts, &opts.filters)?
+    } else if let Some(changes) = journal.as_ref().and_then(|run| run.changes()) {
+        scan::build_partial(std::path::Path::new(&sources[0]), &changes.complete, &changes.walk, opts, &opts.filters)?
     } else {
         scan::build_root(sources, opts)?
     };
+    if let Some(begin) = journal.as_ref().and_then(|run| run.begin()) {
+        output.tx().send(frame_type::JOURNAL_BEGIN, begin.to_vec())?;
+    }
     let root_filters = if root.selection.is_some() {
         crate::filter::FilterList::default()
     } else {
@@ -1041,6 +1066,7 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         also: Vec::new(),
         attrs,
         flags,
+        walking: root.selection.is_none(),
         entries: Some(root.entries),
         filters: Arc::new(root_filters),
     }]);
@@ -1058,6 +1084,9 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         code
     });
     output.finish()?;
+    if let Some(journal) = journal {
+        journal.finish(*code.as_ref().unwrap_or(&12));
+    }
     code
 }
 

@@ -12,6 +12,7 @@ mod fallback;
 mod ffi;
 mod filter;
 mod idmap;
+mod journal;
 mod listing;
 mod logfile;
 mod output;
@@ -75,7 +76,8 @@ const SUPPORTED: u64 = feature::CORE
     | feature::DRY_RUN
     | feature::ALL_TYPES
     | feature::COPY_DEVICES
-    | feature::WRITE_DEVICES;
+    | feature::WRITE_DEVICES
+    | feature::JOURNAL;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
 /// the ownership override only with `--chown`, output only when the caller asked
@@ -155,6 +157,10 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     if !options.write_devices || role != b'R' {
         features &= !feature::WRITE_DEVICES;
     }
+    // The journal is the sender's question to a receiving peer: a local copy or a push.
+    if !options.journal || role != b'R' {
+        features &= !feature::JOURNAL;
+    }
     // A listing asks for nothing that writes or describes metadata beyond the listing.
     if options.list_only {
         features &= LISTING_FEATURES;
@@ -162,6 +168,25 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
         features &= !feature::LIST;
     }
     features
+}
+
+/// `--journal` asks the source's filesystem what changed, so it runs where the source is,
+/// on one source directory whose contents are the destination's.
+fn journal_usage(cli: &cli::Cli, push: bool) -> Result<(), String> {
+    if !push {
+        return Err("--journal runs on the source's host: run it there, as a local copy or a push".into());
+    }
+    if !cli.options.recursive {
+        return Err("--journal needs -r (or -a)".into());
+    }
+    if cli.options.relative || cli.options.files_from_set {
+        return Err("--journal does not work with --relative or --files-from".into());
+    }
+    let sources = &cli.paths[..cli.paths.len().saturating_sub(1)];
+    if sources.len() != 1 || !sources[0].as_bytes().ends_with(b"/") {
+        return Err("--journal needs exactly one source directory, ending in '/' (SRC/ DEST)".into());
+    }
+    Ok(())
 }
 
 /// What a listing client may negotiate (`remote.cpp:2991`).
@@ -678,6 +703,14 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
         (specs[remote_indices[0]].host.clone(), remote, sources, dest)
     };
+    if cli.options.journal && !list_only {
+        if let Err(text) = journal_usage(cli, push) {
+            eprintln!("xs-rs: {text}");
+            return Ok(1);
+        }
+        cli.options.journal_dest = journal::destination_key(&host, remote_paths.first().map_or(&local_dest, |path| path));
+        journal::set_verbose(cli.verbose);
+    }
     let role = if push { b'R' } else { b'S' };
     cli.options.pushing = push;
     let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
