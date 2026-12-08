@@ -96,6 +96,11 @@ const QUEUE_MAX: usize = 16 << 20;
 /// Past this much queued data, even the workers that prefer listings write files first
 /// (`q1_soft_limit`, `remote.cpp:2707`).
 const WRITES_FIRST: usize = 4 << 20;
+/// The reader stops taking frames while listings holding more entries than this wait to be
+/// compared (about 11 MB of parsed entries). The sender walks far faster than a receiver
+/// compares, so without a bound a whole tree's listings sit parsed in memory at once;
+/// TCP carries the wait back to the sender. One listing is always taken whatever its size.
+const LISTED_MAX: usize = 32 << 10;
 
 // One per turn of a worker's loop, moved once: its size does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -114,6 +119,9 @@ struct Lanes {
     frames: VecDeque<(Vec<u8>, usize)>,
     writes: VecDeque<WholeJob>,
     write_bytes: usize,
+    /// Entries (and the directory itself) in listings parsed but not yet compared: queued
+    /// here, waiting in `DirTable::waiting` for their parent, or being compared.
+    listed: usize,
     active: usize,
     closed: bool,
 }
@@ -200,6 +208,7 @@ impl Receiving<'_> {
 
     /// A DIR goes to the workers once its parent's generator has run (`p->waiters`).
     fn dir_arrived(&self, dir: ParsedDir) {
+        self.lanes.lock().unwrap().listed += dir.entries.len() + 1;
         if dir.parent_plus1 != 0 {
             let parent = dir.parent_plus1 - 1;
             let mut table = self.table.lock().unwrap();
@@ -244,6 +253,7 @@ impl Receiving<'_> {
             lanes.frames.clear();
             lanes.writes.clear();
             lanes.write_bytes = 0;
+            lanes.listed = 0;
         }
         self.work.notify_all();
         self.settled.notify_all();
@@ -311,8 +321,12 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
                 lanes = r.work.wait(lanes).unwrap();
             }
         };
+        let mut listed = 0;
         let (result, charge) = match job {
-            Job::Generate(dir) => (generate(r, dir), 0),
+            Job::Generate(dir) => {
+                listed = dir.entries.len() + 1;
+                (generate(r, dir), 0)
+            }
             Job::Data(payload, charge) => (data_job(r, payload), charge),
             Job::Writes(jobs) => {
                 let charge = jobs.iter().map(WholeJob::charge).sum();
@@ -330,6 +344,7 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
             let mut lanes = r.lanes.lock().unwrap();
             lanes.active -= 1;
             lanes.write_bytes = lanes.write_bytes.saturating_sub(charge);
+            lanes.listed = lanes.listed.saturating_sub(listed);
         }
         r.settled.notify_all();
         if let Err(error) = result {
@@ -464,7 +479,12 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     let ids = r.ids.lock().unwrap();
                     parse_dir(opts, features, &frame, &mut streams, &ids, &mut seen_dirs)
                 };
-                parsed.map(|dir| r.dir_arrived(dir))
+                parsed.map(|dir| {
+                    r.dir_arrived(dir);
+                    // Every listing counted can be compared without reading on: a DIR never
+                    // comes before its parent's, and a worker's NEED never waits to be sent.
+                    r.wait_lanes(|lanes| lanes.listed <= LISTED_MAX);
+                })
             }
             frame_type::DATA => {
                 r.queue_frame(std::mem::take(&mut frame.payload));
