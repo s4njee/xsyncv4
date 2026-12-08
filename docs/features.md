@@ -203,8 +203,9 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | ssh options | `-4`, `-6`, `--port`, `--contimeout`, `-M` | Planned (P2-8) | |
 | Filename conversion | `--iconv` | Planned (P2-9) | |
 | Serve a tree to many small requests | `xs-rs --serve-fs` | Branch (`mount/serve-fs`) | The request/response mode behind the mount (section 15) |
-| iroh/QUIC transport | `iroh:KEY` | Planned (F8) | Dial by key, through NAT; designed in `mc.md` on `iroh` |
-| Direct TCP with TLS, several streams | | Planned (F9) | ssh authenticates; data skips sshd |
+| iroh/QUIC transport | `iroh:ID/PATH`, `iroh:ID:PATH`; `xs-helper listen --allow ID` on the far side | Branch (`features/f1-zfs-journal`) | Dial a machine by public key, through NAT or a relay, QUIC with TLS 1.3, no sshd. Through `xs-helper`, built with `cargo build -p xs-helper`. Slower than ssh on a fast LAN so far. See [transports.md](transports.md) |
+| File data on several streams | `XS_DATA_STREAMS=N` (iroh only) | Branch (`features/f1-zfs-journal`) | One stream per sending worker beside the control stream (feature bit `DATA_STREAMS`). See [transports.md](transports.md#going-faster) |
+| Direct TCP with TLS, several streams | `XS_HELPER_TCP=plain\|aes` (iroh only) | Partial (F9) | `xs-helper` can carry the data streams on parallel TCP, sealed per stream with AES-256-GCM, keyed over iroh; matched ssh on push and beat it on pull. ssh as the authenticator is still planned. See [transports.md](transports.md#going-faster) |
 | A long-running server with keys and exports | `xs-rs serve` | Planned (F10) | |
 | Windows as a sender and receiver | | Planned (F13) | |
 
@@ -272,7 +273,7 @@ stats the destination in full.
 | Mounts on Linux and macOS | | Planned (F14) | FUSE and macFUSE |
 | Writable mounts | | Planned (F14) | |
 | Two-way sync | | Planned (F15) | |
-| Media source for the media centres | | Planned (F16) | `mc.md` on `iroh` |
+| Media source for the media centres | | Planned (F16) | Designed in `mc.md`; builds on the iroh transport ([transports.md](transports.md)) |
 
 ## 16. Running jobs day to day
 
