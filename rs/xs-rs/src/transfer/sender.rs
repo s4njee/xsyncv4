@@ -471,25 +471,39 @@ fn flush_data(s: &Sending, block: &mut Vec<u8>, compress: bool) -> io::Result<()
     let records = &block[DATA_HEADER..];
     let digest = ffi::xxh3_64(records);
     let level = s.level();
-    let started = std::time::Instant::now();
-    let compressed = (compress && s.compressing()).then(|| protocol::compress_body(records, level)).flatten();
-    if let Some(compressed) = &compressed {
-        // What this machine's workers manage at this level, for choosing the next level.
-        s.link.record_compression(level, records.len() as u64, compressed.len() as u64, started.elapsed().as_nanos() as u64);
-    }
-    if let Some(compressed) = compressed {
-        let mut payload = Encoder { bytes: Vec::with_capacity(DATA_HEADER + 10 + compressed.len()) };
-        payload.byte(1).raw(&digest.to_le_bytes()).var(records.len() as u64).raw(&compressed);
-        s.link.set_last_level(level);
-        if !opts.compress_level_explicit {
-            s.link.count(level, records.len() as u64);
+    if compress && s.compressing() {
+        // Compressed into a reused scratch buffer, then copied out at its own size: a queued
+        // frame that kept the scratch buffer would hold 1 MiB for a few hundred KiB of data.
+        let started = std::time::Instant::now();
+        let mut scratch = Encoder { bytes: crate::buffers::take(DATA_HEADER + 10 + records.len() + (records.len() >> 7) + 1024) };
+        scratch.byte(1).raw(&digest.to_le_bytes()).var(records.len() as u64);
+        let header = scratch.bytes.len();
+        if protocol::compress_body_into(records, level, &mut scratch.bytes) {
+            let payload = Encoder { bytes: scratch.bytes.as_slice().to_vec() };
+            crate::buffers::give(scratch.bytes);
+            // What this machine's workers manage at this level, for choosing the next level.
+            let size = (payload.bytes.len() - header) as u64;
+            s.link.record_compression(level, records.len() as u64, size, started.elapsed().as_nanos() as u64);
+            s.link.set_last_level(level);
+            if !opts.compress_level_explicit {
+                s.link.count(level, records.len() as u64);
+            }
+            block.clear();
+            return s.tx.send_bounded(frame_type::DATA, payload.bytes);
         }
-        block.clear();
-        return s.tx.send_bounded(frame_type::DATA, payload.bytes);
+        crate::buffers::give(scratch.bytes);
     }
     block[0] = 0;
     block[1..DATA_HEADER].copy_from_slice(&digest.to_le_bytes());
-    let payload = std::mem::replace(block, Vec::with_capacity(protocol::BLOCK_TARGET + (64 << 10)));
+    // A full block goes as it is and the worker takes a fresh one; a small one (an idle
+    // worker's flush) goes as a copy, and the worker keeps its buffer.
+    let payload = if block.len() >= protocol::BLOCK_TARGET / 4 {
+        std::mem::replace(block, crate::buffers::take(protocol::BLOCK_TARGET + (64 << 10)))
+    } else {
+        let copy = block.clone();
+        block.clear();
+        copy
+    };
     s.tx.send_bounded(frame_type::DATA, payload)
 }
 
@@ -579,6 +593,7 @@ fn send_large(
                     chunk_record(e, id, idx, resume.then_some(prefix.size), offset, planned, &bytes);
                     Ok(())
                 })?;
+                crate::buffers::give(bytes);
                 if block.len() >= protocol::BLOCK_TARGET {
                     flush_data(s, block, compress)?;
                 }
@@ -612,7 +627,8 @@ fn send_large(
             return flush_data(s, block, compress);
         }
     };
-    let mut buffer = vec![0u8; protocol::BLOCK_TARGET];
+    let mut buffer = crate::buffers::take(protocol::BLOCK_TARGET);
+    buffer.resize(protocol::BLOCK_TARGET, 0);
     let mut offset = prefix.size.max(0) as u64;
     if offset > 0 && file.seek(SeekFrom::Start(offset)).is_err() {
         prefix = ResumePrefix::default();
@@ -653,6 +669,7 @@ fn send_large(
             break;
         }
     }
+    crate::buffers::give(buffer);
     flush_data(s, block, compress)?;
     let mut e = Encoder::new();
     e.var(id as u64).var(idx as u64).byte(rec::END);

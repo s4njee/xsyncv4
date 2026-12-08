@@ -103,7 +103,9 @@ impl Outbox {
         if queue.closed {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the writer thread stopped"));
         }
-        queue.bytes += payload.len();
+        // What a frame holds is its capacity, which a payload built in a reused buffer can
+        // exceed its length by far.
+        queue.bytes += payload.capacity();
         queue.frames.push_back((kind, payload, activity));
         drop(queue);
         self.ready.notify_one();
@@ -184,8 +186,8 @@ impl<W: Write + Send + 'static> FrameOut<W> {
                     let mut written = 0;
                     for (kind, payload, activity) in frames {
                         write_observed(&mut output, link.as_deref(), &worker_control, kind, &payload, activity)?;
-                        written += payload.len();
-                        drop(payload);
+                        written += payload.capacity();
+                        crate::buffers::give(payload);
                         if written >= ROOM_STEP {
                             outbox.queue.lock().unwrap().bytes -= written;
                             outbox.room.notify_all();

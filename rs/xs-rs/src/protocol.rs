@@ -632,6 +632,23 @@ pub fn compress_body(body: &[u8], level: i32) -> Option<Vec<u8>> {
     crate::ffi::zstd_compress_exact(body, level).ok().filter(|compressed| compressed.len() < body.len())
 }
 
+/// `compress_body`, appending to `out`: true if `body` went in compressed and smaller. On
+/// false, `out` is as it was.
+pub fn compress_body_into(body: &[u8], level: i32, out: &mut Vec<u8>) -> bool {
+    if body.len() < 128 || !crate::compression::worthwhile(body) {
+        return false;
+    }
+    let (minimum, maximum) = crate::ffi::zstd_level_bounds();
+    let start = out.len();
+    match crate::ffi::zstd_compress_append(body, level.clamp(minimum, maximum), out) {
+        Ok(n) if n < body.len() => true,
+        _ => {
+            out.truncate(start);
+            false
+        }
+    }
+}
+
 pub fn unpack_body(input: &[u8], compressed: bool, features: u64) -> Res<Vec<u8>> {
     if !compressed {
         return Ok(input.to_vec());

@@ -3,6 +3,7 @@
 //! and nanosecond mtimes; unchanged files are compared on size and whole seconds.
 
 mod acls;
+mod buffers;
 mod cli;
 mod compression;
 mod config;
@@ -1057,6 +1058,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
 }
 
 fn main() {
+    buffers::limit_arenas();
     // Before any thread starts, so that every thread inherits the blocked signals.
     signals::install(std::env::args_os().any(|arg| arg == "--server"));
     // Reading the umask sets it for a moment: done here, no other thread can create a file

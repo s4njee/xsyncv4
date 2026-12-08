@@ -61,7 +61,8 @@ extern "C" {
 const EINTR: i32 = 4;
 
 fn read_at(file: &File, offset: u64, want: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = vec![0u8; want];
+    let mut buffer = crate::buffers::take(want);
+    buffer.resize(want, 0);
     let mut done = 0usize;
     while done < want {
         let count = unsafe {

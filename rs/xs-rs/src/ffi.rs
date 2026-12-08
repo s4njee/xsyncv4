@@ -121,8 +121,25 @@ extern "C" {
     fn XXH3_128bits_update(state: *mut c_void, input: *const c_void, length: usize) -> c_int;
     fn XXH3_128bits_digest(state: *const c_void) -> Xxh128;
     fn ZSTD_compressBound(src_size: usize) -> usize;
-    fn ZSTD_compress(dst: *mut c_void, dst_capacity: usize, src: *const c_void, src_size: usize, level: c_int) -> usize;
-    fn ZSTD_decompress(dst: *mut c_void, dst_capacity: usize, src: *const c_void, compressed_size: usize) -> usize;
+    fn ZSTD_createCCtx() -> *mut c_void;
+    fn ZSTD_freeCCtx(cctx: *mut c_void) -> usize;
+    fn ZSTD_compressCCtx(
+        cctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        src_size: usize,
+        level: c_int,
+    ) -> usize;
+    fn ZSTD_createDCtx() -> *mut c_void;
+    fn ZSTD_freeDCtx(dctx: *mut c_void) -> usize;
+    fn ZSTD_decompressDCtx(
+        dctx: *mut c_void,
+        dst: *mut c_void,
+        dst_capacity: usize,
+        src: *const c_void,
+        compressed_size: usize,
+    ) -> usize;
     fn ZSTD_isError(code: usize) -> u32;
     fn ZSTD_minCLevel() -> c_int;
     fn ZSTD_maxCLevel() -> c_int;
@@ -259,25 +276,98 @@ pub fn zstd_level_bounds() -> (i32, i32) {
     unsafe { (ZSTD_minCLevel(), ZSTD_maxCLevel()) }
 }
 
+/// One compression and one decompression context per thread, made on first use and kept.
+/// `ZSTD_compress` and `ZSTD_decompress` make and free a context on every call: several MiB
+/// each time on a worker that compresses 1 MiB blocks, which is churn that glibc's per-thread
+/// arenas keep as fragmentation.
+struct Contexts {
+    compress: *mut c_void,
+    decompress: *mut c_void,
+}
+
+impl Drop for Contexts {
+    fn drop(&mut self) {
+        // SAFETY: each pointer is null or a context this thread made and nothing else holds.
+        unsafe {
+            if !self.compress.is_null() {
+                ZSTD_freeCCtx(self.compress);
+            }
+            if !self.decompress.is_null() {
+                ZSTD_freeDCtx(self.decompress);
+            }
+        }
+    }
+}
+
+thread_local! {
+    static CONTEXTS: std::cell::RefCell<Contexts> =
+        const { std::cell::RefCell::new(Contexts { compress: std::ptr::null_mut(), decompress: std::ptr::null_mut() }) };
+}
+
+/// Compress into `dst` (with `capacity` bytes) on this thread's context.
+///
+/// # Safety
+/// `dst` must have `capacity` writable bytes.
+unsafe fn compress_with_context(dst: *mut c_void, capacity: usize, raw: &[u8], level: i32) -> io::Result<usize> {
+    CONTEXTS.with(|contexts| {
+        let mut contexts = contexts.borrow_mut();
+        if contexts.compress.is_null() {
+            // SAFETY: a plain constructor; null is checked below.
+            contexts.compress = unsafe { ZSTD_createCCtx() };
+            if contexts.compress.is_null() {
+                return Err(io::Error::new(io::ErrorKind::OutOfMemory, "zstd context"));
+            }
+        }
+        // SAFETY: the context is this thread's own; the caller vouches for `dst`.
+        let n = unsafe { ZSTD_compressCCtx(contexts.compress, dst, capacity, raw.as_ptr().cast(), raw.len(), level) };
+        // SAFETY: a pure query on the returned code.
+        if unsafe { ZSTD_isError(n) } != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "zstd compression failed"));
+        }
+        Ok(n)
+    })
+}
+
 /// One zstd frame, whatever its size, as `ZSTD_compressCCtx` writes it for `level`.
 pub fn zstd_compress_exact(raw: &[u8], level: i32) -> io::Result<Vec<u8>> {
-    // SAFETY: the capacity is the library's own bound and both buffers are live.
+    // SAFETY: the capacity is the library's own bound and `out` has that many bytes.
     unsafe {
         let bound = ZSTD_compressBound(raw.len());
         let mut out = vec![0u8; bound];
-        let n = ZSTD_compress(out.as_mut_ptr().cast(), bound, raw.as_ptr().cast(), raw.len(), level);
-        if ZSTD_isError(n) != 0 {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "zstd compression failed"));
-        }
+        let n = compress_with_context(out.as_mut_ptr().cast(), bound, raw, level)?;
         out.truncate(n);
         Ok(out)
     }
 }
 
+/// `raw` compressed as one zstd frame, appended to `out`; returns the compressed length.
+pub fn zstd_compress_append(raw: &[u8], level: i32, out: &mut Vec<u8>) -> io::Result<usize> {
+    // SAFETY: `out` has room for the library's bound past its length, and only the bytes the
+    // library reports written are kept.
+    unsafe {
+        let bound = ZSTD_compressBound(raw.len());
+        out.reserve(bound);
+        let start = out.len();
+        let n = compress_with_context(out.as_mut_ptr().add(start).cast(), bound, raw, level)?;
+        out.set_len(start + n);
+        Ok(n)
+    }
+}
+
 pub fn zstd_decompress(src: &[u8], raw_len: usize) -> io::Result<Vec<u8>> {
     let mut out = vec![0u8; raw_len];
-    // SAFETY: `out` has exactly `raw_len` bytes, which is the advertised size.
-    let n = unsafe { ZSTD_decompress(out.as_mut_ptr().cast(), raw_len, src.as_ptr().cast(), src.len()) };
+    let n = CONTEXTS.with(|contexts| {
+        let mut contexts = contexts.borrow_mut();
+        if contexts.decompress.is_null() {
+            // SAFETY: a plain constructor; null is checked below.
+            contexts.decompress = unsafe { ZSTD_createDCtx() };
+        }
+        if contexts.decompress.is_null() {
+            return usize::MAX;
+        }
+        // SAFETY: `out` has exactly `raw_len` bytes, which is the advertised size.
+        unsafe { ZSTD_decompressDCtx(contexts.decompress, out.as_mut_ptr().cast(), raw_len, src.as_ptr().cast(), src.len()) }
+    });
     if n == raw_len && unsafe { ZSTD_isError(n) } == 0 {
         Ok(out)
     } else {
