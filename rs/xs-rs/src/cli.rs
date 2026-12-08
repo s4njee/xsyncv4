@@ -54,6 +54,9 @@ pub struct Cli {
     /// FILE names the directories to list (`watch::Batch`); without it the run is full.
     pub watch_child: bool,
     pub watch_batch: Option<OsString>,
+    /// `--require-pq`: the connection must use a post-quantum key exchange, or fail (ssh's
+    /// `KexAlgorithms`, xs-helper's XS_HELPER_REQUIRE_PQ).
+    pub require_pq: bool,
 }
 
 impl Cli {
@@ -171,6 +174,7 @@ impl Cli {
             "dest-index" => self.options.dest_index = on,
             "watch" => self.watch = on,
             "direct" => self.options.direct = on,
+            "require-pq" => self.require_pq = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -634,6 +638,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "dest-index"
                 | "watch"
                 | "direct"
+                | "require-pq"
                 | "executability"
                 | "atimes"
                 | "U"

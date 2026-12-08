@@ -829,6 +829,14 @@ fn helper_command(host: &[u8]) -> Command {
     command
 }
 
+/// `--require-pq` for `iroh:` addresses: xs-helper refuses a connection whose TLS handshake
+/// agreed on a classical key exchange.
+fn require_pq_of_helper(command: &mut Command, cli: &cli::Cli) {
+    if cli.require_pq {
+        command.env("XS_HELPER_REQUIRE_PQ", "1");
+    }
+}
+
 fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Result<Child> {
     if local {
         let mut command = Command::new(std::env::current_exe()?);
@@ -846,6 +854,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
     let mut command = if iroh { helper_command(host) } else { remote::shell_command(cli, host)? };
+    require_pq_of_helper(&mut command, cli);
     match &cli.rsync_path {
         Some(program) => {
             command.arg(program);
@@ -918,6 +927,10 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     if cli.watch_child {
         // rsync knows neither --watch nor a run of only some directories: a watch's run
         // fails instead, and its first run says how to install xs-rs on the peer.
+        cli.fallback = Some(false);
+    }
+    if cli.require_pq {
+        // rsync would open an ssh connection of its own, without the requirement.
         cli.fallback = Some(false);
     }
     let list_only = cli.options.list_only;

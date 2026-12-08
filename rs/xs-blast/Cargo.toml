@@ -8,7 +8,7 @@ description = "A rate-based UDP transport for xs: AEAD on 64 KiB chunks, RaptorQ
 
 [dependencies]
 raptorq = "=2.0.1"
-ring = "=0.17.14"
+aws-lc-rs = "=1.19.0"
 socket2 = { version = "=0.6.5", features = ["all"] }
 anyhow = "1"
 libc = "0.2"

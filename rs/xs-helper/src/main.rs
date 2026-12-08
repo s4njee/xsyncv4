@@ -27,13 +27,18 @@
 //! Every unidirectional stream starts with a tag byte: SIDE (the listener's stream of stderr messages
 //! and, last, the exit status) or DATA followed by a stream index. The client closes the connection
 //! once it has the server's stdout to its end and the exit status, so nothing in flight is lost.
+//!
+//! Key exchange: TLS runs on aws-lc-rs, with the post-quantum hybrid X25519MLKEM768 offered first, so two
+//! current helpers agree on it (and fall back to X25519 with an older one). `listen --require-pq` and
+//! XS_HELPER_REQUIRE_PQ=1 for `connect` close any connection that agreed on a classical exchange before a
+//! byte of the transfer crosses it. Identities and signatures stay ed25519, which is classical.
 use std::collections::HashSet;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{anyhow, bail, Context, Result};
-use iroh::endpoint::{presets, Connection, RecvStream, SendStream};
+use iroh::endpoint::{presets, AfterHandshakeOutcome, Connection, EndpointHooks, RecvStream, SendStream};
 use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::unix::pipe;
@@ -102,10 +107,77 @@ fn secret_key() -> Result<SecretKey> {
     Ok(key)
 }
 
+/// Whether a connection must agree on a post-quantum key exchange: `listen --require-pq`, or
+/// XS_HELPER_REQUIRE_PQ=1 for `connect` (which xs-rs sets for its --require-pq).
+static REQUIRE_PQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The close code for a connection refused for its key exchange.
+const CLASSICAL_REFUSED: u32 = 3;
+
+/// rustls on aws-lc-rs with the post-quantum groups first. TLS 1.3 lets the client send a key share
+/// for each of its first choices; the server takes the first group in its own list that the client
+/// offered, so two helpers built this way agree on X25519MLKEM768. Ordered here rather than through
+/// rustls's `prefer-post-quantum` feature, which another crate's features could turn off.
+fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups.sort_by_key(|group| !post_quantum(group.name()));
+    std::sync::Arc::new(provider)
+}
+
+fn post_quantum(group: rustls::NamedGroup) -> bool {
+    use rustls::NamedGroup;
+    matches!(group, NamedGroup::X25519MLKEM768 | NamedGroup::secp256r1MLKEM768 | NamedGroup::MLKEM768 | NamedGroup::MLKEM1024)
+}
+
+/// The key exchange a connection's TLS handshake agreed on.
+fn key_exchange(conn: &Connection) -> Option<rustls::NamedGroup> {
+    conn.handshake_data()?.downcast::<noq::crypto::rustls::HandshakeData>().ok()?.negotiated_key_exchange_group
+}
+
+/// Looks at every connection once its handshake is done, before the transfer uses it: says which key
+/// exchange it agreed on (XS_HELPER_VERBOSE), and closes it if that is classical and `require` is set.
+/// Relay and DNS-over-HTTPS connections are not iroh connections, so this leaves them alone: their
+/// servers may not offer a post-quantum exchange, and nothing of the transfer is readable through them.
+#[derive(Debug)]
+struct KeyExchange {
+    require: bool,
+}
+
+impl EndpointHooks for KeyExchange {
+    fn after_handshake<'a>(
+        &'a self,
+        conn: &'a Connection,
+    ) -> impl std::future::Future<Output = AfterHandshakeOutcome> + Send + 'a {
+        let group = key_exchange(conn);
+        let name = group.map_or_else(|| "unknown".to_string(), |group| format!("{group:?}"));
+        if std::env::var_os("XS_HELPER_VERBOSE").is_some() {
+            eprintln!("xs-helper: key exchange with {}: {name}", conn.remote_id().fmt_short());
+        }
+        let outcome = if self.require && !group.is_some_and(post_quantum) {
+            eprintln!(
+                "xs-helper: refused the connection with {}: it agreed on {name}, not a post-quantum key exchange \
+                 (the other side needs xs-helper with X25519MLKEM768; leave out --require-pq or XS_HELPER_REQUIRE_PQ to allow it)",
+                conn.remote_id().fmt_short()
+            );
+            AfterHandshakeOutcome::Reject {
+                error_code: CLASSICAL_REFUSED.into(),
+                reason: b"a post-quantum key exchange is required".to_vec(),
+            }
+        } else {
+            AfterHandshakeOutcome::accept()
+        };
+        async move { outcome }
+    }
+}
+
 /// The endpoint; with `port`, its IPv4 socket on that port, so a peer can be told where to find it
 /// (XS_HELPER_PEER_ADDR) and reach it directly from the first packet, not after hole punching.
 async fn make_endpoint(alpns: Vec<Vec<u8>>, port: Option<u16>) -> Result<Endpoint> {
-    let mut builder = Endpoint::builder(presets::N0).secret_key(secret_key()?).alpns(alpns);
+    let require = REQUIRE_PQ.load(std::sync::atomic::Ordering::Relaxed);
+    let mut builder = Endpoint::builder(presets::N0)
+        .crypto_provider(crypto_provider())
+        .hooks(KeyExchange { require })
+        .secret_key(secret_key()?)
+        .alpns(alpns);
     if let Some(port) = port {
         builder = builder.bind_addr(format!("0.0.0.0:{port}").as_str()).map_err(|e| anyhow!("binding port {port}: {e}"))?;
     }
@@ -179,8 +251,10 @@ async fn message(send: &mut SendStream, kind: u8, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn aead_key(key: &[u8; 32]) -> ring::aead::LessSafeKey {
-    ring::aead::LessSafeKey::new(ring::aead::UnboundKey::new(&ring::aead::AES_256_GCM, key).expect("a 32-byte key"))
+fn aead_key(key: &[u8; 32]) -> aws_lc_rs::aead::LessSafeKey {
+    aws_lc_rs::aead::LessSafeKey::new(
+        aws_lc_rs::aead::UnboundKey::new(&aws_lc_rs::aead::AES_256_GCM, key).expect("a 32-byte key"),
+    )
 }
 
 /// One data stream on a TCP connection, both ways: `outgoing` (a pipe this side's xs writes DATA to) to
@@ -191,7 +265,7 @@ fn tcp_streams(
     socket: tokio::net::TcpStream,
     outgoing: OwnedFd,
     incoming: OwnedFd,
-    key: Option<std::sync::Arc<ring::aead::LessSafeKey>>,
+    key: Option<std::sync::Arc<aws_lc_rs::aead::LessSafeKey>>,
     side: u8,
     index: u8,
 ) {
@@ -201,7 +275,7 @@ fn tcp_streams(
         n[0] = side;
         n[1] = index;
         n[4..].copy_from_slice(&counter.to_le_bytes());
-        ring::aead::Nonce::assume_unique_for_key(n)
+        aws_lc_rs::aead::Nonce::assume_unique_for_key(n)
     };
     let send_key = key.clone();
     tokio::spawn(async move {
@@ -219,7 +293,7 @@ fn tcp_streams(
                         Ok(n) => n,
                     };
                     let mut record = buffer[..n].to_vec();
-                    if key.seal_in_place_append_tag(nonce(side, counter), ring::aead::Aad::empty(), &mut record).is_err() {
+                    if key.seal_in_place_append_tag(nonce(side, counter), aws_lc_rs::aead::Aad::empty(), &mut record).is_err() {
                         break;
                     }
                     counter += 1;
@@ -249,7 +323,8 @@ fn tcp_streams(
                     if from_socket.read_exact(&mut record).await.is_err() {
                         break;
                     }
-                    let Ok(plain) = key.open_in_place(nonce(1 - side, counter), ring::aead::Aad::empty(), &mut record) else {
+                    let Ok(plain) = key.open_in_place(nonce(1 - side, counter), aws_lc_rs::aead::Aad::empty(), &mut record)
+                    else {
                         break;
                     };
                     counter += 1;
@@ -674,7 +749,7 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
 
 fn usage() -> ! {
     eprintln!(
-        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH] [--port N] [--tcp-port N]\n       \
+        "usage: xs-helper id\n       xs-helper listen (--allow ID ... | --allow-any) [--program PATH] [--port N] [--tcp-port N] [--require-pq]\n       \
          xs-helper connect ID PROGRAM --server   (as xs's -e 'xs-helper connect')"
     );
     std::process::exit(2);
@@ -696,6 +771,7 @@ async fn main() -> Result<()> {
                         allowed.insert(id.parse::<EndpointId>().context("--allow takes an ID")?);
                     }
                     "--allow-any" => any = true,
+                    "--require-pq" => REQUIRE_PQ.store(true, std::sync::atomic::Ordering::Relaxed),
                     "--program" => program = PathBuf::from(rest.next().unwrap_or_else(|| usage())),
                     "--port" => port = Some(rest.next().unwrap_or_else(|| usage()).parse().context("--port takes a number")?),
                     "--tcp-port" => {
@@ -710,6 +786,9 @@ async fn main() -> Result<()> {
             listen(allowed, any, program, port, tcp_port).await?;
         }
         Some("connect") if args.len() >= 3 => {
+            if std::env::var("XS_HELPER_REQUIRE_PQ").is_ok_and(|value| !value.is_empty() && value != "0") {
+                REQUIRE_PQ.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let peer: EndpointId = args[1].parse().context("the host must be the peer's xs-helper ID")?;
             let code = connect(peer, args[2..].to_vec()).await?;
             std::process::exit(code);
@@ -717,4 +796,97 @@ async fn main() -> Result<()> {
         _ => usage(),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    //! Two endpoints on loopback, no relay: the key exchange their handshake agrees on.
+    use std::sync::Arc;
+
+    use iroh::endpoint::presets;
+    use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
+    use rustls::NamedGroup;
+
+    use super::{crypto_provider, key_exchange, KeyExchange};
+
+    const TEST_ALPN: &[u8] = b"xs-helper-test";
+
+    /// What an older helper (or another iroh program) on ring offers: X25519 alone.
+    fn classical() -> Arc<rustls::crypto::CryptoProvider> {
+        let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+        provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519];
+        Arc::new(provider)
+    }
+
+    async fn endpoint(provider: Arc<rustls::crypto::CryptoProvider>, require: bool) -> Endpoint {
+        Endpoint::builder(presets::Minimal)
+            .crypto_provider(provider)
+            .hooks(KeyExchange { require })
+            .relay_mode(RelayMode::Disabled)
+            .secret_key(SecretKey::generate())
+            .alpns(vec![TEST_ALPN.to_vec()])
+            .bind_addr("127.0.0.1:0")
+            .unwrap()
+            .bind()
+            .await
+            .unwrap()
+    }
+
+    /// Connect `client` to `server`: the client's connection or error, and the server's.
+    async fn pair(
+        client: &Endpoint,
+        server: &Endpoint,
+    ) -> (anyhow::Result<iroh::endpoint::Connection>, anyhow::Result<iroh::endpoint::Connection>) {
+        let mut addr = EndpointAddr::from(server.id());
+        for socket in server.bound_sockets() {
+            addr = addr.with_ip_addr(socket);
+        }
+        let accepting = async {
+            let incoming = server.accept().await.ok_or_else(|| anyhow::anyhow!("endpoint closed"))?;
+            anyhow::Ok(incoming.await?)
+        };
+        let connecting = async { anyhow::Ok(client.connect(addr, TEST_ALPN).await?) };
+        let (client_side, server_side) =
+            tokio::time::timeout(std::time::Duration::from_secs(20), async { tokio::join!(connecting, accepting) })
+                .await
+                .expect("the handshake neither finished nor failed");
+        (client_side, server_side)
+    }
+
+    #[test]
+    fn post_quantum_groups_come_first() {
+        let provider = crypto_provider();
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
+        assert!(provider.kx_groups.iter().any(|group| group.name() == NamedGroup::X25519), "X25519 stays, for older peers");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_helpers_agree_on_x25519mlkem768() {
+        let (client, server) = (endpoint(crypto_provider(), true).await, endpoint(crypto_provider(), true).await);
+        let (client_side, server_side) = pair(&client, &server).await;
+        let (client_side, server_side) = (client_side.unwrap(), server_side.unwrap());
+        assert_eq!(key_exchange(&client_side), Some(NamedGroup::X25519MLKEM768));
+        assert_eq!(key_exchange(&server_side), Some(NamedGroup::X25519MLKEM768));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_older_peer_gets_x25519_unless_post_quantum_is_required() {
+        let (client, server) = (endpoint(crypto_provider(), false).await, endpoint(classical(), false).await);
+        let (client_side, _server_side) = pair(&client, &server).await;
+        assert_eq!(key_exchange(&client_side.unwrap()), Some(NamedGroup::X25519));
+
+        // Required by the client: refused on its side before the transfer could use it.
+        let (client, server) = (endpoint(crypto_provider(), true).await, endpoint(classical(), false).await);
+        let (client_side, _server_side) = pair(&client, &server).await;
+        assert!(client_side.is_err(), "a classical exchange passed the client's requirement");
+
+        // Required by the listener: an older client is closed with the reason.
+        let (client, server) = (endpoint(classical(), false).await, endpoint(crypto_provider(), true).await);
+        let (client_side, server_side) = pair(&client, &server).await;
+        assert!(server_side.is_err(), "a classical exchange passed the listener's requirement");
+        if let Ok(conn) = client_side {
+            let reason = conn.closed().await.to_string();
+            assert!(reason.contains("post-quantum"), "{reason}");
+        }
+    }
 }

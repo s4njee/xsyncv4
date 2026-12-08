@@ -49,8 +49,46 @@ pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
     }
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
+    if cli.require_pq {
+        require_pq(&mut command, &words[0])?;
+    }
     command.arg(OsStr::from_bytes(host));
     Ok(command)
+}
+
+/// ssh's post-quantum key exchanges, best first: ML-KEM hybrids (OpenSSH 9.9, the default
+/// from 10.0), then Streamlined NTRU Prime (OpenSSH 8.5, the default from 9.0).
+const PQ_KEX: &[&str] = &["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com"];
+
+/// `--require-pq` on the remote shell. For ssh: `-o KexAlgorithms=` with the post-quantum
+/// exchanges this ssh knows (`ssh -Q kex`), so a server without any of them fails to connect
+/// instead of agreeing on a classical one. xs-helper (as `-e 'xs-helper connect'`) gets
+/// XS_HELPER_REQUIRE_PQ from the caller. Anything else cannot be told, so it is refused.
+fn require_pq(command: &mut Command, program: &OsStr) -> io::Result<()> {
+    let name = std::path::Path::new(program).file_name().unwrap_or(program).as_bytes();
+    if name == b"xs-helper" {
+        return Ok(());
+    }
+    if name != b"ssh" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "--require-pq works with ssh and xs-helper; {} is neither (require it in that program's own settings and leave out --require-pq)",
+                program.to_string_lossy()
+            ),
+        ));
+    }
+    let known = Command::new(program).args(["-Q", "kex"]).stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    let known = String::from_utf8_lossy(&known.stdout).into_owned();
+    let usable: Vec<&str> = PQ_KEX.iter().copied().filter(|kex| known.lines().any(|line| line.trim() == *kex)).collect();
+    if usable.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "--require-pq: this ssh has no post-quantum key exchange (it needs OpenSSH 9.0 or later, see ssh -V)",
+        ));
+    }
+    command.arg("-o").arg(format!("KexAlgorithms={}", usable.join(",")));
+    Ok(())
 }
 
 /// The remote command that starts the server when no `--rsync-path` names one: `xs-rs` on
