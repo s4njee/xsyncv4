@@ -20,7 +20,8 @@ the wire-protocol reference and interop peer; its own features are in [reference
 - **When a feature lands,** change its row's status and fill in the "Use" column. A planned feature
   already sits in the section it belongs to, so the document grows without being reorganised.
 - **A new feature with no row** goes in the section it serves. Sections 13 to 16 exist for the larger
-  features in backlog-features.md and are mostly planned for now.
+  features in backlog-features.md and are mostly planned for now. A feature that only works on one
+  filesystem also gets a row in section 17, which links to that filesystem's own page.
 - **Keep the "Use" column to the option or command.** How it works belongs in the README's "How it
   works" or in a design document, linked from the row.
 
@@ -42,7 +43,8 @@ the wire-protocol reference and interop peer; its own features are in [reference
 14. [Backup, history and verification](#14-backup-history-and-verification)
 15. [Access without copying](#15-access-without-copying)
 16. [Running jobs day to day](#16-running-jobs-day-to-day)
-17. [Not supported](#17-not-supported)
+17. [Filesystem-specific features](#17-filesystem-specific-features)
+18. [Not supported](#18-not-supported)
 
 ---
 
@@ -247,7 +249,7 @@ stats the destination in full.
 
 | Feature | Use | Status | Notes |
 |---|---|---|---|
-| Change journals as the source of the walk | | Planned (F1) | |
+| Change journals as the source of the walk | `--journal` | Branch (`features/f1-zfs-journal`) for ZFS; Planned (F1) for the rest | Lists only the directories `zfs diff` names since the last clean run. See [zfs.md](zfs.md) |
 | A persistent index of the destination | | Planned (F2) | |
 | Watch mode: continuous one-way sync | `--watch` | Planned (F3) | |
 
@@ -257,7 +259,7 @@ stats the destination in full.
 |---|---|---|---|
 | Hard-link snapshots | `--link-dest`, `--compare-dest`, `--copy-dest` | Planned (P1-13) | Refused today |
 | Backups of replaced files | `-b`, `--backup-dir`, `--suffix` | Planned (P1-13) | |
-| Filesystem snapshots before or after a run | `--snapshot-source`, `--snapshot-dest` | Planned (F4) | ZFS and btrfs |
+| Filesystem snapshots before or after a run | `--snapshot-source`, `--snapshot-dest` | Planned (F4) | ZFS and btrfs. See [zfs.md](zfs.md#planned) |
 | Verify and scrub | `xs-rs verify` | Planned (F5) | |
 | A deduplicating backup store | `xs-rs backup`, `xs-rs restore` | Planned (F6) | |
 | Encryption at rest | | Planned (F7) | |
@@ -282,7 +284,25 @@ stats the destination in full.
 | Live dashboard and runtime controls | | Planned (F20) | |
 | Background mode | low CPU and IO priority | Planned (D2) | |
 
-## 17. Not supported
+## 17. Filesystem-specific features
+
+Features that work on one filesystem only, or that use what a filesystem offers beyond files and
+directories. Each filesystem with any has its own page: how to set it up, what permissions it needs,
+and what to do when it falls back.
+
+| Feature | Use | Status | Notes |
+|---|---|---|---|
+| ZFS: list only what changed since the last run | `--journal` | Branch (`features/f1-zfs-journal`) | Snapshots the source's dataset and asks `zfs diff`. Needs `zfs allow ... snapshot,destroy,mount,diff`. See [zfs.md](zfs.md) |
+| ZFS: snapshot the destination after a run, or copy from a snapshot of the source | `--snapshot-dest`, `--snapshot-source` | Planned (F4) | See [zfs.md](zfs.md#planned) |
+| btrfs: list only what changed | `--journal` | Planned (F1) | `btrfs subvolume find-new` |
+| APFS: list only what changed | `--journal` | Planned (F1) | FSEvents history |
+| NTFS: list only what changed | `--journal` | Planned (F1, with F13) | The USN journal, when the sender is on Windows |
+| btrfs: snapshot before or after a run | `--snapshot-dest`, `--snapshot-source` | Planned (F4) | |
+
+What the benchmarks learned about measuring on ZFS (its cache, and how it reports free space) is in
+[zfs.md](zfs.md#zfs-in-the-benchmarks).
+
+## 18. Not supported
 
 These are refused with an error before anything is written. Most are rare, belong to rsync's daemon,
 or are planned above.

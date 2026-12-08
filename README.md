@@ -217,6 +217,7 @@ xs-rs -r host:/srv/www/                      # one path and no destination lists
 | `-S`, `--preallocate`, `--fsync` | leave runs of zeros as holes, reserve space first, flush each file before it is published |
 | `--delete`, `--delete-before`/`-during`/`-delay`/`-after`, `--delete-excluded`, `--force`, `--max-delete=N`, `--ignore-errors` | deletion, with protect (`P`) and perishable rules; skipped after a source I/O error |
 | `-u`, `-c`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window=N`, `-x`/`-xx` | what to compare and where to stop |
+| `--journal` | on a ZFS source, list only what `zfs diff` says changed since the last clean run; see [docs/zfs.md](docs/zfs.md) |
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal: pip-style bars in Evangelion NERV colors, per file and for the whole transfer; `NO_COLOR` turns color off), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
 | `--chown`, `--numeric-ids` | ownership mapping |
