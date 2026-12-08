@@ -67,6 +67,21 @@ ssh carries every remote transfer today, and the key exchange is already post-qu
   - Get it from ssh itself: run it with `-o LogLevel=VERBOSE` (or `-v`) and filter the `kex: algorithm` and `cipher:` lines from its stderr, passing everything else through as today.
 - **Why.** Nobody can see today whether a transfer was post-quantum, or which cipher bounded it. The lab needs it in every sample too, so a run on an older host is not compared with one on a newer host by accident.
 - **Size.** S to M: stderr is already relayed, and the filter must not hide prompts.
+- **Status (2026-12-08): done for ssh.**
+  - **Built:** `rs/xs-rs/src/sshinfo.rs`. When the remote shell is `ssh` and the user's `-e` sets no `-v`, `-q` or LogLevel, xs-rs adds `-o LogLevel=DEBUG1` and reads ssh's stderr on a thread. It keeps the `kex:` lines and drops ssh's other debug, `Authenticated to` and `Transferred` lines. Everything else is passed through as it arrives, and an unfinished line that cannot be ssh's own (a prompt) is not held back. The report appears:
+    - in `-v` as `xs-rs: transport: ssh, key exchange mlkem768x25519-sha256 (post-quantum), cipher chacha20-poly1305@openssh.com`;
+    - as a `Transport:` line in `--stats`;
+    - as a `transport` object in `--progress=json`'s `complete` record.
+
+    It uses `LogLevel` rather than `-v` because a ControlPersist master started with `-v` keeps stderr, which would hold the pipe open. A shared ControlMaster connection is reported as such. `XS_TRANSPORT_REPORT=0` turns it off. Before exiting, xs-rs waits up to 0.5 s for the relay to pass on ssh's last lines.
+  - **Tested:** five unit tests (which `-e` words are left alone, the line filter, both cipher directions, PQ names, unfinished lines). `tests/transport_report.rs` has four cases with a fake ssh: `-v` and `--stats`, JSON, the user's own log level, and turning it off. Against orion over real ssh (OpenSSH 10.6 to 10.0): `mlkem768x25519-sha256 (post-quantum)`, ChaCha20. With `-e 'ssh -o KexAlgorithms=curve25519-sha256 -c aes128-gcm@openssh.com'` it reports `classical` and AES-GCM. ssh's "Permanently added" warning and the remote's own errors still show.
+  - **Not done:**
+    - the app protocol's connection events (the C++ GUI contract; xs-rs has no app protocol server);
+    - iroh's group in the same report (xs-helper prints it under `XS_HELPER_VERBOSE`);
+    - our own warning on a classical exchange, since OpenSSH 10.1 and later already warn;
+    - the lab recording it per sample (K46).
+  - **Note:** with `LogLevel=DEBUG1` on the command line, a `LogLevel QUIET` in `~/.ssh/config` no longer silences ssh's warnings. Set it in `-e` to keep it.
+  - **Docs:** docs/transports.md (Post-quantum key exchange), docs/reference.md (`--progress=json`), docs/crypto.md §1, §6, §7.5, §9.
 
 ### K4. `--require-pq`
 

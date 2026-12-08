@@ -401,8 +401,27 @@ xs-helper listen --allow ID --require-pq      # the listener refuses classical c
   machine, which is tunnelled end to end through the jump host's. The jump connection uses its
   own settings from `~/.ssh/config`.
 
-**To see what you got:** `ssh -v host true 2>&1 | grep 'kex: algorithm'` for ssh, or
-`XS_HELPER_VERBOSE=1` for iroh, which prints `xs-helper: key exchange with ID: X25519MLKEM768`.
+**To see what you got:** over ssh, xs-rs says which key exchange and cipher the connection
+used. `-v` prints it when the connection opens, `--stats` adds it at the end, and
+`--progress=json` puts it in the `complete` record:
+
+```text
+xs-rs: transport: ssh, key exchange mlkem768x25519-sha256 (post-quantum), cipher chacha20-poly1305@openssh.com
+```
+
+For iroh, `XS_HELPER_VERBOSE=1` prints `xs-helper: key exchange with ID: X25519MLKEM768`.
+
+How xs-rs finds out: ssh only says in its debug output, so xs-rs runs it with
+`-o LogLevel=DEBUG1` and reads its error output. It keeps the lines about the key exchange and
+hides ssh's other debug lines. Warnings, prompts and the remote's own messages still appear as
+before. It leaves ssh alone, and reports nothing, when:
+
+- your `-e` sets `-v`, `-q` or `-o LogLevel=`;
+- `XS_TRANSPORT_REPORT=0` is set;
+- the remote shell is not `ssh`.
+
+A connection shared through `ControlMaster` made its key exchange earlier, so the report says
+"over a shared connection" instead.
 
 **What stays classical:** identities and signatures. ssh host keys and user keys, and iroh
 IDs, are ed25519 (or RSA, ECDSA). A quantum computer could one day forge them, but only to

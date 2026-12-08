@@ -30,6 +30,7 @@ mod scan;
 mod remote;
 mod signals;
 mod sparse;
+mod sshinfo;
 mod transfer;
 mod watch;
 mod xattr;
@@ -973,7 +974,10 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let mut command = if iroh { helper_command(host) } else { remote::shell_command(cli, host)? };
+    // K3: ssh is asked to name its key exchange and cipher, and its stderr is read for them.
+    // XS_TRANSPORT_REPORT=0 gives ssh this process's stderr as before.
+    let report = !iroh && std::env::var_os("XS_TRANSPORT_REPORT").is_none_or(|value| value != "0");
+    let (mut command, relayed) = if iroh { (helper_command(host), false) } else { remote::shell_command(cli, host, report)? };
     require_pq_of_helper(&mut command, cli);
     match &cli.rsync_path {
         Some(program) => {
@@ -986,8 +990,14 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
     }
     command.arg("--server");
     DataStreams::hand_to(&mut command)?;
-    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
+    let stderr = if relayed { Stdio::piped() } else { Stdio::inherit() };
+    let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(stderr).spawn();
     DataStreams::close_peer_ends();
+    if let Ok(child) = child.as_mut() {
+        if let Some(stderr) = child.stderr.take() {
+            sshinfo::relay(stderr, cli.verbose > 0);
+        }
+    }
     match child {
         Err(error) if iroh && error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             error.kind(),
@@ -1716,6 +1726,7 @@ fn main() {
     } else {
         run_client(&mut cli)
     };
+    sshinfo::finish();
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

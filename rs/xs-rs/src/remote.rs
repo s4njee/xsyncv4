@@ -35,15 +35,23 @@ pub fn shell_quote(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh; split into words, then the host.
-pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
+/// `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh; split into words.
+fn shell_words(cli: &Cli) -> Vec<OsString> {
     let rsh = cli
         .rsh
         .clone()
         .or_else(|| std::env::var_os("XSYNC_RSH"))
         .or_else(|| std::env::var_os("RSYNC_RSH"))
         .unwrap_or_else(|| OsString::from("ssh"));
-    let words = cli::split_words(&rsh);
+    cli::split_words(&rsh)
+}
+
+/// The remote shell's words, then the host. With `report`, and when the shell is ssh with its log
+/// level left alone, ssh is asked for the debug lines that name its key exchange and cipher
+/// (sshinfo.rs); the second value says so, and the caller must then read its stderr with
+/// `sshinfo::relay`.
+pub fn shell_command(cli: &Cli, host: &[u8], report: bool) -> io::Result<(Command, bool)> {
+    let words = shell_words(cli);
     if words.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty remote shell command"));
     }
@@ -52,8 +60,12 @@ pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
     if cli.require_pq {
         require_pq(&mut command, &words[0])?;
     }
+    let report = report && crate::sshinfo::wanted(&words);
+    if report {
+        command.args(["-o", "LogLevel=DEBUG1"]);
+    }
     command.arg(crate::os::text(host));
-    Ok(command)
+    Ok((command, report))
 }
 
 /// ssh's post-quantum key exchanges, best first: ML-KEM hybrids (OpenSSH 9.9, the default
@@ -179,7 +191,7 @@ fn elf_is_static(path: &Path) -> bool {
 /// Run a remote shell command, feeding it `input`, and keep what it prints (at most 64 KiB:
 /// more means shell startup output is in the way).
 fn remote(cli: &Cli, host: &[u8], script: &[u8], input: Option<File>) -> io::Result<(i32, String)> {
-    let mut command = shell_command(cli, host)?;
+    let (mut command, _) = shell_command(cli, host, false)?;
     let mut remote_command = b"sh -c ".to_vec();
     remote_command.extend_from_slice(&shell_quote(script));
     command.arg(crate::os::text(&remote_command));

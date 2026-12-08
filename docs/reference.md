@@ -692,6 +692,10 @@ file (including clones and hard-link aliases), its itemization code, size and
 literal bytes; they are emitted after the destination operation succeeds,
 or represent planned operations in dry runs. `complete` records include final
 counters, success and an exit code (null if cleanup precedes the fatal code).
+Over ssh, `complete` also has a `transport` object: `kind` (`ssh`), `kex`,
+`cipher`, `host_key`, `post_quantum` and `shared` (a ControlMaster connection,
+whose exchange is not shown); `--stats` prints the same as a `Transport:` line
+(docs/transports.md, "Post-quantum key exchange").
 All JSON counters are raw integers. `path` retains valid UTF-8; control bytes
 are JSON-escaped and invalid bytes are represented as Unicode byte values.
 `path_bytes_hex` preserves the original path bytes exactly. JSON remote

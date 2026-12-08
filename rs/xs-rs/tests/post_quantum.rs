@@ -81,7 +81,7 @@ fn ssh_is_told_to_use_only_post_quantum_key_exchanges() {
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     assert!(
         lab.log()
-            .contains("-o KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com fake"),
+            .contains("-o KexAlgorithms=mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com "),
         "{}",
         lab.log()
     );
@@ -93,7 +93,7 @@ fn an_older_ssh_gets_the_exchange_it_has() {
     let lab = Lab::new("ssh9");
     let output = lab.push("ssh", "curve25519-sha256 sntrup761x25519-sha512@openssh.com", &[]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(lab.log().contains("-o KexAlgorithms=sntrup761x25519-sha512@openssh.com fake"), "{}", lab.log());
+    assert!(lab.log().contains("-o KexAlgorithms=sntrup761x25519-sha512@openssh.com "), "{}", lab.log());
 }
 
 #[test]

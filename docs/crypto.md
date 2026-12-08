@@ -8,6 +8,7 @@ The ideas for changing any of this are in [backlog-crypto.md](../backlog-crypto.
 
 - **On rs/p2, xs-rs implements no cryptography of its own.** ssh provides confidentiality, integrity on the wire and authentication. xs-rs starts `ssh` (or whatever `-e` names) and speaks its protocol through the pipe.
 - **The key exchange is already post-quantum on every lab host measured.** freya, neo and orion all negotiate `mlkem768x25519-sha256`, a hybrid of ML-KEM-768 and X25519. That is OpenSSH's default since 10.0. A recorded session cannot be decrypted later by a quantum computer unless both halves of the hybrid break.
+- **Each run says what it got.** Over ssh, `-v`, `--stats` and `--progress=json` name the key exchange and cipher ssh agreed on, and whether the exchange is post-quantum (K3).
 - **Authentication is still classical.** Host and user keys are Ed25519. A future quantum computer could forge them, but only during a live connection. That is a smaller and later risk than recorded traffic.
 - **ssh picks ChaCha20-Poly1305 everywhere, even where AES-GCM is 3× cheaper.** OpenSSH lists ChaCha20 first, so the client's preference wins on hosts with AES hardware too: freya, and the Pi 5 (neo). At 1 GbE that costs CPU, not time: E3f measured AES-128-GCM at the same wall time within 2%, with 10–15% less CPU.
 - **The iroh transport on `features/f1-zfs-journal` is post-quantum.** Since ce8e9c1b its TLS 1.3 comes from rustls with the `aws-lc-rs` provider, which puts X25519MLKEM768 first, and `--require-pq` refuses a classical exchange (K4, K12). `--direct` (F9) sends its key inside ssh, so it inherits ssh's post-quantum exchange.
@@ -180,7 +181,7 @@ The release build pins the zstd and xxHash archives by SHA-256 (rs/backlog.md, R
 | A source file built to collide with XXH3 | `-c`, delta and resume trust XXH3 | backlog-crypto K6, K7 |
 | A malicious peer sending crafted frames | Decoders check lengths and ids, and payloads are capped at 1 GiB. No fuzzing yet. | backlog-crypto K27–K29 |
 | A tampered release | HTTPS plus same-origin sums | backlog-crypto K20–K23 |
-| A quantum adversary recording traffic now | Hybrid ML-KEM on every measured ssh pair. OpenSSH before 9.0 would fall back to X25519. | Covered for ssh on these hosts. backlog-crypto K3 shows it per run. |
+| A quantum adversary recording traffic now | Hybrid ML-KEM on every measured ssh pair. OpenSSH before 9.0 would fall back to X25519. | Covered for ssh on these hosts. Each run reports its exchange (K3), and `--require-pq` refuses a classical one (K4). |
 | The same, over iroh (branch) | Hybrid X25519MLKEM768 with another current helper; `--require-pq` refuses X25519 | Done (K12, K4) |
 | File data in clear (branch) | `XS_HELPER_TCP=plain` sends data unencrypted by design, for trusted networks | backlog-crypto K39 |
 | A quantum adversary forging host keys later | Ed25519 host and user keys | backlog-crypto K31 |
@@ -283,7 +284,7 @@ xs-rs needs post-quantum cryptography for four jobs. Each has a few realistic op
 
 | Layer | Quantum exposure | Status on the lab | What to do |
 |---|---|---|---|
-| ssh key exchange | Harvest now, decrypt later | **Hybrid PQ** (`mlkem768x25519-sha256`) on freya, neo, orion | `--require-pq` refuses a classical exchange (K4, done). Show the negotiated exchange (K3). Check the Mac. |
+| ssh key exchange | Harvest now, decrypt later | **Hybrid PQ** (`mlkem768x25519-sha256`) on freya, neo, orion | `--require-pq` refuses a classical exchange (K4, done). Each run reports the exchange it got (K3, done). Check the Mac. |
 | ssh ciphers | Grover only | ChaCha20, 256-bit key | Nothing for PQ. AES-128-GCM is also acceptable. |
 | ssh host and user keys | Forgery after a CRQC exists | Ed25519 | Move to `ssh-mldsa44-ed25519` once every host runs OpenSSH 10.6 or later (K31). xs-rs needs no change. |
 | XXH3 checksums | None: they were never cryptographic | | Use a cryptographic hash where a hash must resist an attacker (K6, K7) |
@@ -310,7 +311,7 @@ So a recording of today's traffic between freya, neo and orion stays secret even
 
 The guarantee holds only as far as two conditions:
 
-- **Both ends run OpenSSH 9.0 or later.** Older peers fall back to classical X25519 without saying so. K3 reports the exchange that was used, and K4 (`--require-pq`) turns that fallback into an error.
+- **Both ends run OpenSSH 9.0 or later.** Older peers fall back to classical X25519, and ssh does not say so unless it is 10.1 or later. xs-rs reports the exchange that was used (K3: `-v`, `--stats`, `--progress=json`), and `--require-pq` (K4) turns that fallback into an error.
 - **Authentication stays classical.** The connection is proved with Ed25519 host and user keys. That cannot be attacked after the fact, only during a live connection once a CRQC exists, and moving to `ssh-mldsa44-ed25519` keys (K31) needs no change in xs-rs.
 
 **The branches and planned work keep the same shape:**
@@ -328,7 +329,7 @@ The guarantee holds only as far as two conditions:
 1. **Hybrid, never PQ-only, never classical-only** for any new key exchange or long-lived key.
 2. **Algorithms are named in xs-wire's HELLO feature bits** (K32), so replacing one is a new bit, not a new protocol.
 3. **The inventory in §7.5 is kept current** by every PR that adds a key, signature or stored ciphertext (K30).
-4. **What to do first:** make today's PQ visible and enforceable (K3, K4). Then build F7 and the new transports the hybrid way from the start. Move authentication (K31, K20) as the operating systems ship hybrid keys.
+4. **What to do first:** make today's PQ visible and enforceable (K3, K4: both done). Then build F7 and the new transports the hybrid way from the start. Move authentication (K31, K20) as the operating systems ship hybrid keys.
 
 ## 8. Rules for new cryptographic code
 
@@ -345,7 +346,13 @@ The guarantee holds only as far as two conditions:
 
 ## 9. Checking a host
 
-Which key exchange and cipher a connection uses:
+Which key exchange and cipher a transfer used (K3):
+
+```bash
+xs-rs -a --stats src/ HOST:dst/ | grep '^Transport:'
+```
+
+The same without xs-rs:
 
 ```bash
 ssh -v HOST true 2>&1 | grep -E 'kex: algorithm|cipher:'

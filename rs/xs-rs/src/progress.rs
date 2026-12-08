@@ -794,6 +794,9 @@ impl Ui {
             t.scanning,
             self.dry_run
         );
+        if let Some(transport) = complete.and(crate::sshinfo::current()) {
+            out.push_str(&format!(",\"transport\":{}", transport.json()));
+        }
         if let Some((success, code)) = complete {
             out.push_str(&format!(
                 ",\"success\":{success},\"exit_code\":{}",
@@ -1332,6 +1335,9 @@ pub fn summary(stats: bool, verbose: i64, dry_run: bool, human: bool) -> String 
         out.push_str(&format!("Matched data: {} bytes\n", fmt_num(matched)));
         out.push_str(&format!("Total bytes sent: {}\n", fmt_num(sent)));
         out.push_str(&format!("Total bytes received: {}\n", fmt_num(recv)));
+        if let Some(transport) = crate::sshinfo::current() {
+            out.push_str(&format!("Transport: {}\n", transport.describe()));
+        }
     }
     if verbose > 0 || stats {
         let rate = (sent + recv) as f64 / elapsed;
