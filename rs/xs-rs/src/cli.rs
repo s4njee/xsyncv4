@@ -57,6 +57,12 @@ pub struct Cli {
     /// `--require-pq`: the connection must use a post-quantum key exchange, or fail (ssh's
     /// `KexAlgorithms`, xs-helper's XS_HELPER_REQUIRE_PQ).
     pub require_pq: bool,
+    /// `--pack` (F21): write the sources into one archive, through xc (archive.rs).
+    pub pack: bool,
+    /// `--unpack` (F21): extract one archive into the destination, through xc.
+    pub unpack: bool,
+    /// `--pack-format=FMT`: xc's format name, when the archive's suffix should not decide.
+    pub pack_format: Option<String>,
 }
 
 impl Cli {
@@ -176,6 +182,8 @@ impl Cli {
             "watch" => self.watch = on,
             "direct" => self.options.direct = on,
             "require-pq" => self.require_pq = on,
+            "pack" => self.pack = on,
+            "unpack" => self.unpack = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -503,6 +511,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 cli.watch_delay = Some(std::time::Duration::from_secs_f64(seconds));
                 continue;
             }
+            if name == "pack-format" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--pack-format needs a value".to_string())?,
+                };
+                cli.pack_format = Some(text(&value));
+                cli.pack = true;
+                continue;
+            }
             if name == "direct-port" {
                 let value = match inline {
                     Some(value) => value,
@@ -641,6 +658,8 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "watch"
                 | "direct"
                 | "require-pq"
+                | "pack"
+                | "unpack"
                 | "executability"
                 | "atimes"
                 | "U"

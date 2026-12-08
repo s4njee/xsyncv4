@@ -454,6 +454,33 @@ It depends on F8 and on the request/response session from the mount branch.
 
 **Size.** M.
 
+**Status (2026-12-08): done, without filters.** Branch `features/f1-zfs-journal`, not pushed yet.
+
+- **Built:** `--pack SRC... ARCHIVE` and `--unpack ARCHIVE DEST`, with `--pack-format=FMT` for a name without a suffix. The archive may be local or on an ssh host (`host:PATH`). The tree is always local.
+- **The tools:** xs-rs runs two programs from [xc](https://github.com/s4njee/xc) rather than writing archives itself:
+  - `xct`, xc's GNU tar, for the tar formats. It writes POSIX (pax) tar, which keeps nanosecond times, hard links, holes and, with `-X`/`-A`, xattrs and ACLs.
+  - `xc` for ZIP, 7z and RAR. It keeps contents, modes, symlinks, and times to the second.
+  - xc's own `create`/`extract` was the first choice for everything. It was dropped for tar after a probe showed it drops xattrs, fills in holes, rounds times to the second and writes archives as 0600.
+- **Over ssh:** the archive is made or read here, and its bytes go through `ssh host cat`. The far host needs a shell and `cat`, `mv` and `rm`; it needs neither xs-rs nor xc. A ZIP or 7z being unpacked is copied beside the destination first, because xc must seek in it.
+- **Safety:** every archive is written to `.NAME.xs-rs-PID.tmp` beside it and renamed into place only when the tool, the copy and the far write all succeeded. A failed or cut run leaves the old archive.
+- **Tested:** `tests/archive.rs` (7 tests, with the real xc and xct; they skip with a message when the tools are missing):
+  - local tar round trips, checking nanosecond times, hard links, holes and modes;
+  - xattrs with `-X`;
+  - ZIP through xc;
+  - push and pull through fakessh, to a path with a space;
+  - `--ignore-existing`;
+  - a failing tool leaving the old archive, both locally and remotely;
+  - every refusal.
+  - Live: packed to and unpacked from apollo (which has no xs-rs or xc), as `.tar.zst` and `.zip`, and the result matched the source. A 7z round trip was checked by hand.
+- **Not done:**
+  - filters and `--files-from` (the tools take whole trees; xct already reads a NUL-separated list, so this is xs-rs work);
+  - progress for tar formats (xct prints none) and `--progress=json`;
+  - `--delete`;
+  - `--unpack --ignore-existing` for ZIP and 7z;
+  - iroh and S3 ends.
+  - All of these are refused with a message rather than ignored. What xs-rs needs from xc is in `~/Projects/xc/backlog-xs.md`.
+- **Docs:** [docs/archives.md](docs/archives.md), the row in [docs/features.md](docs/features.md), and the README's option table.
+
 ### F22. Deduplicate within a transfer
 
 **For.** Trees full of identical files: build outputs, photo exports, game libraries with shared assets.

@@ -35,6 +35,7 @@ const LONG_WITH_VALUE: &[&str] = &[
     "chmod",
     "info",
     "direct-port",
+    "pack-format",
 ];
 
 /// Long options rsync does not have: dropped, with their value.
@@ -49,6 +50,9 @@ const XS_ONLY: &[&str] = &[
     "direct",
     "direct-port",
     "require-pq",
+    "pack",
+    "unpack",
+    "pack-format",
 ];
 
 /// The arguments to give rsync: `args` without xs-rs's own options, `--progress=json` as

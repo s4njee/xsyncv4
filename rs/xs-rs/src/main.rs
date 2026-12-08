@@ -3,6 +3,7 @@
 //! and nanosecond mtimes; unchanged files are compared on size and whole seconds.
 
 mod acls;
+mod archive;
 mod cli;
 mod compression;
 mod config;
@@ -1394,6 +1395,11 @@ fn configure_peer(peer: &mut Peer, cli: &cli::Cli, role: u8, files_content: &[u8
 }
 
 fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
+    if cli.pack || cli.unpack {
+        // F21: an archive at one end, made or read by xc. rsync has no such mode.
+        cli.fallback = Some(false);
+        return archive::run(cli);
+    }
     if cli.watch && !cli.watch_child {
         return watch::run(cli);
     }
