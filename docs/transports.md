@@ -24,9 +24,9 @@ how xs works inside.
 | Code, wire format and tests | [For developers](#for-developers) |
 
 > [!NOTE]
-> **Status.** `iroh:` addresses, `xs-helper`, data streams and `--direct` are in `main`, merged
-> from branch `features/f1-zfs-journal` on 2026-12-08. Copying between two hosts is on that
-> branch and not merged yet. None of it is in a release yet.
+> **Status.** `iroh:` addresses, `xs-helper`, data streams, `--direct` and copying between two
+> hosts are in `main`, merged from branch `features/f1-zfs-journal` on 2026-12-08. None of it is
+> in a release yet.
 > `xs-helper` is not built by default (see [Setting up iroh](#setting-up-iroh)).
 
 ---

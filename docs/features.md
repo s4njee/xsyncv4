@@ -63,7 +63,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Dry run | `-n`, `--dry-run` | Available | Ends with `would transfer N files (SIZE), delete M`. Pushing one needs a receiver that confirms it honours `-n`; xs-rs refuses to push to one that doesn't (exit 4) |
 | List instead of copy | `--list-only`, or one path with no destination | Available | rsync's `ls -l` style, locally or from a server; opens no file |
 | Wildcards in remote sources | `host:'dir/*.log'` | Planned (P1-8) | |
-| Remote to remote | `hostA:src/ hostB:dst/`, with `--direct` to skip this machine | Branch (`features/f1-zfs-journal`) | rsync refuses it. Your machine starts a sender on A and a receiver on B and passes everything between them, so the file data goes through it. With `--direct`, B connects to A and the data goes from host to host, falling back to your machine if B cannot reach A. See [transports.md](transports.md#between-two-hosts) |
+| Remote to remote | `hostA:src/ hostB:dst/`, with `--direct` to skip this machine | Available | rsync refuses it. Your machine starts a sender on A and a receiver on B and passes everything between them, so the file data goes through it. With `--direct`, B connects to A and the data goes from host to host, falling back to your machine if B cannot reach A. See [transports.md](transports.md#between-two-hosts) |
 | Archives as source or destination | `src/ host:backup.tar.zst` | Planned (F21) | The C++ engine packed archives |
 | Block devices and disk images | | Planned (F23) | Sparse-aware, with delta against the previous image |
 | Object storage (S3-compatible) | | Planned (F12) | |

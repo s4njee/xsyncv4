@@ -282,7 +282,7 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** M with the relay. L with direct connections.
 
-**Status (2026-12-08): done, both parts.** Branch `features/f1-zfs-journal`, not merged into `main` yet.
+**Status (2026-12-08): done, both parts.** Branch `features/f1-zfs-journal`, merged into `main`.
 
 - **Built:** `xs-rs hostA:src/ hostB:dst/`. The client starts a receiver on B and a sender on A, each with the HELLO an ordinary push or pull would send, and passes the frames between them. Neither server knows it is relayed.
   - The receiver's file events (`-v`, `-i`), progress and messages are printed on the client, as for a push.
