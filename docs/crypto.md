@@ -322,7 +322,7 @@ So a recording of today's traffic between freya, neo and orion stays secret even
 
 The guarantee holds only as far as two conditions:
 
-- **Both ends run OpenSSH 9.0 or later.** Older peers fall back to classical X25519 without saying so. K3 reports the exchange that was used, and K4 (`--require-pq`) turns that fallback into an error.
+- **Both ends run OpenSSH 9.0 or later.** Older peers fall back to classical X25519. K3 reports the exchange that was used, and xs-rs warns when it is classical. `--require-pq` (K4, branch `rs/require-pq`) turns that fallback into an error before any file is sent. It also refuses a ControlMaster connection whose exchange it cannot see.
 - **Authentication stays classical.** The connection is proved with Ed25519 host and user keys. That cannot be attacked after the fact, only during a live connection once a CRQC exists, and moving to `ssh-mldsa44-ed25519` keys (K31) needs no change in xs-rs.
 
 **The branches and planned work keep the same shape:**
@@ -361,6 +361,13 @@ Which key exchange and cipher a transfer used (branch `rs/ssh-transport`, backlo
 
 - `-v` and `--stats` end with a line such as `transport is ssh mlkem768x25519-sha256 (post-quantum), cipher aes128-gcm`.
 - `--progress=json`'s `complete` record carries a `transport` object: `{"kind":"ssh","kex":…,"cipher":…,"post_quantum":…,"shared":…}`, or `null` when the transport is not ssh or ssh's log was not watched.
+
+To refuse hosts without a post-quantum exchange, use `--require-pq` or `XSYNC_REQUIRE_PQ=1` (branch `rs/require-pq`). For one host only, put the hybrids in `~/.ssh/config`:
+
+```
+Host nas
+  KexAlgorithms mlkem768x25519-sha256,sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com
+```
 
 For any ssh connection:
 

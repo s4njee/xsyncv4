@@ -35,15 +35,18 @@ pub fn shell_quote(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// The remote shell's words: `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh.
-pub fn shell_words(cli: &Cli) -> Vec<OsString> {
-    let rsh = cli
-        .rsh
+/// The remote shell: `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh.
+pub fn shell_string(cli: &Cli) -> OsString {
+    cli.rsh
         .clone()
         .or_else(|| std::env::var_os("XSYNC_RSH"))
         .or_else(|| std::env::var_os("RSYNC_RSH"))
-        .unwrap_or_else(|| OsString::from("ssh"));
-    cli::split_words(&rsh)
+        .unwrap_or_else(|| OsString::from("ssh"))
+}
+
+/// The remote shell's words.
+pub fn shell_words(cli: &Cli) -> Vec<OsString> {
+    cli::split_words(&shell_string(cli))
 }
 
 /// The remote shell's words, then the host.
@@ -65,6 +68,10 @@ fn shell(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<(Command, Option<
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
     let mut watch = None;
+    let require_pq = crate::transport::require_pq(cli);
+    if require_pq {
+        command.args(crate::transport::pq_arguments(&words)?);
+    }
     if transfer && crate::ciphers::is_ssh(&words) {
         let config = crate::transport::ssh_config(&words, host);
         let cipher = crate::ciphers::choose(&words, host, config.as_deref());
@@ -73,6 +80,9 @@ fn shell(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<(Command, Option<
         }
         command.args(cipher);
         watch = crate::transport::watch(&mut command, &words, config.as_deref());
+        if require_pq && watch.is_none() {
+            crate::transport::unwatched_pq_check(config.as_deref())?;
+        }
     }
     command.arg(OsStr::from_bytes(host));
     Ok((command, watch))

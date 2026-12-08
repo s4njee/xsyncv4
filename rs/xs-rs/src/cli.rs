@@ -30,6 +30,8 @@ pub struct Cli {
     pub install: Option<OsString>,
     /// `--fallback` / `--no-fallback`; unset leaves it to `$XSYNC_FALLBACK`.
     pub fallback: Option<bool>,
+    /// `--require-pq` / `--no-require-pq`; unset leaves it to `$XSYNC_REQUIRE_PQ`.
+    pub require_pq: Option<bool>,
     recursive_setting: i8,
     relative_explicit: bool,
     dirs_explicit: bool,
@@ -129,6 +131,7 @@ impl Cli {
             // Accepted no-ops that C++ also accepts: their behaviour is intrinsic
             // to this engine, so there is nothing to switch off.
             "fallback" => self.fallback = Some(on),
+            "require-pq" => self.require_pq = Some(on),
             "update" => self.options.update = on,
             "checksum" => self.options.checksum = on,
             "size-only" => self.options.size_only = on,
@@ -598,6 +601,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "clone"
                 | "atomic"
                 | "fallback"
+                | "require-pq"
                 | "from0"
                 | "update"
                 | "checksum"

@@ -194,6 +194,7 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | ssh as the transport | `-e CMD`, `$XSYNC_RSH`, `$RSYNC_RSH` | Available | |
 | ssh cipher by hardware | automatic | Available (branch rs/ssh-cipher) | AES-128-GCM first when both ends have AES instructions, learned per host; never when `-e` or `~/.ssh/config` names a cipher |
 | Report the ssh key exchange and cipher | `-v`, `--stats`, `--progress=json` | Available (branch rs/ssh-transport) | Says whether the exchange was post-quantum; read from ssh's own log without touching the remote's stderr |
+| Require a post-quantum key exchange | `--require-pq`, `XSYNC_REQUIRE_PQ=1` | Available (branch rs/require-pq) | Refuses classical hosts (exit 4); warns about them without the flag; also holds the rsync fallback to it |
 | Finding the remote program | default; `--rsync-path=PROG`, `$XSYNC_REMOTE_PATH` | Available | `xs-rs` on `PATH`, `~/.local/bin/xs-rs`, then the C++ `xs` |
 | Install on a host | `xs-rs --install HOST`, `--force` | Available | Linux x86-64, Linux ARM64 and macOS; checked against the release's `SHA256SUMS` |
 | Fall back to rsync | default; `--no-fallback`, `XSYNC_FALLBACK=0` | Available | When the remote has no xs-rs |

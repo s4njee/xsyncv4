@@ -23,6 +23,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -33,10 +34,16 @@ pub struct Seen {
     pub cipher: Option<String>,
     /// The session rode an existing ControlMaster connection, so no key exchange was logged.
     pub shared: bool,
+    /// ssh found no key exchange the server offers: the server's list.
+    pub refused_offer: Option<String>,
+    /// ssh itself warned that the exchange is not post-quantum (OpenSSH 10.1 and later).
+    pub ssh_warned: bool,
 }
 
 static SEEN: Mutex<Option<Seen>> = Mutex::new(None);
 static RELAY: Mutex<Option<JoinHandle<()>>> = Mutex::new(None);
+/// The user has not turned ssh's weak-crypto warning off (`WarnWeakCrypto no`).
+static WARN_WEAK: AtomicBool = AtomicBool::new(true);
 
 /// The lines DEBUG1 adds that carry no `debug1:` prefix (ssh's VERBOSE level).
 const VERBOSE_LINES: [&[u8]; 3] = [b"Authenticated to ", b"Transferred: sent ", b"Bytes per second: "];
@@ -145,7 +152,9 @@ fn fifo() -> Option<(PathBuf, File, File)> {
 
 /// Add ssh's log arguments to `command` (before the host) when the user's settings allow.
 pub fn watch(command: &mut Command, words: &[OsString], config: Option<&[u8]>) -> Option<Watch> {
-    let level = level(words, config?)?;
+    let config = config?;
+    let level = level(words, config)?;
+    WARN_WEAK.store(config_value(config, b"warnweakcrypto") != Some(b"no"), Relaxed);
     let (path, reader, keeper) = fifo()?;
     if level == Level::Default {
         command.arg("-o").arg("LogLevel=DEBUG1");
@@ -207,7 +216,18 @@ fn take(line: &[u8], level: Level, seen: &mut Seen) -> bool {
         }
         return level == Level::Debug;
     }
+    if let Some(at) = find(line, b"no matching key exchange method found. Their offer: ") {
+        seen.refused_offer = Some(text(line[at..].trim_ascii()));
+    }
+    if find(line, b"WARNING: connection is not using a post-quantum key exchange").is_some() {
+        seen.ssh_warned = true;
+    }
     level == Level::Debug || !VERBOSE_LINES.iter().any(|prefix| line.starts_with(prefix))
+}
+
+/// Where `needle` ends in `line`.
+fn find(line: &[u8], needle: &[u8]) -> Option<usize> {
+    line.windows(needle.len()).position(|window| window == needle).map(|at| at + needle.len())
 }
 
 /// Wait a little for ssh's last log lines (an error it exited with) to reach the user. A
@@ -276,6 +296,143 @@ pub fn json() -> String {
     )
 }
 
+// --require-pq (backlog-crypto K4).
+
+/// The post-quantum hybrids, in the order ssh is asked to prefer them. OpenSSH 9.0 to 9.8
+/// know sntrup761 only by its `@openssh.com` name; ML-KEM came in 9.9.
+const PQ_KEX: [&str; 5] = [
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+    "mlkem768nistp256-sha256",
+    "mlkem1024nistp384-sha384",
+];
+
+/// `--require-pq`, else `$XSYNC_REQUIRE_PQ` (1, yes or true).
+pub fn require_pq(cli: &crate::cli::Cli) -> bool {
+    cli.require_pq.unwrap_or_else(|| {
+        std::env::var("XSYNC_REQUIRE_PQ").is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "yes" | "true"))
+    })
+}
+
+/// Refusals carry `Unsupported`, which the client turns into exit code 4.
+fn refuse(text: String) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Unsupported, text)
+}
+
+/// Of `PQ_KEX`, those the local client knows (`ssh -Q kex`), in `PQ_KEX`'s order.
+fn known_pq(supported: &[u8]) -> Vec<&'static str> {
+    let known: Vec<&[u8]> = supported.split(|&byte| byte == b'\n').map(<[u8]>::trim_ascii).collect();
+    PQ_KEX.into_iter().filter(|kex| known.contains(&kex.as_bytes())).collect()
+}
+
+/// The arguments that hold ssh to a post-quantum key exchange: `-o KexAlgorithms=…`. An
+/// error when that cannot be done: the remote shell is not ssh, `-e` chooses the key
+/// exchange itself (its `-o` would win), or the local ssh knows no post-quantum exchange.
+pub fn pq_arguments(words: &[OsString]) -> std::io::Result<Vec<OsString>> {
+    if !crate::ciphers::is_ssh(words) {
+        return Err(refuse(format!("--require-pq needs ssh as the remote shell, not {}", words[0].to_string_lossy())));
+    }
+    if words.iter().skip(1).any(|word| word.as_bytes().to_ascii_lowercase().windows(13).any(|w| w == b"kexalgorithms")) {
+        return Err(refuse("--require-pq cannot be combined with KexAlgorithms in -e".to_string()));
+    }
+    let supported = Command::new(&words[0]).arg("-Q").arg("kex").stdin(Stdio::null()).stderr(Stdio::null()).output()?;
+    let list = known_pq(&supported.stdout);
+    if list.is_empty() {
+        return Err(refuse(
+            "--require-pq: the local ssh offers no post-quantum key exchange (OpenSSH 9.0 or later is needed)".to_string(),
+        ));
+    }
+    Ok(vec![OsString::from("-o"), OsString::from(format!("KexAlgorithms={}", list.join(",")))])
+}
+
+/// The `-e` for rsync when falling back with `--require-pq`: the same shell, held to the
+/// same exchanges.
+pub fn pq_rsh(rsh: &OsStr) -> std::io::Result<OsString> {
+    let words = crate::cli::split_words(rsh);
+    if words.is_empty() {
+        return Err(refuse("empty remote shell command".to_string()));
+    }
+    let mut text = rsh.to_os_string();
+    for argument in pq_arguments(&words)? {
+        text.push(" ");
+        text.push(argument);
+    }
+    Ok(text)
+}
+
+/// With `--require-pq` and ssh's log not watched (`-q`, a quiet `LogLevel`, `-E`): a fresh
+/// connection is held to the exchanges by `KexAlgorithms`, but a ControlMaster connection
+/// it reuses is not, and nothing would show which one ran.
+pub fn unwatched_pq_check(config: Option<&[u8]>) -> std::io::Result<()> {
+    let shared = config.and_then(|config| config_value(config, b"controlpath")).is_some_and(|path| path != b"none");
+    if shared {
+        return Err(refuse(
+            "--require-pq cannot confirm the key exchange: ssh's log is quiet and a ControlMaster connection could be reused (add -o ControlPath=none to -e, or raise ssh's LogLevel)".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// What ssh's log showed, waiting a moment for the key exchange lines if the log is
+/// watched and they have not been read yet.
+fn settled() -> Option<Seen> {
+    let deadline = Instant::now() + Duration::from_millis(500);
+    loop {
+        let seen = seen()?;
+        if seen.kex.is_some() || seen.shared || Instant::now() >= deadline {
+            return Some(seen);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// After HELLO with `--require-pq`: the reason to stop, if the exchange was not post-quantum.
+pub fn confirm_pq(host: &str) -> Option<String> {
+    // Not watched: `unwatched_pq_check` and KexAlgorithms already decided.
+    let seen = settled()?;
+    match &seen.kex {
+        Some(kex) if post_quantum(kex) => None,
+        Some(kex) => Some(format!("{host} negotiated a classical key exchange ({kex}); --require-pq refuses it")),
+        None if seen.shared => Some(format!(
+            "this transfer to {host} reused an existing ControlMaster connection, whose key exchange xs-rs cannot see; --require-pq refuses it (add -o ControlPath=none to -e, or close the master with ssh -O exit)"
+        )),
+        None => Some(format!("ssh did not report the key exchange with {host}; --require-pq refuses the transfer")),
+    }
+}
+
+/// Without `--require-pq`: a warning when the exchange was classical, unless ssh already
+/// gave one or the user turned ssh's off.
+pub fn classical_warning(host: &str) -> Option<String> {
+    classical_warning_for(&settled()?, WARN_WEAK.load(Relaxed), host)
+}
+
+fn classical_warning_for(seen: &Seen, warn_weak: bool, host: &str) -> Option<String> {
+    let kex = seen.kex.as_ref()?;
+    if post_quantum(kex) || seen.ssh_warned || !warn_weak {
+        return None;
+    }
+    Some(format!(
+        "warning: {host} negotiated a classical key exchange ({kex}), which a future quantum computer could break from a recording; OpenSSH 9.0 or later on {host} fixes it, and --require-pq refuses such hosts"
+    ))
+}
+
+/// A server's offer without the protocol markers that ride in it (`ext-info-s`,
+/// `kex-strict-s-v00@openssh.com`), which are not key exchanges.
+fn key_exchanges(offer: &str) -> String {
+    offer
+        .split(',')
+        .filter(|name| !name.starts_with("ext-info-") && !name.starts_with("kex-strict-"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// After ssh failed to connect with `--require-pq`: why, when its log showed it.
+pub fn refusal(host: &str) -> Option<String> {
+    let offer = key_exchanges(&seen()?.refused_offer?);
+    Some(format!("{host} does not offer a post-quantum key exchange (OpenSSH 9.0 or later is needed there; it offers {offer})"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -328,7 +485,7 @@ mod tests {
         ] {
             assert!(take(line, Level::Default, &mut seen), "{}", String::from_utf8_lossy(line));
         }
-        assert_eq!(seen, Seen::default());
+        assert_eq!((seen.kex, seen.cipher, seen.shared), (None, None, false));
     }
 
     #[test]
@@ -336,13 +493,63 @@ mod tests {
         let mut seen = Seen::default();
         take(b"debug1: mux_client_request_session: master session id: 2", Level::Default, &mut seen);
         assert_eq!(describe_seen(&seen).as_deref(), Some("ssh, over an existing ControlMaster connection"));
-        let seen =
-            Seen { kex: Some("curve25519-sha256".into()), cipher: Some("chacha20-poly1305@openssh.com".into()), shared: false };
+        let seen = Seen {
+            kex: Some("curve25519-sha256".into()),
+            cipher: Some("chacha20-poly1305@openssh.com".into()),
+            ..Seen::default()
+        };
         assert_eq!(describe_seen(&seen).as_deref(), Some("ssh curve25519-sha256 (classical), cipher chacha20-poly1305"));
         assert!(post_quantum("sntrup761x25519-sha512@openssh.com"));
         assert!(post_quantum("mlkem768nistp256-sha256"));
         assert!(!post_quantum("ecdh-sha2-nistp256"));
         assert_eq!(describe_seen(&Seen::default()), None);
+    }
+
+    #[test]
+    fn the_pq_list_keeps_what_the_local_ssh_knows() {
+        let ssh_9_6 = b"curve25519-sha256\nsntrup761x25519-sha512@openssh.com\necdh-sha2-nistp256\n";
+        assert_eq!(known_pq(ssh_9_6), ["sntrup761x25519-sha512@openssh.com"]);
+        let ssh_10_6 = b"mlkem768nistp256-sha256\ncurve25519-sha256\nsntrup761x25519-sha512\nsntrup761x25519-sha512@openssh.com\nmlkem768x25519-sha256\n";
+        assert_eq!(
+            known_pq(ssh_10_6),
+            ["mlkem768x25519-sha256", "sntrup761x25519-sha512", "sntrup761x25519-sha512@openssh.com", "mlkem768nistp256-sha256"]
+        );
+        assert!(known_pq(b"curve25519-sha256\n").is_empty());
+        assert!(PQ_KEX.iter().all(|kex| post_quantum(kex)));
+    }
+
+    #[test]
+    fn require_pq_refuses_what_it_cannot_enforce() {
+        assert!(pq_arguments(&words("rsh")).is_err());
+        assert!(pq_arguments(&words("ssh -o KexAlgorithms=curve25519-sha256")).is_err());
+        assert!(pq_arguments(&words("ssh -oKEXALGORITHMS=+diffie-hellman-group1-sha1")).is_err());
+        assert!(unwatched_pq_check(Some(b"controlpath /tmp/cm\n")).is_err());
+        assert!(unwatched_pq_check(Some(b"controlpath none\n")).is_ok());
+        assert!(unwatched_pq_check(Some(b"user me\n")).is_ok());
+    }
+
+    #[test]
+    fn a_refused_exchange_and_ssh_s_own_warning_are_noted() {
+        let mut seen = Seen::default();
+        let refused = b"Unable to negotiate with 127.0.0.1 port 2299: no matching key exchange method found. Their offer: curve25519-sha256,ecdh-sha2-nistp256";
+        assert!(take(refused, Level::Default, &mut seen), "the user still sees ssh's line");
+        assert_eq!(seen.refused_offer.as_deref(), Some("curve25519-sha256,ecdh-sha2-nistp256"));
+        take(b"** WARNING: connection is not using a post-quantum key exchange algorithm.", Level::Default, &mut seen);
+        assert!(seen.ssh_warned);
+    }
+
+    #[test]
+    fn a_classical_exchange_is_warned_about_once() {
+        let classical = Seen { kex: Some("curve25519-sha256".into()), ..Seen::default() };
+        let warning = classical_warning_for(&classical, true, "nas").unwrap();
+        assert!(warning.contains("nas negotiated a classical key exchange (curve25519-sha256)"), "{warning}");
+        assert_eq!(classical_warning_for(&classical, false, "nas"), None, "WarnWeakCrypto no");
+        let warned = Seen { ssh_warned: true, ..classical.clone() };
+        assert_eq!(classical_warning_for(&warned, true, "nas"), None, "ssh already said so");
+        let pq = Seen { kex: Some("mlkem768x25519-sha256".into()), ..Seen::default() };
+        assert_eq!(classical_warning_for(&pq, true, "nas"), None);
+        assert_eq!(classical_warning_for(&Seen::default(), true, "nas"), None);
+        assert_eq!(key_exchanges("curve25519-sha256,ext-info-s,kex-strict-s-v00@openssh.com"), "curve25519-sha256");
     }
 
     #[test]

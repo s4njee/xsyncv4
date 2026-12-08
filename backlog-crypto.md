@@ -98,6 +98,17 @@ ssh carries every remote transfer today, and the key exchange is already post-qu
   - Optionally warn without it, as OpenSSH 10.1 does, when the exchange in K3 is classical.
 - **Why.** Hosts with OpenSSH before 9.0 (old NAS firmware, old distributions) silently fall back to X25519. Recorded traffic from those sessions is exposed to harvest now, decrypt later.
 - **Size.** S.
+- **Status.** Done on branch `rs/require-pq` (2026-12-08). Details are in docs/status/2026-12-08-K4-require-pq.md.
+  - `--require-pq` (or `XSYNC_REQUIRE_PQ=1`; `--no-require-pq` overrides it) passes `-o KexAlgorithms=` with the post-quantum hybrids the local ssh knows (`ssh -Q kex`). The list includes `sntrup761x25519-sha512@openssh.com`, so servers running OpenSSH 9.0 to 9.8 qualify.
+  - A refusal from ssh becomes "HOST does not offer a post-quantum key exchange (OpenSSH 9.0 or later is needed there; it offers …)", exit 4.
+  - After HELLO, K3's record is checked. That catches a reused ControlMaster connection, which `KexAlgorithms` cannot constrain.
+  - Exit 4 before connecting when the flag cannot be enforced:
+    - the remote shell is not ssh;
+    - `-e` sets `KexAlgorithms`;
+    - ssh's log is quiet and a ControlPath is set.
+  - The rsync fallback gets the same list in its `-e`.
+  - Without the flag, a classical exchange gets a warning, unless ssh 10.1 or later already gave its own or `WarnWeakCrypto no` is set.
+  - **Per host:** xs-rs has no personal defaults yet (P1-15). Until it does, set `KexAlgorithms` for the host in `~/.ssh/config`, which ssh enforces for xs-rs and rsync alike.
 
 ### K5. The XXH3 frame check next to ssh's MAC
 

@@ -690,7 +690,15 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
     let hello = client_hello(cli, role, &hello_paths);
 
-    let mut child = spawn_peer(cli, &host, local)?;
+    let mut child = match spawn_peer(cli, &host, local) {
+        Ok(child) => child,
+        // What --require-pq cannot enforce: refused before connecting.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            eprintln!("xs-rs: {error}");
+            return Ok(4);
+        }
+        Err(error) => return Err(error),
+    };
     let control = Arc::new(IoControl::new());
     control.configure(0, cli.options.timeout, false);
     let _watchdog = Watchdog::spawn(control.clone());
@@ -712,6 +720,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             // Nothing answered: a remote shell's 127 means there was no program to run.
             if !local && status.code() == Some(remote::NOT_FOUND) {
                 return Ok(remote_missing(cli, &host, &files_content));
+            }
+            if !local && transport::require_pq(cli) {
+                transport::finish();
+                if let Some(reason) = transport::refusal(&String::from_utf8_lossy(&host)) {
+                    eprintln!("xs-rs: {reason}");
+                    return Ok(4);
+                }
             }
             return Ok(status.code().unwrap_or(12));
         };
@@ -755,6 +770,19 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     if !local && ciphers::is_ssh(&remote::shell_words(cli)) {
         ciphers::remember(&host, features & feature::AES_HARDWARE != 0);
+        let name = String::from_utf8_lossy(&host);
+        if transport::require_pq(cli) {
+            if let Some(reason) = transport::confirm_pq(&name) {
+                eprintln!("xs-rs: {reason}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(4);
+            }
+        } else if cli.verbose >= 0 {
+            if let Some(warning) = transport::classical_warning(&name) {
+                progress::eprint(&format!("xs-rs: {warning}"));
+            }
+        }
     }
     if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
         // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one
@@ -1096,6 +1124,8 @@ fn main() {
                  --install HOST    install this version at HOST:~/.local/bin/xs-rs\n\
                  --force           with --install, replace a newer or unknown version\n\
                  --no-fallback     fail, rather than run rsync, when the remote has no xs-rs\n\
+                 --require-pq      refuse an ssh connection without a post-quantum key\n\
+                                   exchange (or $XSYNC_REQUIRE_PQ=1)\n\
                  --server          speak the server side on stdin/stdout"
         );
         return;

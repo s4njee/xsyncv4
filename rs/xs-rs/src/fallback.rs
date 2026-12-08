@@ -38,12 +38,18 @@ const LONG_WITH_VALUE: &[&str] = &[
 ];
 
 /// Long options rsync does not have: dropped, with their value.
-const XS_ONLY: &[&str] = &["jobs", "atomic", "clone", "fallback", "auto-compress", "local-peer"];
+const XS_ONLY: &[&str] = &["jobs", "atomic", "clone", "fallback", "auto-compress", "local-peer", "require-pq"];
 
 /// The arguments to give rsync: `args` without xs-rs's own options, `--progress=json` as
 /// plain `--progress` (refused separately), and `-j` taken out of short-option bundles.
-pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
+/// With `rsh` (`--require-pq`), every `-e`/`--rsh` is replaced by it.
+pub fn rsync_arguments(args: &[OsString], rsh: Option<&OsStr>) -> Vec<OsString> {
     let mut kept = Vec::new();
+    if let Some(rsh) = rsh {
+        let mut option = OsString::from("--rsh=");
+        option.push(rsh);
+        kept.push(option);
+    }
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         let bytes = arg.as_bytes();
@@ -60,7 +66,7 @@ pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
             };
             let bare = name.strip_prefix("no-").unwrap_or(&name);
             let separate = !has_value && LONG_WITH_VALUE.contains(&name.as_str());
-            if XS_ONLY.contains(&bare) {
+            if XS_ONLY.contains(&bare) || (rsh.is_some() && name == "rsh") {
                 if separate {
                     iter.next();
                 }
@@ -89,7 +95,9 @@ pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
                 continue;
             }
             let attached = &bytes[index..];
-            if flag != b'j' {
+            // Dropped: -j (xs-rs only), and -e when rsh replaces it.
+            let keep = flag != b'j' && !(flag == b'e' && rsh.is_some());
+            if keep {
                 flags.push(flag);
                 flags.extend_from_slice(attached);
             }
@@ -99,7 +107,7 @@ pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
             flags = vec![b'-'];
             if attached.is_empty() {
                 if let Some(value) = iter.next() {
-                    if flag != b'j' {
+                    if keep {
                         kept.push(value.clone());
                     }
                 }
@@ -150,8 +158,20 @@ pub fn run_rsync(cli: &Cli, reason: &str, strict_code: i32, stdin: Option<&[u8]>
         return crate::remote::NOT_FOUND;
     };
     eprintln!("xs-rs: falling back to rsync: {reason}");
+    // rsync's own ssh is held to the same post-quantum exchanges.
+    let rsh = if crate::transport::require_pq(cli) {
+        match crate::transport::pq_rsh(&crate::remote::shell_string(cli)) {
+            Ok(rsh) => Some(rsh),
+            Err(error) => {
+                eprintln!("xs-rs: {reason}; {error}");
+                return 4;
+            }
+        }
+    } else {
+        None
+    };
     let mut command = Command::new(&rsync);
-    command.args(rsync_arguments(&args));
+    command.args(rsync_arguments(&args, rsh.as_deref()));
     if let Some(content) = stdin {
         match replay(content) {
             Ok(file) => {
@@ -186,7 +206,7 @@ mod tests {
 
     fn strip(args: &[&str]) -> Vec<String> {
         let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-        rsync_arguments(&args).into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+        rsync_arguments(&args, None).into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
     }
 
     #[test]
@@ -202,5 +222,20 @@ mod tests {
         assert_eq!(strip(&["--progress=json", "-P"]), ["--progress", "-P"]);
         assert_eq!(strip(&["-a", "--", "-j", "--jobs"]), ["-a", "--", "-j", "--jobs"]);
         assert_eq!(strip(&["-f", "- *.o", "-j2"]), ["-f", "- *.o"]);
+        assert_eq!(strip(&["--require-pq", "--no-require-pq", "x"]), ["x"]);
+    }
+
+    #[test]
+    fn require_pq_replaces_every_remote_shell() {
+        let pq = "ssh -o KexAlgorithms=mlkem768x25519-sha256";
+        let replace = |args: &[&str]| -> Vec<String> {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            rsync_arguments(&args, Some(OsStr::new(pq))).into_iter().map(|arg| arg.to_string_lossy().into_owned()).collect()
+        };
+        let rsh = format!("--rsh={pq}");
+        assert_eq!(replace(&["-a", "x", "h:y"]), [rsh.as_str(), "-a", "x", "h:y"]);
+        assert_eq!(replace(&["-ae", "ssh -p 22", "x", "h:y"]), [rsh.as_str(), "-a", "x", "h:y"]);
+        assert_eq!(replace(&["-azessh", "x", "h:y"]), [rsh.as_str(), "-az", "x", "h:y"]);
+        assert_eq!(replace(&["-e", "ssh", "--rsh", "ssh -4", "--rsh=ssh -6", "x"]), [rsh.as_str(), "x"]);
     }
 }
