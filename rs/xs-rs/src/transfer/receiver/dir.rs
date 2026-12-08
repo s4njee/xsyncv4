@@ -200,6 +200,7 @@ fn skip_listing(r: &Receiving, id: u32, rel: Vec<u8>, dest: PathBuf, entries: Ve
             need: HashSet::new(),
             existing: vec![None; count],
             dir_created: vec![false; count],
+            dir_deferred: vec![false; count],
             skipped: vec![true; count],
             prefixes: HashMap::new(),
             delta_candidates: HashSet::new(),
@@ -258,6 +259,8 @@ pub(super) struct RecvDir {
     pub(super) need: HashSet<u32>,
     pub(super) existing: Vec<Option<Stat>>,
     pub(super) dir_created: Vec<bool>,
+    /// New subdirectories whose `mkdir` waits for their own listing (see `generate`).
+    pub(super) dir_deferred: Vec<bool>,
     /// Directories not made (--existing, --ignore-existing): their listings are ignored.
     pub(super) skipped: Vec<bool>,
     pub(super) prefixes: HashMap<u32, ResumePrefix>,
@@ -439,7 +442,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             (dest_arg.to_path_buf(), None, flags & protocol::DF_ATTRS != 0, exists.as_ref().map(Stat::from), created)
         }
     } else {
-        let (path, created, before, mode, skipped) = {
+        let (path, created, before, mode, skipped, deferred) = {
             let table = r.table.lock().unwrap();
             let parent = table
                 .dirs
@@ -467,13 +470,24 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 parent.existing.get(pidx as usize).cloned().flatten().filter(|m| m.is_dir())
             };
             let skipped = parent.skipped.get(pidx as usize).copied().unwrap_or(false);
-            (path, created, before, entry.attrs.mode, skipped)
+            let deferred = parent.dir_deferred.get(pidx as usize).copied().unwrap_or(false);
+            (path, created, before, entry.attrs.mode, skipped, deferred)
         };
         if skipped {
             return skip_listing(r, id, rel, path, entries);
         }
         let mut created = created;
-        if let Some(metadata) = &before {
+        let mut before = before;
+        if deferred {
+            // The parent left this directory to be made now, just before its own files are
+            // asked for. Something else may have made it meanwhile.
+            if make_dir(&path, mode)? {
+                r.created_dirs.fetch_add(1, Ordering::Relaxed);
+            } else {
+                created = false;
+                before = fs::symlink_metadata(&path).ok().map(|m| Stat::from(&m)).filter(|m| m.is_dir());
+            }
+        } else if let Some(metadata) = &before {
             if !opts.dry_run {
                 working_changed = set_dir_working_mode_with(&path, metadata);
             }
@@ -507,6 +521,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     let mut need = Vec::new();
     let mut existing_entries = Vec::with_capacity(entries.len());
     let mut dir_created = vec![false; entries.len()];
+    let mut dir_deferred = vec![false; entries.len()];
     let mut skipped = vec![false; entries.len()];
     // Inodes whose attributes this pass changed: another name for one is looked at afresh,
     // so a hard link fixed through its first name is not reported again under the next.
@@ -562,6 +577,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     existing_entries.push(before);
                     continue;
                 }
+                // No DIR frame follows for a mount point under -x, or any directory without -r:
+                // its attributes are finished here.
+                let leaf = entry.rdev == 1 || (!opts.recursive && !entry.selected);
                 let made = if !keep {
                     dir_modified = true;
                     if let Some(m) = existing {
@@ -569,6 +587,14 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     }
                     if opts.dry_run {
                         r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else if !leaf {
+                        // Its own DIR frame always follows (an unreadable source directory is
+                        // sent empty), so it is made then, next to its files. Made here, a whole
+                        // listing's subdirectories would be written out empty long before their
+                        // files arrive, and each directory block written twice: on a card,
+                        // about 40% more writes for a tree of small directories.
+                        dir_deferred[index] = true;
                         true
                     } else {
                         let made = make_dir(&target, entry.attrs.mode)?;
@@ -584,9 +610,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     false
                 };
                 dir_created[index] = made;
-                // No DIR frame follows for a mount point under -x, or any directory without
-                // -r: its attributes are finished here.
-                if (entry.rdev == 1 || (!opts.recursive && !entry.selected)) && !opts.dry_run {
+                if leaf && !opts.dry_run {
                     r.finals.lock().unwrap().push(leaf_final(opts, &target, &entry.attrs, existing.filter(|_| keep)));
                 }
             }
@@ -911,6 +935,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             need: need_set,
             existing: existing_entries,
             dir_created,
+            dir_deferred,
             skipped,
             prefixes,
             delta_candidates,
