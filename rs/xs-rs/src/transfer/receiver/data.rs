@@ -485,7 +485,7 @@ pub(super) fn process_data(
             }
             _ => return bad("protocol error: unknown DATA record"),
         }
-        release_finished(dirs, id);
+        release_finished(dirs, id, &r.held);
     }
     Ok(added_bytes)
 }
@@ -583,7 +583,7 @@ pub(super) fn finish_ready(
             dir.received(key.1);
             dir.bases.remove(&key.1);
         }
-        release_finished(dirs, key.0);
+        release_finished(dirs, key.0, &r.held);
         r.partial_failure.store(true, Ordering::Relaxed);
         if opts.partial && prefix_ok && status == 2 {
             let keep = contiguous(&infile.ranges, total);
@@ -607,7 +607,7 @@ pub(super) fn finish_ready(
         dir.received(key.1);
         dir.bases.remove(&key.1);
     }
-    release_finished(dirs, key.0);
+    release_finished(dirs, key.0, &r.held);
     let code = transferred_code(opts, before.as_ref(), &entry);
     let event = taken_event(&code, &event_path, &entry.output_source, T_REG, total, total);
     r.emit_or_defer(link_key.as_ref(), &event_path, event)?;

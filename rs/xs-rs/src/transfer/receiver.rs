@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -97,9 +97,17 @@ const QUEUE_MAX: usize = 16 << 20;
 /// (`q1_soft_limit`, `remote.cpp:2707`).
 const WRITES_FIRST: usize = 4 << 20;
 /// The reader stops taking frames while listings holding more entries than this wait to be
-/// compared (about 11 MB of parsed entries). The sender walks far faster than a receiver
-/// compares, so without a bound a whole tree's listings sit parsed in memory at once;
-/// TCP carries the wait back to the sender. One listing is always taken whatever its size.
+/// compared (about 11 MB of parsed entries), unless some directory is waiting for files.
+/// The sender walks far faster than a receiver compares, so without a bound a whole tree's
+/// listings sit parsed in memory at once; TCP carries the wait back to the sender. One
+/// listing is always taken whatever its size.
+///
+/// The exception matters. While files are owed, the DATA that brings them comes through
+/// the same reader, and holding it back keeps every directory that waits for it, each far
+/// larger than its parsed listing: on the Pi stand-in a 400k-file copy peaked at 185-221
+/// MiB with the reader held, against 153-168 without. With nothing owed (a no-op, an
+/// update of a few files) the backlog is all comparing, and the bound took a no-op of the
+/// same tree from 92-107 MiB to 13-14.
 const LISTED_MAX: usize = 32 << 10;
 
 // One per turn of a worker's loop, moved once: its size does not matter.
@@ -141,6 +149,8 @@ struct Receiving<'a> {
     created_files: AtomicU64,
     created_dirs: AtomicU64,
     created_links: AtomicU64,
+    /// Directories kept in `DirTable::dirs` because files they need are still to come.
+    held: AtomicUsize,
     /// Entries removed, by --delete or to make way for another type (DONE's deleted count).
     deleted: AtomicU64,
     /// --delete's extras, removed once every file is in place.
@@ -383,6 +393,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         hardlinks: Mutex::new(HardLinks::new(opts.hard_links && features & feature::HLINK != 0)),
         created_files: AtomicU64::new(0),
         created_dirs: AtomicU64::new(0),
+        held: AtomicUsize::new(0),
         created_links: AtomicU64::new(0),
         deleted: AtomicU64::new(0),
         deletions: Mutex::new(Vec::new()),
@@ -483,7 +494,8 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     r.dir_arrived(dir);
                     // Every listing counted can be compared without reading on: a DIR never
                     // comes before its parent's, and a worker's NEED never waits to be sent.
-                    r.wait_lanes(|lanes| lanes.listed <= LISTED_MAX);
+                    // `held` only rises in a worker's job, which notifies `settled` after.
+                    r.wait_lanes(|lanes| lanes.listed <= LISTED_MAX || r.held.load(Ordering::Relaxed) > 0);
                 })
             }
             frame_type::DATA => {

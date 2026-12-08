@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use xs_wire::resume::ResumePrefix;
@@ -318,10 +318,11 @@ impl RecvDir {
 
 /// Drop a directory's state once every file it needed has arrived or failed: nothing
 /// looks it up after that, and a large tree would otherwise hold every listing to the end.
-pub(super) fn release_finished(dirs: &mut [Option<Box<RecvDir>>], id: u32) {
+pub(super) fn release_finished(dirs: &mut [Option<Box<RecvDir>>], id: u32, held: &AtomicUsize) {
     if let Some(slot) = dirs.get_mut(id as usize) {
         if slot.as_ref().is_some_and(|dir| dir.need.is_empty()) {
             *slot = None;
+            held.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -964,6 +965,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             if table.dirs.len() <= id as usize {
                 table.dirs.resize_with(id as usize + 1, || None);
             }
+            r.held.fetch_add(1, Ordering::Relaxed);
             table.dirs[id as usize] = Some(Box::new(RecvDir {
                 out,
                 rel,
