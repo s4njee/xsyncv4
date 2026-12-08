@@ -125,6 +125,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Sparse files | `-S` | Available | Holes are skipped on write and punched out of delta and resume prefixes |
 | Preallocation | `--preallocate` | Available | xs-rs-only on the wire; a C++ receiver refuses it |
 | Flush each file | `--fsync` | Available | xs-rs-only on the wire |
+| Removable disks written through | automatic | Available | On Linux, a destination on a USB disk, a removable disk or an SD card has its data written out as it arrives, so progress follows the device; a write error the disk reports later (a stick that resets) fails the run with exit code 11 |
 | Omit directory or link times | `-O`, `-J` | Planned (P1-10) | |
 | User and group maps | `--usermap`, `--groupmap` | Planned (P2-1) | |
 | Super and fake-super | `--super`, `--fake-super` | Planned (P2-1) | |
@@ -210,7 +211,7 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 
 | Feature | Use | Status | Notes |
 |---|---|---|---|
-| Progress bars | on when stderr is a terminal; `--progress`, `--no-progress` | Available | Per file and for the whole transfer, in Evangelion NERV colours; `NO_COLOR` turns colour off |
+| Progress bars | on when stderr is a terminal; `--progress`, `--no-progress` | Available | Per file and for the whole transfer, in Evangelion NERV colours; `NO_COLOR` turns colour off. Bytes count when written; with `--fsync` or a removable destination, when on the device |
 | Whole-transfer progress | `--info=progress2` | Available | |
 | Machine-readable progress | `--progress=json` | Available | |
 | Itemized changes | `-i`, `--out-format=FORMAT` | Available | rsync's `%i` and its escapes |
