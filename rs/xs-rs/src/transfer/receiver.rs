@@ -203,7 +203,7 @@ impl Receiving<'_> {
         if dir.parent_plus1 != 0 {
             let parent = dir.parent_plus1 - 1;
             let mut table = self.table.lock().unwrap();
-            if table.dirs.get(parent as usize).is_none_or(Option::is_none) {
+            if !table.generated(parent) {
                 table.waiting.entry(parent).or_default().push(dir);
                 return;
             }
