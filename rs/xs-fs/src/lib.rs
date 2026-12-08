@@ -10,6 +10,7 @@ pub mod proto;
 pub mod server;
 #[cfg(unix)]
 mod sys;
+pub mod target;
 
 pub use client::{Client, Error, Handle};
 pub use proto::{Attrs, Entry, Kind, ServerHello, Space, Status, Time};

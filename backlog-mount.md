@@ -86,6 +86,11 @@ transport plan (ssh first, direct TCP later) in `docs/mount.md`.
 
 **Done when:** the decision record is in `docs/` and this backlog links it.
 
+**Progress (2026-12-07). Done.** [docs/mount.md](docs/mount.md). One addition:
+`xs-mount` uses its own WinFsp declarations and loads the DLL at run time,
+instead of the GPL-3.0 `winfsp` crate, so xsyncv4 stays MIT and the Windows
+code builds without the WinFsp SDK.
+
 ### DEC-2 — Crate layout · P0 · S
 
 **Why:** the Windows client must build without xs-rs's Unix code.
@@ -98,8 +103,7 @@ module is `cfg(unix)`. `xs-mount` depends on `xs-fs` and the WinFsp bindings.
 **Progress (2026-12-07).** `rs/xs-fs` depends only on `xs-wire` and std; the
 server and its `statvfs` call are `cfg(unix)`. `cargo check -p xs-fs --lib
 --bins --target x86_64-pc-windows-msvc` and clippy for that target pass.
-Remaining: the decision record (DEC-1) and a CI job for the Windows check
-(WIN-1).
+**Done** with WIN-1's workflow.
 
 ---
 
@@ -308,6 +312,12 @@ job checks it on a Windows runner.
 **Done when:** CI builds `xs-fs.exe` and runs `xs-fs ping` against a server
 over ssh to a Linux service container (or a loopback ssh on the runner).
 
+**Progress (2026-12-07).** `.github/workflows/xs-mount-windows.yml` builds
+`xs-fs.exe` and `xs-mount.exe` with MSVC on `windows-2025`, runs the unit
+tests and clippy, installs WinFsp and checks its DLL is where `xs-mount` looks,
+and uploads both executables as an artifact. Not yet run: it starts once the
+branch is pushed. Remaining: `xs-fs ping` against a real server (with TST-2).
+
 ### WIN-2 — Read-only WinFsp filesystem · P0 · L
 
 **Scope:** the `xs-mount` crate on the `winfsp` bindings: volume info, security
@@ -317,6 +327,18 @@ the WALK snapshot (CCH-1); reads go to `Client::read`.
 
 **Done when:** `xs-mount R: host:/path` shows the tree in Explorer, `copy` and
 `fc /b` match the server's bytes, and an emulator boots a game from the drive.
+
+**Progress (2026-12-07).** Written, not yet run on Windows. `rs/xs-mount`:
+`volume.rs` answers every call (lookup, open, read, directory listings with
+markers, volume information) and is tested on Linux against a real server;
+`winfsp.rs` declares WinFsp's structures (checked against the header's size
+assertions), loads the DLL at run time, and implements get volume info, get
+security by name, open, close, cleanup, read, flush, get file info, get
+security and read directory, and refuses the rest with
+`STATUS_MEDIA_WRITE_PROTECTED`. Server handles are opened at the first read,
+so attribute-only opens cost no round trip. The command is
+`xs-mount HOST:ROOT [DRIVE]` (argument order differs from the scope above).
+Remaining: run it on the Windows PC; the done-when checks.
 
 ### WIN-3 — Names Windows cannot represent · P0 · M
 
@@ -331,6 +353,12 @@ expect.
 
 **Done when:** a test tree of every awkward name lists in Explorer and opens.
 
+**Progress (2026-12-07).** `names.rs` and `tree.rs`, with unit tests for each
+rule; case-colliding names become `name~2.ext` (first in byte order keeps the
+name). Reserved device names (`CON`, `NUL`...) are not mapped yet.
+`xs-mount --list` on the ROM library: one name changes,
+`wii/Ivy the Kiwi? [RIVEXJ].rvz`. Remaining: the Explorer check.
+
 ### WIN-4 — Attributes, times and IDs · P0 · S
 
 **Scope:** sizes, allocation size, the four Windows times from the server's
@@ -341,11 +369,22 @@ read and execute to everyone.
 **Done when:** Explorer's Properties and `dir /T:C /T:W` show the server's
 values.
 
+**Progress (2026-12-07).** `info.rs`: FILETIMEs from the server's times
+(creation from the birth time, else the modification time), read-only on
+files only, sizes rounded up to 4 KiB clusters, file IDs from inode and
+device, hidden dot-files as an option, and a descriptor giving everyone read
+and execute (`O:BAG:BAD:P(A;;FRFX;;;WD)`). Remaining: the Windows check.
+
 ### WIN-5 — Drive letter, folder or UNC path · P1 · M
 
 **Scope:** mount on a drive letter, an empty NTFS folder, or through the WinFsp
 launcher as `\\xs\host\path`, which also makes it work with Explorer's *Map
 network drive* and `net use`.
+
+**Progress (2026-12-07).** Mounts as a network drive with the UNC prefix
+`\\xs\LABEL` by default (`--disk` for a local disk), at a given drive letter
+or folder, or the next free letter. The launcher and *Map network drive* are
+still to do.
 
 **Done when:** each form works and survives log-off and log-on.
 
@@ -371,6 +410,11 @@ once.
 **Done when:** tests check the mapping, and pulling the network cable never
 leaves an Explorer window hung.
 
+**Progress (2026-12-07).** `status.rs` maps every protocol status; a closed
+connection is `STATUS_NETWORK_UNREACHABLE` at once, tested with a server that
+dies after the walk. A connection that stalls without closing still blocks
+until NET-2 adds timeouts.
+
 ---
 
 ## E3 — Performance and caching
@@ -384,6 +428,9 @@ after its entry expired; a READDIR replaces one directory's entries.
 **Done when:** browsing the whole library in Explorer sends no requests after
 the initial walk, and a file added on the server appears within the refresh
 interval.
+
+**Progress (2026-12-07).** The tree is built from one walk at mount and
+answers everything after it (6 to 11 s for the library). Remaining: refresh.
 
 ### CCH-2 — Read-ahead and request pipelining · P0 · M
 

@@ -1,6 +1,8 @@
 //! The `xs-fs` tool end to end: its own `serve` as the server, run directly and through
 //! `tests/fakessh.sh`, as ssh would run it on a remote host.
 
+#![cfg(unix)]
+
 use std::fs;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};

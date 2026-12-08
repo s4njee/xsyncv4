@@ -1,6 +1,8 @@
 //! The server and client together, in one process over pipes: every operation, the path
 //! rules, errors, concurrency, and what happens when the connection ends.
 
+#![cfg(unix)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Read, Write};

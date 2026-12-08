@@ -4,7 +4,6 @@
 
 use std::ffi::OsString;
 use std::io::{self, Write};
-use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -90,55 +89,9 @@ fn text(arg: &OsString) -> String {
     arg.to_string_lossy().into_owned()
 }
 
-/// `HOST:ROOT` splits at the first colon, unless a slash comes before it (a local path
-/// with a colon in it) or, on Windows, the host would be one letter (a drive).
-fn split_target(target: &str) -> (Option<&str>, &str) {
-    match target.split_once(':') {
-        Some((host, root)) if !host.is_empty() && !host.contains('/') && !(cfg!(windows) && host.len() == 1) => {
-            (Some(host), root)
-        }
-        _ => (None, target),
-    }
-}
-
-/// Quote for a POSIX shell: the remote command passes through the login shell.
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', r"'\''"))
-}
-
-fn server_command(rsh: Option<String>, server_cmd: &str, target: &str) -> Result<Command, Failure> {
-    let words: Vec<&str> = server_cmd.split_whitespace().collect();
-    if words.is_empty() {
-        return usage("--server-cmd is empty");
-    }
-    let (host, root) = split_target(target);
-    let root = if root.is_empty() { "." } else { root };
-    match host {
-        Some(host) => {
-            let rsh = rsh
-                .or_else(|| std::env::var("XSYNC_RSH").ok())
-                .or_else(|| std::env::var("RSYNC_RSH").ok())
-                .unwrap_or_else(|| "ssh".into());
-            let rsh: Vec<&str> = rsh.split_whitespace().collect();
-            if rsh.is_empty() {
-                return usage("the remote shell command is empty");
-            }
-            let mut command = Command::new(rsh[0]);
-            let remote = words.iter().map(|word| shell_quote(word)).chain([shell_quote(root)]).collect::<Vec<_>>().join(" ");
-            command.args(&rsh[1..]).arg(host).arg(remote);
-            Ok(command)
-        }
-        None => {
-            let mut command = Command::new(words[0]);
-            command.args(&words[1..]).arg(root);
-            Ok(command)
-        }
-    }
-}
-
 fn run(args: Vec<OsString>) -> Result<i32, Failure> {
     let mut rsh = None;
-    let mut server_cmd = "xs-rs --serve-fs".to_string();
+    let mut server_cmd = xs_fs::target::DEFAULT_SERVER.to_string();
     let mut rest = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -169,7 +122,8 @@ fn run(args: Vec<OsString>) -> Result<i32, Failure> {
     if !["ping", "df", "stat", "ls", "tree", "cat", "bench"].contains(&command_name.as_str()) {
         return usage(format!("unknown command {command_name}"));
     }
-    let client = Client::spawn(server_command(rsh, &server_cmd, &text(target))?)?;
+    let command = xs_fs::target::server_command(rsh.as_deref(), &server_cmd, &text(target)).map_err(Failure::Usage)?;
+    let client = Client::spawn(command)?;
     let operand = |n: usize| operands.get(n).map(path_bytes);
     let number = |n: usize, default: u64| -> Result<u64, Failure> {
         match operands.get(n) {
@@ -449,24 +403,6 @@ fn serve(_args: &[OsString]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn targets_split_at_the_host() {
-        assert_eq!(split_target("raid:/mnt/raid6/roms"), (Some("raid"), "/mnt/raid6/roms"));
-        assert_eq!(split_target("user@raid:roms"), (Some("user@raid"), "roms"));
-        assert_eq!(split_target("/srv/a:b"), (None, "/srv/a:b"));
-        assert_eq!(split_target("roms"), (None, "roms"));
-        assert_eq!(split_target(":x"), (None, ":x"));
-    }
-
-    #[test]
-    fn remote_words_are_quoted_for_the_shell() {
-        assert_eq!(shell_quote("it's here"), r"'it'\''s here'");
-        let command = server_command(Some("ssh -p 2222".into()), "xs-rs --serve-fs", "raid:/a b").ok().unwrap();
-        let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
-        assert_eq!(command.get_program(), "ssh");
-        assert_eq!(args, ["-p", "2222", "raid", "'xs-rs' '--serve-fs' '/a b'"]);
-    }
 
     #[test]
     fn sizes_and_dates_read_and_print() {

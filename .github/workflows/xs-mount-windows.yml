@@ -1,0 +1,59 @@
+name: xs-mount-windows
+
+# The Windows half of the xs mount (backlog-mount.md, WIN-1): builds xs-mount.exe and xs-fs.exe with MSVC,
+# runs their unit tests and clippy, checks that WinFsp installs and loads beside them, and keeps the two
+# executables as an artifact for a Windows PC to download. xs-rs and the server are Unix only and are tested
+# by the Linux workflows; the end-to-end mount test against a server is TST-2.
+
+on:
+  push:
+    branches: ['mount/**']
+    paths: ['rs/xs-wire/**', 'rs/xs-fs/**', 'rs/xs-mount/**', 'rs/Cargo.*', '.github/workflows/xs-mount-windows.yml']
+  pull_request:
+    paths: ['rs/xs-wire/**', 'rs/xs-fs/**', 'rs/xs-mount/**', 'rs/Cargo.*', '.github/workflows/xs-mount-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xs-mount-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: Build
+        run: cargo build --release --locked --manifest-path rs/Cargo.toml -p xs-fs -p xs-mount
+      - name: Unit tests and clippy
+        run: |
+          cargo test --locked --manifest-path rs/Cargo.toml -p xs-fs -p xs-mount
+          cargo clippy --locked --manifest-path rs/Cargo.toml -p xs-fs -p xs-mount --all-targets -- -D warnings
+      - name: Install WinFsp
+        run: choco install winfsp --yes --no-progress
+      - name: Smoke test
+        run: |
+          rs/target/release/xs-mount.exe --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          rs/target/release/xs-fs.exe --help
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $dll = Join-Path (Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\WinFsp').InstallDir 'bin\winfsp-x64.dll'
+          if (-not (Test-Path $dll)) { Write-Error "WinFsp is not where xs-mount looks for it: $dll"; exit 1 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xs-mount-windows-x64
+          path: |
+            rs/target/release/xs-mount.exe
+            rs/target/release/xs-fs.exe

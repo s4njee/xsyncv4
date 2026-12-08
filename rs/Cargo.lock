@@ -10,6 +10,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "xs-mount"
+version = "0.1.0"
+dependencies = [
+ "xs-fs",
+ "xs-wire",
+]
+
+[[package]]
 name = "xs-rs"
 version = "0.1.0"
 dependencies = [
