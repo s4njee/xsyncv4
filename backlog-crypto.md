@@ -525,6 +525,14 @@ Check these about twice a year, and adjust the docs:
   - Remove it once `aes` (or K38's ChaCha20) is within noise of it.
 - **Why.** docs/crypto.md §8: never clear text by default. An environment variable left set in a shell profile turns every later transfer into plain text without anyone noticing.
 - **Size.** S.
+- **Status (2026-12-08): done, except removal.**
+  - **Built:** `XS_HELPER_TCP=plain-insecure` replaces `plain`. `plain` is refused with a message naming the new value and recommending `aes`, and so is an unknown value (both used to fall back to QUIC silently).
+    - The client prints a warning on every run, and refuses unless `XS_HELPER_TCP_ADDR` is a numeric private address: RFC 1918, loopback, link-local, IPv6 unique-local or link-local, and IPv4-mapped forms. CGNAT space (100.64/10) does not count as private.
+    - The listener checks each data connection's peer address too, refuses a public one whatever the client asked, and logs a warning naming the client.
+  - **Tested:** two unit tests in xs-helper, for the names and for which addresses count as private. The bench scripts map their `tcp-plain` arm to the new name. Not run between two hosts, since only the decision changed and not the data path.
+  - **Not done:** removing it. On the Mac and mars `aes` matched `plain` already; on a Pi 4, AES-GCM is 4.6× slower than ChaCha20, so it waits on K38.
+  - **Also:** fixed two clippy errors in `report_stats` (a deprecated noq field, a manual `checked_div`), so `cargo clippy -p xs-helper -- -D warnings` is clean again.
+  - **Docs:** docs/transports.md (Security, Going faster), docs/crypto.md §2, §3, §6, docs/features.md.
 
 ## 9. Benchmarking post-quantum against classical cryptography
 

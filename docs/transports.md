@@ -357,8 +357,16 @@ xs-helper: path direct Ip(192.168.1.20:47123) rtt 1.67ms
   the only arguments it accepts. It ignores the program the client asks for.
 - **Everything is encrypted with TLS 1.3,** relayed or direct. The relay sees only encrypted
   packets.
-- **`XS_HELPER_TCP=plain` is the exception:** file data goes unencrypted over TCP. Use it only
-  on a network you trust. `aes` encrypts it (see below).
+- **`XS_HELPER_TCP=plain-insecure` is the exception:** file data goes unencrypted over TCP.
+  The name says so on purpose, and it is guarded:
+  - both ends print a warning on every transfer that uses it;
+  - the client refuses unless `XS_HELPER_TCP_ADDR` is a private address (10.x, 172.16–31.x,
+    192.168.x, loopback, link-local, IPv6 `fd00::/8`), and the listener refuses data
+    connections that come from anywhere else;
+  - the old name, `XS_HELPER_TCP=plain`, is refused with a message naming the new one, so a
+    setting left in a shell profile gets noticed.
+
+  `aes` encrypts the data and was as fast in every measurement so far (see below).
 - **`--direct` over ssh** has its own notes: [How safe it is](#how-safe-it-is).
 
 ### Post-quantum key exchange
@@ -449,7 +457,7 @@ On the helper, two more knobs decide what carries those streams:
 | Variable (client) | Effect |
 |---|---|
 | `XS_HELPER_CONNECTIONS=K` | Spread the data streams over K more QUIC connections (up to 16), each with its own UDP socket and congestion control |
-| `XS_HELPER_TCP=plain` or `aes`, with `XS_HELPER_TCP_ADDR=IP:PORT` | Carry each data stream on a TCP connection of its own to the listener's `--tcp-port`. `aes` seals each direction with AES-256-GCM, keyed per transfer over the iroh connection. Listings and requests stay on iroh |
+| `XS_HELPER_TCP=aes` (or `plain-insecure`), with `XS_HELPER_TCP_ADDR=IP:PORT` | Carry each data stream on a TCP connection of its own to the listener's `--tcp-port`. `aes` seals each direction with AES-256-GCM, keyed per transfer over the iroh connection. `plain-insecure` does not encrypt, and works only between private addresses. Listings and requests stay on iroh |
 | `XS_APPLE_FAST=1` | macOS only: use the batched UDP send and receive calls (`sendmsg_x`) |
 
 **xs-blast** (`rs/xs-blast`) is a separate prototype: a rate-based UDP transport, in the
@@ -469,7 +477,7 @@ cable, copying 8 files of 256 MiB with xs-rs. No Linux-to-Linux numbers are reco
 |---|---|---|
 | ssh | 365–374 MB/s | 396–693 MB/s |
 | iroh, QUIC, 1–5 connections | 32–97 MB/s | 52–91 MB/s |
-| iroh control, 8 TCP data streams (`XS_HELPER_TCP`, plain or `aes`) | 380–383 MB/s | 710–718 MB/s |
+| iroh control, 8 TCP data streams (`XS_HELPER_TCP`, `plain-insecure` or `aes`) | 380–383 MB/s | 710–718 MB/s |
 
 - **QUIC is CPU-bound:** about 33 µs of CPU per packet in iroh's UDP path on macOS, with no
   loss and no congestion limit. More connections or Apple's batched UDP calls did not change

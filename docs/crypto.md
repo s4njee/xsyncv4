@@ -42,7 +42,7 @@ Branch `features/f1-zfs-journal` adds the following. It is described as of dc7a9
 |---|---|---|---|---|
 | iroh/QUIC (F8) | Key exchange, encryption | TLS 1.3 from rustls 0.23.46 with the `aws-lc-rs` provider: X25519MLKEM768 first (**hybrid post-quantum**), X25519 with an older peer, then AES-GCM or ChaCha20-Poly1305. `listen --require-pq` or `XS_HELPER_REQUIRE_PQ=1` closes a classical connection. | `rs/xs-helper`, iroh 1.4.1 | Eavesdropping, tampering, the relay reading traffic |
 | iroh/QUIC | Machine identity | Ed25519 key (`~/.config/xs-helper/secret.key`). The 64-hex ID is the public key. `listen --allow ID` is the allowlist. | `rs/xs-helper` | Anyone not on the allowlist connecting |
-| `XS_HELPER_TCP=aes` | Data streams on TCP beside iroh | AES-256-GCM, keyed per transfer over the iroh connection | `rs/xs-helper` | As iroh, for the data. `XS_HELPER_TCP=plain` has **no encryption** |
+| `XS_HELPER_TCP=aes` | Data streams on TCP beside iroh | AES-256-GCM, keyed per transfer over the iroh connection | `rs/xs-helper` | As iroh, for the data. `XS_HELPER_TCP=plain-insecure` has **no encryption**; it warns on every run and works only between private addresses (K39) |
 | `xs-blast` | UDP bulk prototype, rate-based with RaptorQ repair | AES-256-GCM via aws-lc-rs over 64 KiB units, with a pre-shared `XS_BLAST_KEY`; nonce = sequence number, AAD = session id | `rs/xs-blast` | Tampering and reading, given a secret key |
 | `--direct` (F9) | Data on TCP beside ssh: one connection per sending worker (`-j`, 8 by default, at most 16) | AES-256-GCM via ring. The server makes a fresh 256-bit key per transfer (ring `SystemRandom`) and sends it inside ssh (DIRECT_OFFER, frame 67). Each connection sends its index in clear, then a sealed hello, and gets a sealed ack. The nonce is direction, stream index, two zero bytes and a 64-bit counter starting at 1. Records are at most 256 KiB, and a sealed end record stops truncation. Feature bit `DIRECT_TCP` (1<<49), offered only when `SSH_CONNECTION` gives the server an address. Any failure keeps the data on ssh. | `rs/xs-rs/src/direct.rs` | Eavesdropping, injection, truncation, a stranger on the port |
 
@@ -112,9 +112,9 @@ What that means at line rate:
     |---|---|---|
     | ssh | 365–374 MB/s | 396–693 MB/s |
     | iroh QUIC | 32–97 MB/s | 52–91 MB/s |
-    | iroh control, data on TCP (`XS_HELPER_TCP=aes` or `plain`) | 380–383 MB/s | 710–718 MB/s |
+    | iroh control, data on TCP (`XS_HELPER_TCP=aes` or `plain-insecure`) | 380–383 MB/s | 710–718 MB/s |
 
-    QUIC is CPU-bound there, at about 33 µs per packet in iroh's UDP path on macOS. `aes` and `plain` ran at the same speed, because each stream seals on its own core: on hosts with AES hardware, the per-stream AEAD is not what limits these transports.
+    QUIC is CPU-bound there, at about 33 µs per packet in iroh's UDP path on macOS. `aes` and `plain-insecure` ran at the same speed, because each stream seals on its own core: on hosts with AES hardware, the per-stream AEAD is not what limits these transports.
 - **QUIC on a Pi 4.** The lab3 writeup measured one iroh/QUIC connection from a Pi 4 at 24–28 MB/s, against 72–89 MB/s for ssh with ChaCha20. Without AES hardware, the per-packet cipher and the UDP path are the limit. A QUIC or TLS transport there must choose ChaCha20.
 
 The one-time cost of the post-quantum key exchange does not matter at these scales:
@@ -183,7 +183,7 @@ The release build pins the zstd and xxHash archives by SHA-256 (rs/backlog.md, R
 | A tampered release | HTTPS plus same-origin sums | backlog-crypto K20–K23 |
 | A quantum adversary recording traffic now | Hybrid ML-KEM on every measured ssh pair. OpenSSH before 9.0 would fall back to X25519. | Covered for ssh on these hosts. Each run reports its exchange (K3), and `--require-pq` refuses a classical one (K4). |
 | The same, over iroh (branch) | Hybrid X25519MLKEM768 with another current helper; `--require-pq` refuses X25519 | Done (K12, K4) |
-| File data in clear (branch) | `XS_HELPER_TCP=plain` sends data unencrypted by design, for trusted networks | backlog-crypto K39 |
+| File data in clear (branch) | `XS_HELPER_TCP=plain-insecure` sends data unencrypted by design. It is named for it, warns on every run, and is refused unless both ends are on private addresses | K39, done. Removing it waits on K38 (ChaCha20 for hosts without AES) |
 | A quantum adversary forging host keys later | Ed25519 host and user keys | backlog-crypto K31 |
 | The cipher costing the Pi CPU it needs elsewhere | ChaCha20 on all pairs | backlog-crypto K1, K2; backlog-optimize C8 |
 

@@ -107,6 +107,34 @@ fn secret_key() -> Result<SecretKey> {
     Ok(key)
 }
 
+/// XS_HELPER_TCP: how the data streams travel. `aes` seals them; `plain-insecure` sends them in
+/// clear, so it is named for what it does (backlog-crypto K39); the old name `plain` is refused, so a
+/// setting left in a shell profile is noticed rather than kept or silently changed.
+fn tcp_mode(value: Option<&str>) -> Result<u8> {
+    match value.unwrap_or("") {
+        "" | "quic" => Ok(VIA_QUIC),
+        "aes" => Ok(VIA_TCP_AES),
+        "plain-insecure" => Ok(VIA_TCP),
+        "plain" => bail!(
+            "XS_HELPER_TCP=plain is now XS_HELPER_TCP=plain-insecure, because it sends file data unencrypted; \
+             use XS_HELPER_TCP=aes, which is as fast where the CPU has AES instructions"
+        ),
+        other => bail!("XS_HELPER_TCP={other:?}: use aes (or plain-insecure on a private network)"),
+    }
+}
+
+/// An address that cannot be on the public internet: loopback, link-local, RFC 1918 and IPv6 unique
+/// local addresses (and those inside IPv4-mapped IPv6).
+fn private_address(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => private_address(v4.into()),
+            None => v6.is_loopback() || (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfe80,
+        },
+    }
+}
+
 /// Whether a connection must agree on a post-quantum key exchange: `listen --require-pq`, or
 /// XS_HELPER_REQUIRE_PQ=1 for `connect` (which xs-rs sets for its --require-pq).
 static REQUIRE_PQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -474,6 +502,16 @@ async fn serve(
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         };
         let key = (via == VIA_TCP_AES).then(|| std::sync::Arc::new(aead_key(&key)));
+        if via == VIA_TCP {
+            // Unencrypted data streams only within a private network, whatever the client asked.
+            for socket in sockets.iter().flatten() {
+                let peer = socket.peer_addr()?.ip();
+                if !private_address(peer) {
+                    bail!("refused unencrypted TCP data connections from {peer}, which is not a private network address");
+                }
+            }
+            eprintln!("xs-helper: warning: a transfer with {} sends its file data unencrypted (XS_HELPER_TCP=plain-insecure)", conn.remote_id().fmt_short());
+        }
         for (index, ((socket, out), input)) in sockets.into_iter().zip(out_ours.drain(..)).zip(in_ours.drain(..)).enumerate() {
             tcp_streams(socket.unwrap(), out, input, key.clone(), 1, index as u8);
         }
@@ -625,10 +663,12 @@ async fn report_paths(conn: Connection) {
 
 /// With XS_HELPER_VERBOSE, at the end: each connection's selected path as QUIC saw it, to tell a CPU
 /// limit (few packets per system call, full-sized packets, no losses) from a congestion one.
+/// (`UdpStats::ios` is deprecated in noq as not exact; it is still the best count of system calls.)
+#[allow(deprecated)]
 fn report_stats(label: &str, conn: &Connection) {
     for path in conn.paths().iter().filter(|p| p.is_selected()) {
         let s = path.stats();
-        let per_packet = if s.sent_packets > 0 { s.sent_bytes / s.sent_packets } else { 0 };
+        let per_packet = s.sent_bytes.checked_div(s.sent_packets).unwrap_or(0);
         let tx_batch = if s.udp_tx.ios > 0 { s.udp_tx.datagrams as f64 / s.udp_tx.ios as f64 } else { 0.0 };
         let rx_batch = if s.udp_rx.ios > 0 { s.udp_rx.datagrams as f64 / s.udp_rx.ios as f64 } else { 0.0 };
         eprintln!(
@@ -665,14 +705,22 @@ async fn connect(peer: EndpointId, command: Vec<String>) -> Result<i32> {
     };
     let mut token = [0u8; 16];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut token)?;
-    // XS_HELPER_TCP=plain|aes with XS_HELPER_TCP_ADDR=IP:PORT (the listener's --tcp-port): the data
-    // streams on TCP connections of their own, the kernel's and the card's packet work instead of QUIC's.
-    let via = match std::env::var("XS_HELPER_TCP").as_deref() {
-        _ if streams == 0 => VIA_QUIC,
-        Ok("plain") => VIA_TCP,
-        Ok("aes") => VIA_TCP_AES,
-        _ => VIA_QUIC,
-    };
+    // XS_HELPER_TCP=aes|plain-insecure with XS_HELPER_TCP_ADDR=IP:PORT (the listener's --tcp-port): the
+    // data streams on TCP connections of their own, the kernel's and the card's packet work instead of QUIC's.
+    let via = if streams == 0 { VIA_QUIC } else { tcp_mode(std::env::var("XS_HELPER_TCP").ok().as_deref())? };
+    if via == VIA_TCP {
+        let tcp_addr = std::env::var("XS_HELPER_TCP_ADDR").unwrap_or_default();
+        let ip = tcp_addr.parse::<std::net::SocketAddr>().map(|addr| addr.ip()).map_err(|_| {
+            anyhow!("XS_HELPER_TCP=plain-insecure needs XS_HELPER_TCP_ADDR as a numeric IP:PORT on a private network, not {tcp_addr:?}")
+        })?;
+        if !private_address(ip) {
+            bail!(
+                "XS_HELPER_TCP=plain-insecure refused: {ip} is not a private network address, and the data would cross \
+                 the internet unencrypted (use XS_HELPER_TCP=aes)"
+            );
+        }
+        eprintln!("xs-helper: warning: XS_HELPER_TCP=plain-insecure: file data goes to {ip} unencrypted and unauthenticated");
+    }
     let mut key = [0u8; 32];
     std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom")?, &mut key)?;
     let mut extra = Vec::new();
@@ -807,7 +855,7 @@ mod tests {
     use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
     use rustls::NamedGroup;
 
-    use super::{crypto_provider, key_exchange, KeyExchange};
+    use super::{crypto_provider, key_exchange, private_address, tcp_mode, KeyExchange, VIA_QUIC, VIA_TCP, VIA_TCP_AES};
 
     const TEST_ALPN: &[u8] = b"xs-helper-test";
 
@@ -851,6 +899,25 @@ mod tests {
                 .await
                 .expect("the handshake neither finished nor failed");
         (client_side, server_side)
+    }
+
+    #[test]
+    fn the_unencrypted_mode_is_named_for_what_it_does() {
+        assert_eq!(tcp_mode(None).unwrap(), VIA_QUIC);
+        assert_eq!(tcp_mode(Some("aes")).unwrap(), VIA_TCP_AES);
+        assert_eq!(tcp_mode(Some("plain-insecure")).unwrap(), VIA_TCP);
+        assert!(tcp_mode(Some("plain")).unwrap_err().to_string().contains("plain-insecure"));
+        assert!(tcp_mode(Some("tls")).is_err());
+    }
+
+    #[test]
+    fn only_private_addresses_may_get_clear_text() {
+        for private in ["10.1.2.3", "172.16.0.1", "192.168.3.1", "127.0.0.1", "169.254.1.1", "::1", "fd12::1", "fe80::1", "::ffff:192.168.1.2"] {
+            assert!(private_address(private.parse().unwrap()), "{private}");
+        }
+        for public in ["8.8.8.8", "100.64.1.1", "172.32.0.1", "2001:db8::1", "::ffff:1.1.1.1"] {
+            assert!(!private_address(public.parse().unwrap()), "{public}");
+        }
     }
 
     #[test]

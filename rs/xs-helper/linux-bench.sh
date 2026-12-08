@@ -50,7 +50,7 @@ run() {  # tree direction arm rep
   case $arm in
     quic-s*) streams=${arm#quic-s}; [ "$streams" = 1 ] && streams=0 ;;
     quic-c*) streams=8 conns=$(( ${arm#quic-c} - 1 )) ;;
-    tcp-*) streams=8 tcp=${arm#tcp-} ;;
+    tcp-*) streams=8 tcp=${arm#tcp-}; [ "$tcp" = plain ] && tcp=plain-insecure ;;
   esac
   [ "$arm" != ssh ] && { rsh=("$BIN/xs-helper" connect); host=$ID; }
   if [ -n "${UNTIL:-}" ] && [ "$(date +%s)" -ge "$UNTIL" ]; then echo "past the deadline: stopping" >&2; exit 0; fi
