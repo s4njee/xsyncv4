@@ -12,9 +12,10 @@ use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use xs_fs::{Attrs, Client, Handle};
+use xs_fs::{Attrs, Client, Error, Handle};
 
 use crate::blocks::{block_len, BlockKey, BlockStore, FileKey, BLOCK};
+use crate::link::Link;
 use crate::status::*;
 
 /// A file's version and data had changed on the server since the tree was read.
@@ -22,12 +23,28 @@ pub const STATUS_FILE_INVALID: NtStatus = 0xC000_0098u32 as i32;
 /// The file was closed.
 const STATUS_FILE_CLOSED: NtStatus = 0xC000_0128u32 as i32;
 
+/// Why a fetch failed.
+enum Failure {
+    Client(Error),
+    /// The file on the server is not the version the tree knows.
+    Changed,
+    /// The file was closed; read-ahead for it has nothing to do.
+    FileClosed,
+}
+
+impl From<Error> for Failure {
+    fn from(error: Error) -> Failure {
+        Failure::Client(error)
+    }
+}
+
 /// The most blocks of one read fetched at once.
 const PARALLEL_BLOCKS: usize = 16;
 
 enum Remote {
     Unopened,
-    Open(Handle),
+    /// A handle, valid in one generation of the link.
+    Open(Handle, u64),
     Closed,
 }
 
@@ -81,7 +98,7 @@ struct Flight {
 }
 
 struct Inner {
-    client: Arc<Client>,
+    link: Link,
     store: BlockStore,
     flights: Mutex<HashMap<BlockKey, Arc<Flight>>>,
     stats: Stats,
@@ -97,8 +114,8 @@ pub struct Fetcher {
 impl Fetcher {
     /// `read_ahead` is the largest window in blocks (0 turns read-ahead off); `workers`
     /// threads fetch ahead.
-    pub fn new(client: Arc<Client>, store: BlockStore, read_ahead: u64, workers: usize) -> Fetcher {
-        let inner = Arc::new(Inner { client, store, flights: Mutex::new(HashMap::new()), stats: Stats::default() });
+    pub fn new(link: Link, store: BlockStore, read_ahead: u64, workers: usize) -> Fetcher {
+        let inner = Arc::new(Inner { link, store, flights: Mutex::new(HashMap::new()), stats: Stats::default() });
         let (queue, workers) = if read_ahead > 0 && workers > 0 {
             let (sender, receiver) = mpsc::sync_channel::<(Arc<FileSource>, u64)>(256);
             let receiver = Arc::new(Mutex::new(receiver));
@@ -202,8 +219,12 @@ impl Fetcher {
     /// Release the file's server handle; queued read-ahead for it is dropped.
     pub fn close(&self, source: &FileSource) {
         let previous = std::mem::replace(&mut *source.remote.lock().unwrap_or_else(|e| e.into_inner()), Remote::Closed);
-        if let Remote::Open(handle) = previous {
-            let _ = self.inner.client.close(handle);
+        if let Remote::Open(handle, generation) = previous {
+            if let Some((client, current)) = self.inner.link.now() {
+                if current == generation {
+                    let _ = client.close(handle);
+                }
+            }
         }
     }
 }
@@ -218,21 +239,24 @@ impl Drop for Fetcher {
 }
 
 impl Inner {
-    fn handle(&self, source: &FileSource) -> Result<Handle, NtStatus> {
+    /// The file's server handle in the link's current generation: opened (again, after a
+    /// reconnect) by path, and checked to still be the version the tree knows.
+    fn handle(&self, source: &FileSource) -> Result<(Arc<Client>, Handle), Failure> {
+        let (client, generation) = self.link.current()?;
         let mut remote = source.remote.lock().unwrap_or_else(|e| e.into_inner());
         match *remote {
-            Remote::Open(handle) => Ok(handle),
-            Remote::Closed => Err(STATUS_FILE_CLOSED),
-            Remote::Unopened => {
-                let (handle, attrs) = self.client.open(&source.server_path).map_err(|error| from_error(&error))?;
+            Remote::Open(handle, opened) if opened == generation => Ok((client, handle)),
+            Remote::Closed => Err(Failure::FileClosed),
+            _ => {
+                let (handle, attrs) = client.open(&source.server_path)?;
                 if !attrs.same_version(&source.attrs) {
                     // Its blocks would be filed under the old version's key.
-                    let _ = self.client.close(handle);
+                    let _ = client.close(handle);
                     self.stats.stale.store(true, Ordering::Relaxed);
-                    return Err(STATUS_FILE_INVALID);
+                    return Err(Failure::Changed);
                 }
-                *remote = Remote::Open(handle);
-                Ok(handle)
+                *remote = Remote::Open(handle, generation);
+                Ok((client, handle))
             }
         }
     }
@@ -290,24 +314,38 @@ impl Inner {
         result
     }
 
+    /// One block from the server. A connection lost during the fetch is waited for (within
+    /// the link's grace period) and the fetch made once more on the new one.
     fn fetch(&self, source: &FileSource, index: u64, len: usize) -> Result<Arc<Vec<u8>>, NtStatus> {
-        let handle = self.handle(source)?;
+        let mut retried = false;
+        loop {
+            match self.fetch_once(source, index, len) {
+                Err(Failure::Client(Error::Closed(_))) if !retried => retried = true,
+                Err(Failure::Client(error)) => return Err(from_error(&error)),
+                Err(Failure::Changed) => return Err(STATUS_FILE_INVALID),
+                Err(Failure::FileClosed) => return Err(STATUS_FILE_CLOSED),
+                Ok(block) => {
+                    self.stats.fetched.fetch_add(1, Ordering::Relaxed);
+                    self.stats.fetched_bytes.fetch_add(len as u64, Ordering::Relaxed);
+                    return Ok(block);
+                }
+            }
+        }
+    }
+
+    fn fetch_once(&self, source: &FileSource, index: u64, len: usize) -> Result<Arc<Vec<u8>>, Failure> {
+        let (client, handle) = self.handle(source)?;
         let mut data = vec![0u8; len];
         let mut filled = 0;
         while filled < len {
-            let n = self
-                .client
-                .read_into(handle, index * BLOCK + filled as u64, &mut data[filled..])
-                .map_err(|error| from_error(&error))?;
+            let n = client.read_into(handle, index * BLOCK + filled as u64, &mut data[filled..])?;
             if n == 0 {
                 // Shorter than it was: the file changed under the tree.
                 self.stats.stale.store(true, Ordering::Relaxed);
-                return Err(STATUS_FILE_INVALID);
+                return Err(Failure::Changed);
             }
             filled += n;
         }
-        self.stats.fetched.fetch_add(1, Ordering::Relaxed);
-        self.stats.fetched_bytes.fetch_add(len as u64, Ordering::Relaxed);
         Ok(Arc::new(data))
     }
 }

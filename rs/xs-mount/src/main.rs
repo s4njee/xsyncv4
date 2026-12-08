@@ -5,7 +5,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use xs_fs::Client;
+use xs_fs::{Client, Error};
+use xs_mount::link::{Connect, Link};
 use xs_mount::names::display;
 use xs_mount::tree::{Rename, ROOT};
 use xs_mount::volume::PinProgress;
@@ -17,7 +18,9 @@ usage: xs-mount [options] HOST:ROOT [DRIVE]
        xs-mount --fill [options] --pin PATH... HOST:ROOT
 
 Mount ROOT on HOST, read-only, at DRIVE (such as R:), or at the next free drive letter.
-The host runs `xs-rs --serve-fs ROOT` through ssh. Ctrl+C unmounts.
+The host runs `xs-rs --serve-fs ROOT` through ssh, which must log in without a password
+(a key). A lost connection is made again; with the server away the drive still mounts
+from the last tree seen, serving what is cached. Ctrl+C unmounts.
 
 modes:
   --list               print the tree as Windows will show it, then exit; names that
@@ -35,10 +38,14 @@ cache:
                        ahead and never evicted; may be repeated
   --refresh-seconds N  read the tree again every N seconds (default 300; 0 never)
 
-other:
+connection:
+  --timeout N          seconds without a reply before the connection counts as lost,
+                       and that calls wait for it to come back (default 30)
   -e COMMAND           the remote shell (default: $XSYNC_RSH, $RSYNC_RSH, then ssh)
   --server-cmd CMD     the server program and its first arguments; ROOT is appended
                        (default: xs-rs --serve-fs)
+
+other:
   --hide-dot-files     mark names starting with a dot hidden
   --disk               mount as a local disk instead of a network drive
   --cache-seconds N    how long Windows may cache file information (default 60)
@@ -61,6 +68,7 @@ struct Args {
     cache_dir: Option<PathBuf>,
     cache_size: u64,
     refresh_seconds: u64,
+    timeout: u64,
     disk: bool,
     cache_seconds: u32,
 }
@@ -89,6 +97,7 @@ fn parse(args: Vec<String>) -> Result<Option<Args>, String> {
         cache_dir: None,
         cache_size: 20 << 30,
         refresh_seconds: 300,
+        timeout: 30,
         disk: false,
         cache_seconds: 60,
     };
@@ -106,7 +115,7 @@ fn parse(args: Vec<String>) -> Result<Option<Args>, String> {
             "--server-cmd" => parsed.server_cmd = value(&arg, &mut iter)?,
             "--cache-dir" => parsed.cache_dir = Some(value(&arg, &mut iter)?.into()),
             "--pin" => parsed.options.pins.push(value(&arg, &mut iter)?.trim_matches('/').replace('\\', "/").into_bytes()),
-            "--cache-seconds" | "--refresh-seconds" | "--read-ahead" | "--cache-size" | "--memory-cache" => {
+            "--cache-seconds" | "--refresh-seconds" | "--timeout" | "--read-ahead" | "--cache-size" | "--memory-cache" => {
                 let text = value(&arg, &mut iter)?;
                 let size = parse_size(&text).ok_or(format!("{arg}: not a number: {text}"))?;
                 match arg.as_str() {
@@ -114,6 +123,8 @@ fn parse(args: Vec<String>) -> Result<Option<Args>, String> {
                         parsed.cache_seconds = u32::try_from(size).map_err(|_| "--cache-seconds is too large")?
                     }
                     "--refresh-seconds" => parsed.refresh_seconds = size,
+                    "--timeout" if size == 0 => return Err("--timeout must be at least 1".into()),
+                    "--timeout" => parsed.timeout = size,
                     "--read-ahead" => parsed.options.read_ahead = size,
                     "--cache-size" => parsed.cache_size = size,
                     _ => parsed.options.memory_cache = size,
@@ -182,17 +193,32 @@ fn run(mut args: Args) -> Result<(), String> {
             args.cache_dir.clone().or_else(|| default_cache_dir(&args.target)).ok_or("no cache folder: give --cache-dir")?;
         args.options.disk_cache = Some((dir, args.cache_size));
     }
-    let command = xs_fs::target::server_command(args.rsh.as_deref(), &args.server_cmd, &args.target)?;
-    let client = Client::spawn(command).map_err(|error| error.to_string())?;
+    // Fails here, before anything starts, if the command cannot even be put together.
+    xs_fs::target::server_command(args.rsh.as_deref(), &args.server_cmd, &args.target)?;
+    let connect = connector(&args);
     let started = Instant::now();
-    let volume = Volume::load(client, args.options.clone()).map_err(|error| format!("reading the tree: {error}"))?;
+    let first = connect();
+    let link = match (args.mode == Mode::Mount, first) {
+        (false, Err(error)) => return Err(error.to_string()),
+        (_, Ok(client)) => Link::reconnecting(Some(client), connect, Duration::from_secs(args.timeout)),
+        (true, Err(error)) => {
+            let saved = args.options.disk_cache.as_ref().and_then(|(dir, _)| xs_mount::snapshot::load(dir));
+            if saved.is_none() {
+                return Err(error.to_string());
+            }
+            eprintln!("xs-mount: {error}\nmounting the last tree seen; cached files can be read, and the server is tried again");
+            Link::reconnecting(None, connect, Duration::from_secs(args.timeout))
+        }
+    };
+    let volume = Volume::load(link, args.options.clone()).map_err(|error| format!("reading the tree: {error}"))?;
     let tree = volume.tree();
     let dirs = (1..tree.len()).filter(|&id| tree.node(id).is_dir()).count();
     eprintln!(
-        "{}: {} files, {dirs} directories, {} names changed for Windows (read in {:.1} s)",
+        "{}: {} files, {dirs} directories, {} names changed for Windows ({} in {:.1} s)",
         args.target,
         tree.len() - 1 - dirs,
         tree.renamed().len(),
+        if volume.from_snapshot() { "the saved tree, read" } else { "read" },
         started.elapsed().as_secs_f64()
     );
     match args.mode {
@@ -208,6 +234,20 @@ fn run(mut args: Args) -> Result<(), String> {
         }
         Mode::Mount => mount(Arc::new(volume), &args),
     }
+}
+
+/// Makes connections: the server command through ssh set up to run unattended, with a
+/// watchdog for connections that stall.
+fn connector(args: &Args) -> Connect {
+    let (rsh, server_cmd, target) = (args.rsh.clone(), args.server_cmd.clone(), args.target.clone());
+    let timeout = Duration::from_secs(args.timeout);
+    Box::new(move || {
+        let command = xs_fs::target::server_command_with(rsh.as_deref(), &server_cmd, &target, xs_fs::target::UNATTENDED_SSH)
+            .map_err(Error::Closed)?;
+        let client = Client::spawn(command)?;
+        client.watch(timeout, Duration::from_secs(15).min(timeout));
+        Ok(client)
+    })
 }
 
 /// Prints pin progress on one line, at most a few times a second.
@@ -258,30 +298,72 @@ fn list(volume: &Volume) -> Result<(), String> {
     }
 }
 
-/// In the background: fill the pins, then refresh the tree on schedule, or sooner when a
-/// read found a file changed.
+/// In the background: report the connection going and coming back; refresh the tree on
+/// schedule, when a read found a file changed, and after each reconnect; fill the pins
+/// whenever connected and something may be missing.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn keep_fresh(volume: Arc<Volume>, refresh_seconds: u64) {
     std::thread::spawn(move || {
-        if volume.fetcher().store().disk.is_some() && volume.fill_pins(|_| {}).files > 0 {
-            eprintln!("pinned folders are on disk");
-        }
+        let link = volume.link();
+        let mut was_up = link.is_up();
+        let mut generation = link.generation();
         let mut last = Instant::now();
+        let mut pins_due = true;
+        let mut pins_failed = false;
+        let mut failing = false;
         loop {
-            std::thread::sleep(Duration::from_secs(1));
-            let due = refresh_seconds > 0 && last.elapsed() >= Duration::from_secs(refresh_seconds);
-            if !due && !volume.is_stale() {
-                continue;
-            }
-            last = Instant::now();
-            match volume.refresh() {
-                Ok(found) if found.added + found.changed + found.removed > 0 => {
-                    eprintln!("refreshed: {} added, {} changed, {} removed", found.added, found.changed, found.removed);
-                    let _ = volume.fill_pins(|_| {});
+            let up = link.is_up();
+            if up != was_up {
+                if up {
+                    eprintln!("connected to the server again");
+                } else {
+                    eprintln!("lost the server ({}); reconnecting, cached files stay readable", link.why());
                 }
-                Ok(_) => {}
-                Err(error) => eprintln!("refresh failed: {error}"),
+                was_up = up;
             }
+            if up {
+                let reconnected = link.generation() != generation;
+                let due = refresh_seconds > 0 && last.elapsed() >= Duration::from_secs(refresh_seconds);
+                if reconnected || due || volume.is_stale() {
+                    generation = link.generation();
+                    last = Instant::now();
+                    match volume.refresh() {
+                        Ok(found) => {
+                            failing = false;
+                            if found.added + found.changed + found.removed > 0 {
+                                eprintln!(
+                                    "refreshed: {} added, {} changed, {} removed",
+                                    found.added, found.changed, found.removed
+                                );
+                                pins_due = true;
+                            }
+                        }
+                        // Said once per run of failures; the stale mark brings the next try.
+                        Err(error) if !failing => {
+                            failing = true;
+                            eprintln!("refresh failed: {error}");
+                        }
+                        Err(_) => {}
+                    }
+                    pins_due |= reconnected || pins_failed;
+                }
+                if pins_due && volume.fetcher().store().disk.is_some() {
+                    pins_due = false;
+                    let done = volume.fill_pins(|_| {});
+                    if done.failed_blocks > 0 {
+                        if !pins_failed {
+                            eprintln!(
+                                "{} blocks of pinned files could not be fetched; trying again at the next refresh",
+                                done.failed_blocks
+                            );
+                        }
+                    } else if done.files > 0 {
+                        eprintln!("pinned folders are on disk ({} files)", done.files);
+                    }
+                    pins_failed = done.failed_blocks > 0;
+                }
+            }
+            std::thread::sleep(Duration::from_secs(1));
         }
     });
 }
@@ -290,9 +372,7 @@ fn keep_fresh(volume: Arc<Volume>, refresh_seconds: u64) {
 fn mount(volume: Arc<Volume>, args: &Args) -> Result<(), String> {
     use xs_mount::winfsp::{wait_for_stop, MountOptions, Mounted};
     let label: String = volume
-        .client()
-        .server()
-        .label
+        .label_text()
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') { c } else { '_' })
         .collect();

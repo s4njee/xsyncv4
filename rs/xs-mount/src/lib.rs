@@ -8,7 +8,9 @@
 pub mod blocks;
 pub mod fetch;
 pub mod info;
+pub mod link;
 pub mod names;
+pub mod snapshot;
 pub mod status;
 pub mod tree;
 pub mod volume;

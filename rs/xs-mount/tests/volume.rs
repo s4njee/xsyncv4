@@ -275,7 +275,7 @@ fn blocks_on_disk_outlive_the_connection_and_the_volume() {
     let options = Options { memory_cache: 0, read_ahead: 0, disk_cache: Some((cache.0.clone(), 1 << 30)), ..Options::default() };
     let volume = volume_with(ServeOptions::new(&dir.0), options.clone());
     read_all(&volume, "\\PS2\\Big Game.iso").unwrap();
-    volume.client().shutdown();
+    volume.link().now().unwrap().0.shutdown();
     assert_eq!(read_all(&volume, "\\PS2\\Big Game.iso").unwrap(), pattern(9 * MIB), "served from disk");
     assert_eq!(read_all(&volume, "\\PS2\\small.bin").err(), Some(STATUS_NETWORK_UNREACHABLE), "never read");
     drop(volume);
@@ -283,7 +283,7 @@ fn blocks_on_disk_outlive_the_connection_and_the_volume() {
     // A new volume over the same cache: as after a restart, but the server gone as soon as
     // the tree is read.
     let volume = volume_with(ServeOptions::new(&dir.0), options);
-    volume.client().shutdown();
+    volume.link().now().unwrap().0.shutdown();
     assert_eq!(read_all(&volume, "\\PS2\\Big Game.iso").unwrap(), pattern(9 * MIB));
     assert_eq!(fetched(&volume), 0);
 }
@@ -407,7 +407,7 @@ fn pinned_files_are_fetched_ahead_and_never_evicted() {
 
     // Unpinned reads come and go; the pinned blocks stay.
     read_all(&volume, "\\wii\\other.iso").unwrap();
-    volume.client().shutdown();
+    volume.link().now().unwrap().0.shutdown();
     assert_eq!(read_all(&volume, "\\PS2\\Big Game.iso").unwrap(), pattern(9 * MIB));
     assert_eq!(read_all(&volume, "\\PS2\\small.bin").unwrap(), b"tiny");
     assert_eq!(read_all(&volume, "\\wii\\other.iso").err(), Some(STATUS_NETWORK_UNREACHABLE), "evicted");

@@ -8,10 +8,9 @@ publish.workspace = true
 
 [dependencies]
 xs-fs = { path = "../xs-fs" }
+xs-wire = { path = "../xs-wire" }
 
 [[bin]]
 name = "xs-mount"
 path = "src/main.rs"
 
-[dev-dependencies]
-xs-wire = { path = "../xs-wire" }

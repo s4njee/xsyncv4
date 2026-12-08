@@ -3,7 +3,10 @@
 //!
 //! Metadata comes from a tree built from one WALK, replaced whole by [`Volume::refresh`].
 //! An open file keeps the tree it was opened in, so a refresh never changes a file under
-//! a program reading it. Data goes through the block cache ([`crate::fetch`]).
+//! a program reading it. Data goes through the block cache ([`crate::fetch`]); the server
+//! is reached through a [`Link`] that reconnects. With a disk cache, each walk is saved
+//! beside it ([`crate::snapshot`]), and a volume loaded while the server is away starts
+//! from that copy.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -16,7 +19,9 @@ use xs_fs::{Attrs, Client, Error, Space};
 use crate::blocks::{BlockKey, BlockStore, DiskCache, FileKey, BLOCK};
 use crate::fetch::{Fetcher, FileSource};
 use crate::info::{file_info, FileInfo};
+use crate::link::Link;
 use crate::names::{wide, WinName};
+use crate::snapshot::{self, Listing};
 use crate::status::*;
 use crate::tree::{Lookup, NodeId, Tree, ROOT};
 
@@ -50,12 +55,14 @@ impl Default for Options {
 }
 
 pub struct Volume {
-    client: Arc<Client>,
+    link: Link,
     tree: RwLock<Arc<Tree>>,
     fetcher: Fetcher,
     label: String,
     options: Options,
     space: Mutex<Option<(Instant, Space)>>,
+    /// Loaded from the saved copy of the tree, the server being away.
+    from_snapshot: bool,
 }
 
 /// An open file or directory, in the tree it was opened in. A file's server handle is
@@ -84,32 +91,71 @@ pub struct PinProgress {
     pub failed_blocks: u64,
 }
 
-fn walk(client: &Client) -> Result<Tree, Error> {
+fn walk(client: &Client) -> Result<Listing, Error> {
     let root = client.stat("")?;
     let mut entries = Vec::new();
     client.walk("", |page| entries.extend(page))?;
-    Ok(Tree::from_walk(root, entries))
+    Ok(Listing { label: client.server().label.clone(), root, entries })
 }
 
 impl Volume {
-    /// Walk the server's whole tree and build the volume from it.
-    pub fn load(client: Client, options: Options) -> Result<Volume, Error> {
-        let tree = walk(&client)?;
-        let label = client.server().label.clone();
-        Volume::new(client, tree, label, options).map_err(Error::Io)
+    /// Walk the server's whole tree and build the volume from it. If the server cannot be
+    /// reached and the disk cache holds a saved walk, build it from that instead, marked
+    /// stale so the first connection refreshes it.
+    pub fn load(link: impl Into<Link>, options: Options) -> Result<Volume, Error> {
+        let link = link.into();
+        let dir = options.disk_cache.as_ref().map(|(dir, _)| dir.clone());
+        let (listing, from_snapshot) = match link.current().and_then(|(client, _)| walk(&client)) {
+            Ok(listing) => (listing, false),
+            Err(error) => match dir.as_deref().and_then(snapshot::load) {
+                Some(listing) => (listing, true),
+                None => return Err(error),
+            },
+        };
+        let label = listing.label.clone();
+        let mut volume = Volume::new(link, Tree::from_walk(listing.root.clone(), listing.entries.clone()), label, options)?;
+        volume.from_snapshot = from_snapshot;
+        if from_snapshot {
+            volume.fetcher.stats().stale.store(true, Ordering::Relaxed);
+        } else {
+            volume.save(&listing);
+        }
+        Ok(volume)
     }
 
-    pub fn new(client: Client, tree: Tree, label: String, options: Options) -> std::io::Result<Volume> {
-        let client = Arc::new(client);
+    pub fn new(link: impl Into<Link>, tree: Tree, label: String, options: Options) -> std::io::Result<Volume> {
+        let link = link.into();
         let disk = match &options.disk_cache {
             Some((dir, limit)) => Some(DiskCache::open(dir, *limit)?),
             None => None,
         };
         let store = BlockStore::new(options.memory_cache, disk);
-        let fetcher = Fetcher::new(client.clone(), store, options.read_ahead, options.workers);
-        let volume = Volume { client, tree: RwLock::new(Arc::new(tree)), fetcher, label, options, space: Mutex::new(None) };
+        let fetcher = Fetcher::new(link.clone(), store, options.read_ahead, options.workers);
+        let volume = Volume {
+            link,
+            tree: RwLock::new(Arc::new(tree)),
+            fetcher,
+            label,
+            options,
+            space: Mutex::new(None),
+            from_snapshot: false,
+        };
         volume.update_pins();
         Ok(volume)
+    }
+
+    /// Keep the walk beside the disk cache, for mounting with the server away.
+    fn save(&self, listing: &Listing) {
+        if let Some((dir, _)) = &self.options.disk_cache {
+            if let Err(error) = snapshot::save(dir, listing) {
+                eprintln!("xs-mount: could not save the tree in {}: {error}", dir.display());
+            }
+        }
+    }
+
+    /// Whether the tree came from the saved copy rather than the server.
+    pub fn from_snapshot(&self) -> bool {
+        self.from_snapshot
     }
 
     /// The current tree.
@@ -117,8 +163,14 @@ impl Volume {
         self.tree.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn client(&self) -> &Client {
-        &self.client
+    /// The connection to the server.
+    pub fn link(&self) -> &Link {
+        &self.link
+    }
+
+    /// The label as the server gave it.
+    pub fn label_text(&self) -> &str {
+        &self.label
     }
 
     pub fn fetcher(&self) -> &Fetcher {
@@ -132,8 +184,9 @@ impl Volume {
         label
     }
 
-    /// Total and available bytes. Asked again at most every few seconds; when the server
-    /// cannot be reached, the last answer (or zero) stands.
+    /// Total and available bytes. Asked again at most every few seconds, without waiting
+    /// for a connection; when the server cannot be reached, the last answer (or zero)
+    /// stands.
     pub fn space(&self) -> Space {
         let mut cached = self.space.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((when, space)) = *cached {
@@ -141,7 +194,7 @@ impl Volume {
                 return space;
             }
         }
-        match self.client.statfs() {
+        match self.link.now().ok_or(()).and_then(|(client, _)| client.statfs().map_err(drop)) {
             Ok(space) => {
                 *cached = Some((Instant::now(), space));
                 space
@@ -249,7 +302,14 @@ impl Volume {
     /// are dropped from the cache. On failure the old tree stays.
     pub fn refresh(&self) -> Result<Refresh, Error> {
         self.fetcher.stats().stale.store(false, Ordering::Relaxed);
-        let new = walk(&self.client)?;
+        let listing = match self.link.current().and_then(|(client, _)| walk(&client)) {
+            Ok(listing) => listing,
+            Err(error) => {
+                self.fetcher.stats().stale.store(true, Ordering::Relaxed);
+                return Err(error);
+            }
+        };
+        let new = Tree::from_walk(listing.root.clone(), listing.entries.clone());
         let old = self.tree();
         let files = |tree: &Tree| -> HashMap<Vec<u8>, Attrs> {
             (1..tree.len())
@@ -276,6 +336,7 @@ impl Volume {
         report.added = after.keys().filter(|path| !before.contains_key(*path)).count();
         *self.tree.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(new);
         self.update_pins();
+        self.save(&listing);
         Ok(report)
     }
 

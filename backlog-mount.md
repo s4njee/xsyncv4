@@ -521,6 +521,16 @@ Clear errors when ssh is missing, the key is refused, or the host has no xs-rs.
 
 **Done when:** a mount works from a clean Windows install with only an ssh key.
 
+**Progress (2026-12-08).** When the remote shell is ssh, xs-mount adds
+`BatchMode=yes`, `ServerAliveInterval=15` and `ServerAliveCountMax=3` after
+any options given with `-e` (ssh keeps the first value, so the user's win).
+A failed start says why from the exit status: ssh not found (on Windows, with
+where to add the OpenSSH client), 255 from ssh (login refused or host not
+reached; ssh's own message is shown above it), 127 (no server program on the
+host, with `xs-rs --install`), 126. Checked with real ssh for an unknown host
+and a refused login; tests cover each case. Remaining: the clean Windows
+install.
+
 ### NET-2 — Keepalive and reconnect · P0 · M
 
 **Scope:** ping on idle; reconnect with backoff when the connection drops;
@@ -528,6 +538,19 @@ reopen handles transparently by path and identity; fail calls that cannot wait.
 
 **Done when:** restarting sshd on the server while a game runs causes at most a
 stall, not a crash or a broken drive.
+
+**Progress (2026-12-08).** `Client::watch` ends a connection when a request
+has waited `--timeout` (30 s) with no frame arriving, killing the ssh process,
+and pings after 15 s idle so a dead link is found before it is needed.
+`link.rs` reconnects in the background with backoff (1 s doubling to 30 s);
+each connection is a generation, and server handles from an older one are
+reopened by path and checked against the tree's version. A fetch whose
+connection drops is retried once on the new one. Calls wait for a reconnect
+only within `--timeout` of the loss, then fail at once until it is back.
+After a reconnect the tree is refreshed and pins topped up. Tests: a stalled
+server, idle probing, a dropped connection mid-file, a server that stays
+away. On the RAID: `kill -9` of the server during a 1.17 GiB fill, and the
+fill completed. Remaining: sshd restart during a game on Windows.
 
 ### NET-3 — Offline behaviour · P1 · S
 
@@ -541,6 +564,14 @@ gone, listings come from the tree, and uncached reads fail at once with
 "network unreachable" (tested). Remaining: launching a game on Windows, and
 a stalled rather than closed connection (NET-2).
 
+**Progress (2026-12-08, E4).** Stalls are handled (NET-2). Each walk is saved
+beside the disk cache (`snapshot.rs`: checksummed, renamed into place); when
+the server cannot be reached at start, the volume loads from it (0.1 s for the
+library's 3 MB), marked stale, and the link keeps trying; the first
+connection refreshes it. Tested, and checked from the CLI against an
+unreachable host. Remaining: launching a pinned game on Windows with the
+server off.
+
 ### NET-4 — Direct TCP on the LAN · P2 · M
 
 **Why:** ssh's encryption costs CPU and caps a single stream; on a home LAN
@@ -551,6 +582,10 @@ the client side. Measured against ssh before it is offered.
 
 **Done when:** benchmarks show the gain, and an unauthenticated client gets
 nothing.
+
+**Status (2026-12-08).** Not started, by its own rule: it waits for ssh to be
+measured across the LAN from the Windows PC (CCH-2's throughput check). If
+ssh reaches the link's speed there, this story closes unbuilt.
 
 ---
 

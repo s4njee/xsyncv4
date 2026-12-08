@@ -10,7 +10,10 @@ On the Windows PC, once:
 
 1. Install [WinFsp](https://winfsp.dev/rel/) (2.0 or later).
 2. Set up key-based ssh to the server (`ssh-keygen`, then add the key to the
-   server's `~/.ssh/authorized_keys`). Windows 10 and 11 include `ssh.exe`.
+   server's `~/.ssh/authorized_keys`), and check that `ssh HOST true` runs
+   without a prompt: xs-mount runs ssh with `BatchMode=yes`, so a login that
+   needs a password fails instead of hanging. Windows 10 and 11 include
+   `ssh.exe` (Settings > System > Optional features > OpenSSH Client).
 3. Put `xs-rs` on the server: `xs-rs --install HOST` from a machine that has
    it, or copy a release binary to `~/.local/bin/xs-rs`.
 
@@ -33,6 +36,7 @@ also reachable as `\\xs\roms`. Ctrl+C in the window unmounts it. Options:
 | `--memory-cache SIZE` | Memory cache limit (default 256M) |
 | `--read-ahead MIB` | Largest read-ahead window (default 16; `0` turns it off) |
 | `--refresh-seconds N` | Walk the tree again every N seconds (default 300; `0` never) |
+| `--timeout N` | Seconds without a reply before the connection counts as lost, and how long calls then wait for it to come back (default 30) |
 | `--disk` | Mount as a local disk instead of a network drive |
 | `--hide-dot-files` | Mark names starting with a dot hidden |
 | `--cache-seconds N` | How long Windows caches file information (default 60) |
@@ -83,10 +87,25 @@ benchmarks: `xs-fs raid:/mnt/raid6/roms ls PS2`, `... bench FILE`.
   `~2`, `~3`... before the extension; the first in byte order keeps its name.
   `xs-mount --list` reports every changed name. In the ROM library exactly one
   name changes: `wii/Ivy the Kiwi? [RIVEXJ].rvz`.
-- **A lost connection** fails reads of uncached blocks at once with "network
-  unreachable"; cached and pinned files keep reading, and listings keep
-  working from memory. A connection that stalls without closing
-  still blocks reads until NET-2 adds timeouts.
+- **The connection is made again when lost.** ssh probes the server every
+  15 s (`ServerAliveInterval`), and xs-mount pings an idle connection and
+  ends one where a request has waited `--timeout` with nothing arriving, so a
+  dead network or a sleeping server is noticed, not waited on forever. Then it
+  reconnects in the background, retrying after 1, 2, 4... up to 30 s. Reads
+  that need the server wait for the new connection, at most `--timeout` from
+  the loss, and files open across it are reopened by path and checked to be
+  the same version. A server restart costs a pause.
+- **With the server away,** cached and pinned files keep reading and listings
+  keep working from memory; reads that need the server fail at once with
+  "network unreachable" (only the first after the loss waits). When the
+  server returns, the tree is refreshed and pinned folders are topped up.
+- **Mounting with the server away.** Each walk is saved beside the disk cache
+  (`DIR/tree`, 3 MB for the ROM library). If the server cannot be reached at
+  start, the drive mounts from that copy in a fraction of a second, serving
+  what is cached, and keeps trying the server.
+- **Failed starts say why:** ssh missing (with where to add it on Windows), a
+  login that ssh refused (exit 255, its message above), or no `xs-rs` on the
+  host (exit 127).
 
 ## Decisions
 
@@ -146,5 +165,9 @@ Filling the disk cache on the server itself (`xs-mount --fill`, through
 pipes, cache on the home disk): two pins of 11 files and 2.36 GiB took 21.0 s
 from empty, about 8 s of it the walk, so about 200 MB/s; a second fill found
 every block on disk and took 4.1 s, the walk alone. Sampled blocks matched the
-source byte for byte. Still to measure: real ssh across the
+source byte for byte.
+
+Killing the server process during a fill (`kill -9` on `xs-rs --serve-fs`
+with 230 of 1,196 blocks on disk) cost a pause: the link reconnected, the
+blocks in flight were fetched again, and the fill finished with every block. Still to measure: real ssh across the
 LAN, and game load times against Samba (TST-3).

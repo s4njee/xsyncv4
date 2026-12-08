@@ -21,10 +21,20 @@ pub fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
 
+/// Options for an ssh that runs unattended: never prompt (a prompt nobody sees would hang
+/// the mount), and probe the server every 15 s, giving up after three silent probes.
+pub const UNATTENDED_SSH: &[&str] = &["-o", "BatchMode=yes", "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3"];
+
 /// The command that starts a server for `target`. `rsh` is the remote shell (default:
 /// `$XSYNC_RSH`, `$RSYNC_RSH`, then `ssh`); `server` is the server program and its first
 /// arguments, to which the root is appended.
 pub fn server_command(rsh: Option<&str>, server: &str, target: &str) -> Result<Command, String> {
+    server_command_with(rsh, server, target, &[])
+}
+
+/// As `server_command`, adding `ssh_options` when the remote shell is ssh. They follow the
+/// options given with the shell, so those win: ssh keeps the first value of each.
+pub fn server_command_with(rsh: Option<&str>, server: &str, target: &str, ssh_options: &[&str]) -> Result<Command, String> {
     let words: Vec<&str> = server.split_whitespace().collect();
     if words.is_empty() {
         return Err("the server command is empty".into());
@@ -44,7 +54,11 @@ pub fn server_command(rsh: Option<&str>, server: &str, target: &str) -> Result<C
             }
             let mut command = Command::new(rsh[0]);
             let remote = words.iter().map(|word| shell_quote(word)).chain([shell_quote(root)]).collect::<Vec<_>>().join(" ");
-            command.args(&rsh[1..]).arg(host).arg(remote);
+            command.args(&rsh[1..]);
+            if crate::client::is_ssh(rsh[0]) {
+                command.args(ssh_options);
+            }
+            command.arg(host).arg(remote);
             Ok(command)
         }
         None => {
@@ -75,6 +89,12 @@ mod tests {
         let args: Vec<_> = command.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
         assert_eq!(command.get_program(), "ssh");
         assert_eq!(args, ["-p", "2222", "raid", "'xs-rs' '--serve-fs' '/a b'"]);
+        let quiet = server_command_with(Some("ssh -o BatchMode=no"), DEFAULT_SERVER, "raid:/r", UNATTENDED_SSH).unwrap();
+        let args: Vec<_> = quiet.get_args().map(|arg| arg.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[..4], ["-o", "BatchMode=no", "-o", "BatchMode=yes"], "the user's options come first");
+        assert_eq!(args.len(), 2 + UNATTENDED_SSH.len() + 2);
+        let other = server_command_with(Some("rsh-wrapper"), DEFAULT_SERVER, "raid:/r", UNATTENDED_SSH).unwrap();
+        assert_eq!(other.get_args().count(), 2, "only ssh gets ssh options");
         let local = server_command(None, "xs-fs serve", "/srv/roms").unwrap();
         assert_eq!(local.get_program(), "xs-fs");
         assert!(server_command(None, " ", "x").is_err());
