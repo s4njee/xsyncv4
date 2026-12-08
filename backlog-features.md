@@ -310,6 +310,18 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** L.
 
+**Status (2026-12-08): done, both directions.** Branch `features/f1-zfs-journal`.
+
+- **Built:** `xs-rs SRC/ s3://BUCKET/PREFIX/` and `xs-rs s3://BUCKET/PREFIX/ DST/`.
+  - The client starts `xs-rs --server --object-store` beside itself and speaks the ordinary protocol to it. As receiver it compares each listing with the bucket and uploads what differs (multipart above 8 MiB, on 8 workers); as sender it lists the bucket and answers NEEDs with ranged GETs. The walk, filters, `--delete`, `-n`, `-c`, progress and `--stats` are the existing ones.
+  - `rs/xs-rs/src/s3.rs` is a small S3 client of our own: SigV4 on `ring`, `ureq` with rustls. No AWS SDK. Credentials and region as the AWS tools read them; `AWS_ENDPOINT_URL_S3` for other services. Retries on throttling and server errors, and drops a connection that stalls for 30 s.
+- **Metadata, as the sketch asked:** mtime (with nanoseconds), mode, uid and gid in object metadata under rclone's names. Directories and the metadata of every file in a sidecar index object (`PREFIX/.xs-rs-index`), trusted per object while its size and ETag match the listing. An unchanged tree costs a LIST per 1,000 objects and one GET.
+- **Tested:**
+  - `rs/xs-rs/tests/object_store.rs`, against an S3 stand-in in the test process: round trip with exact modes, nanosecond times, a symlink, an empty directory and a 20 MB multipart file; an unchanged second run that writes and reads nothing; updates, a dry run and `--delete` both ways; a pull of part of a tree; throttling retries with `-z`; single files; and the errors (no bucket, no prefix, `s3://` to `s3://`, `-H`).
+  - Against real AWS S3 in a test bucket, created for the run and deleted after it: the same cases by hand, and `real_bucket_round_trip` (opt-in, `XS_TEST_S3_URL`).
+- **Not done:** R2, B2 and MinIO untested (MinIO's image could not be pulled). SSO and instance-role credentials. `--relative`, `--files-from`, `--journal`, `--watch`, `--list-only`, and `s3://` to `s3://`. Storage class, encryption and tags. F6's store as an object layout.
+- **Docs:** [docs/object-storage.md](docs/object-storage.md).
+
 ### F13. Windows as a first-class end
 
 **For.**

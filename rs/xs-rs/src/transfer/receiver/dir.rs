@@ -41,15 +41,15 @@ use super::Receiving;
 
 /// A DIR frame as the reader decodes it, in wire order, so xattr values and id maps apply
 /// as they arrived; a worker does the rest (`Receiver::gen`).
-pub(super) struct ParsedDir {
-    pub(super) id: u32,
-    pub(super) parent_plus1: u32,
-    pub(super) pidx: u32,
-    pub(super) flags: u8,
-    pub(super) rel: Vec<u8>,
-    pub(super) attrs: Attrs,
-    pub(super) attr_source: Vec<u8>,
-    pub(super) entries: Vec<EntryMeta>,
+pub(in crate::transfer) struct ParsedDir {
+    pub(in crate::transfer) id: u32,
+    pub(in crate::transfer) parent_plus1: u32,
+    pub(in crate::transfer) pidx: u32,
+    pub(in crate::transfer) flags: u8,
+    pub(in crate::transfer) rel: Vec<u8>,
+    pub(in crate::transfer) attrs: Attrs,
+    pub(in crate::transfer) attr_source: Vec<u8>,
+    pub(in crate::transfer) entries: Vec<EntryMeta>,
 }
 
 /// Directories whose generator has run, and directories waiting for their parent's.
@@ -279,7 +279,7 @@ impl RecvDir {
 }
 
 /// Decode a DIR frame on the reader: its xattr values and id maps apply in wire order.
-pub(super) fn parse_dir(
+pub(in crate::transfer) fn parse_dir(
     opts: &Options,
     features: u64,
     frame: &Frame,

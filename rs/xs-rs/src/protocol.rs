@@ -470,6 +470,9 @@ pub struct Options {
     pub am_server: bool,
     pub pushing: bool,
     pub local_peer: bool,
+    /// `--object-store`: this server keeps the files in an S3 bucket (objstore.rs). A client
+    /// sets it for itself when a path is `s3://`, and starts its server with it.
+    pub object_store: bool,
     /// Without `-z`, a pushing client still compresses what it sends while the link is slower
     /// than compression (`--no-auto-compress` turns it off). Local: never on the wire, and
     /// never a server's choice.
@@ -576,6 +579,7 @@ impl Default for Options {
             am_server: false,
             pushing: false,
             local_peer: false,
+            object_store: false,
             auto_compress: true,
             update: false,
             checksum: false,

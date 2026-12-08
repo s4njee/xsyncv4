@@ -447,6 +447,12 @@ fn ids() -> &'static Ids {
     })
 }
 
+/// This process's effective user and group ids.
+pub fn current_ids() -> (u32, u32) {
+    let ids = ids();
+    (ids.uid, ids.gid)
+}
+
 /// Whether `fd` has something to read (or has closed) within `milliseconds`.
 pub fn readable_within(fd: c_int, milliseconds: c_int) -> io::Result<bool> {
     let mut entry = PollFd { fd, events: POLLIN, revents: 0 };

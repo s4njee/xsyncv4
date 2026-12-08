@@ -45,6 +45,7 @@ pub(crate) fn record_deleted(deleted: u64) {
 mod event;
 mod file;
 mod hardlink;
+pub mod objstore;
 mod outbox;
 mod receiver;
 mod sender;

@@ -137,6 +137,7 @@ impl Cli {
             "ignore-times" => self.options.ignore_times = on,
             "8-bit-output" => self.options.raw_names = on,
             "local-peer" => self.options.local_peer = on,
+            "object-store" => self.options.object_store = on,
             // Accepted no-ops that C++ also accepts: their behaviour is intrinsic
             // to this engine, so there is nothing to switch off.
             "fallback" => self.fallback = Some(on),
@@ -623,6 +624,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "partial"
                 | "8-bit-output"
                 | "local-peer"
+                | "object-store"
                 | "whole-file"
                 | "W"
                 | "S"
@@ -877,8 +879,16 @@ fn parse_iroh(rest: &[u8]) -> RemoteSpec {
     RemoteSpec { remote: true, host: id.to_vec(), path, iroh: true }
 }
 
+/// `s3://BUCKET/PREFIX`: object storage (F12), which objstore.rs serves.
+pub fn object_url(arg: &OsStr) -> bool {
+    arg.as_bytes().starts_with(b"s3://")
+}
+
 pub fn parse_remote(arg: &OsStr) -> RemoteSpec {
     let bytes = arg.as_bytes();
+    if object_url(arg) {
+        return RemoteSpec { remote: true, host: Vec::new(), path: bytes.to_vec(), iroh: false };
+    }
     if bytes.starts_with(b"rsync://") {
         return RemoteSpec { remote: true, host: Vec::new(), path: Vec::new(), iroh: false };
     }

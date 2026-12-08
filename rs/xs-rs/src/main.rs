@@ -24,6 +24,7 @@ mod protocol;
 mod registry;
 mod relay;
 mod resume;
+mod s3;
 mod scan;
 mod remote;
 mod signals;
@@ -283,6 +284,38 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     features
 }
 
+/// What an `s3://` address may be part of: a push of local sources into it, or a pull of
+/// it alone into a local directory.
+fn object_store_usage(cli: &cli::Cli, specs: &[cli::RemoteSpec]) -> Result<(), String> {
+    let objects: Vec<bool> = cli.paths.iter().map(|path| cli::object_url(path)).collect();
+    let last = objects.len() - 1;
+    if cli.options.list_only {
+        return Err("listing an s3:// address is not supported yet".into());
+    }
+    let others_local = specs.iter().zip(&objects).all(|(spec, &object)| object || !spec.remote);
+    if !others_local {
+        return Err("an s3:// address can be copied to or from local paths only".into());
+    }
+    if objects[last] {
+        if objects[..last].iter().any(|&object| object) {
+            return Err("copying from one s3:// address to another is not supported".into());
+        }
+    } else if last != 1 || !objects[0] {
+        return Err("copy from one s3:// address at a time: xs-rs s3://BUCKET/PREFIX/ DEST".into());
+    }
+    if cli.options.relative || cli.options.files_from_set {
+        return Err("--relative and --files-from do not work with an s3:// address yet".into());
+    }
+    if cli.watch || cli.watch_child {
+        return Err("--watch does not work with an s3:// address yet".into());
+    }
+    if cli.options.journal {
+        // The journal's mark is kept by the receiver, which a bucket cannot do yet.
+        return Err("--journal does not work with an s3:// address yet".into());
+    }
+    Ok(())
+}
+
 /// `--journal` asks the source's filesystem what changed, so it runs where the source is,
 /// on one source directory whose contents are the destination's.
 fn journal_usage(cli: &cli::Cli, push: bool) -> Result<(), String> {
@@ -530,6 +563,10 @@ fn server<R: Read, W: Write + Send + 'static>(
         // `--direct` (F9) needs the address the client reached this server at.
         supported |= feature::DIRECT_TCP;
     }
+    if server_options.object_store {
+        // F12: what a bucket can keep, and nothing else.
+        supported = transfer::objstore::FEATURES;
+    }
     let features = hello.features & supported;
     if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
         write_message(&mut writer, msg_kind::FATAL, 2, "protocol error: xattr streaming requires xattr metadata")?;
@@ -625,6 +662,18 @@ fn server<R: Read, W: Write + Send + 'static>(
         direct_streams = connect_for_relay(&mut input, &mut writer, features, control.keepalive_enabled(), hello.role == b'S')?;
     }
 
+    if server_options.object_store {
+        let Some(url) = hello.paths.first().filter(|_| hello.paths.len() == 1) else {
+            write_message(&mut writer, msg_kind::FATAL, 1, "an object store serves one s3:// address")?;
+            writer.flush()?;
+            return Ok(1);
+        };
+        return if hello.role == b'R' {
+            transfer::objstore::receive(&mut input, writer, &hello.options, features, url, control)
+        } else {
+            transfer::objstore::send(&mut input, writer, &hello.options, features, url, control)
+        };
+    }
     if list_only {
         let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
         listing::serve(&mut writer, &sources, &hello.options, features)
@@ -883,7 +932,8 @@ fn require_pq_of_helper(command: &mut Command, cli: &cli::Cli) {
 fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Result<Child> {
     if local {
         let mut command = Command::new(std::env::current_exe()?);
-        command.arg("--server").arg("--local-peer");
+        // An object store (F12) pushes and pulls as a remote server does: no --local-peer.
+        command.arg("--server").arg(if cli.options.object_store { "--object-store" } else { "--local-peer" });
         if cli.options.ownership.requested() {
             let mut value = cli.options.ownership.user.clone();
             if cli.options.ownership.group_set {
@@ -1352,8 +1402,26 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "a listing's sources must be all local or all remote"));
         }
     }
+    // F12: an s3:// end is served by `xs-rs --server --object-store`, started here.
+    let object_store = cli.paths.iter().any(|path| cli::object_url(path));
+    if object_store {
+        if let Err(text) = object_store_usage(cli, &specs) {
+            eprintln!("xs-rs: {text}");
+            return Ok(1);
+        }
+        // rsync has no way to reach a bucket.
+        cli.fallback = Some(false);
+        cli.options.object_store = true;
+        cli.options.dest_index = false;
+        if cli.options.direct {
+            if cli.verbose >= 0 {
+                eprintln!("xs-rs: --direct is for a remote host over ssh; ignored for an s3:// address");
+            }
+            cli.options.direct = false;
+        }
+    }
     // F11: both ends on other hosts. rsync refuses this; relay.rs runs one server on each.
-    let between_hosts = !list_only && remote_indices.len() > 1 && specs.last().is_some_and(|spec| spec.remote);
+    let between_hosts = !object_store && !list_only && remote_indices.len() > 1 && specs.last().is_some_and(|spec| spec.remote);
     let push = !list_only && !between_hosts && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
     // `iroh:ID/PATH` (F8): xs-helper carries the session, so there is no remote shell to name
     // and no rsync to fall back to.
@@ -1434,13 +1502,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     let role = if push { b'R' } else { b'S' };
     cli.options.pushing = push;
-    if !local {
+    if !local && !object_store {
         DataStreams::for_client()?;
     }
     let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
 
     let advertised = client_advertised(&cli.options, cli.verbose, role);
-    let mut peer = match open_peer(cli, &host, local, iroh, role, &hello_paths, advertised, &files_content)? {
+    let mut peer = match open_peer(cli, &host, local || object_store, iroh, role, &hello_paths, advertised, &files_content)? {
         Ok(peer) => peer,
         Err(code) => return Ok(code),
     };

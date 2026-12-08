@@ -39,8 +39,18 @@ const LONG_WITH_VALUE: &[&str] = &[
 ];
 
 /// Long options rsync does not have: dropped, with their value.
-const XS_ONLY: &[&str] =
-    &["jobs", "atomic", "clone", "fallback", "auto-compress", "local-peer", "direct", "direct-port", "require-pq"];
+const XS_ONLY: &[&str] = &[
+    "jobs",
+    "atomic",
+    "clone",
+    "fallback",
+    "auto-compress",
+    "local-peer",
+    "object-store",
+    "direct",
+    "direct-port",
+    "require-pq",
+];
 
 /// The arguments to give rsync: `args` without xs-rs's own options, `--progress=json` as
 /// plain `--progress` (refused separately), and `-j` taken out of short-option bundles.

@@ -66,7 +66,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Remote to remote | `hostA:src/ hostB:dst/`, with `--direct` to skip this machine | Available | rsync refuses it. Your machine starts a sender on A and a receiver on B and passes everything between them, so the file data goes through it. With `--direct`, B connects to A and the data goes from host to host, falling back to your machine if B cannot reach A. See [transports.md](transports.md#between-two-hosts) |
 | Archives as source or destination | `src/ host:backup.tar.zst` | Planned (F21) | The C++ engine packed archives |
 | Block devices and disk images | | Planned (F23) | Sparse-aware, with delta against the previous image |
-| Object storage (S3-compatible) | | Planned (F12) | |
+| Object storage (S3-compatible) | `xs-rs -a src/ s3://bucket/prefix/`, and back with `xs-rs -a s3://bucket/prefix/ dst/` | Available | AWS S3, or another S3 service through `AWS_ENDPOINT_URL_S3`; credentials as the AWS tools read them. Later runs upload only what changed; `--delete`, filters, `-n`, `-c` and progress work. Modes, nanosecond mtimes, owners and symlinks go in object metadata (rclone's names), directories in an index object. No hard links, xattrs, ACLs or delta. See [object-storage.md](object-storage.md) |
 
 ## 2. Choosing what to copy
 

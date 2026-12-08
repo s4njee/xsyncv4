@@ -30,9 +30,9 @@ use super::event::progress_ack;
 use super::msg_code;
 use super::outbox::{send_fatal, FrameOut, FrameTx};
 
-mod data;
+pub(super) mod data;
 mod delete;
-mod dir;
+pub(super) mod dir;
 mod index;
 
 use data::{

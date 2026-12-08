@@ -75,7 +75,7 @@ pub(super) fn data_job(r: &Receiving, payload: Vec<u8>) -> io::Result<()> {
 
 /// A DATA frame's records, decompressed if they were and checked against their XXH3-64,
 /// and where in the buffer they start. Uncompressed records stay where they arrived.
-pub(super) fn decode_data(payload: Vec<u8>, features: u64) -> io::Result<(Arc<Vec<u8>>, usize)> {
+pub(in crate::transfer) fn decode_data(payload: Vec<u8>, features: u64) -> io::Result<(Arc<Vec<u8>>, usize)> {
     if payload.len() < 9 {
         return bad("protocol error: short DATA frame");
     }

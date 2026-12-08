@@ -203,6 +203,7 @@ xs-rs -a --bwlimit=20M --timeout=60 src/ host:/dst/
 xs-rs -a -j 8 src/ dst/                      # pin the worker count
 xs-rs -r host:/srv/www/                      # one path and no destination lists it, as rsync's ls -l
 xs-rs -a --direct nas:/data/ vps:/backup/    # between two hosts, which rsync refuses; --direct sends host to host
+xs-rs -a --delete photos/ s3://bucket/photos/ # to S3 or an S3-compatible service, and back with s3://bucket/photos/ photos/
 ```
 
 ### Options
@@ -223,6 +224,7 @@ xs-rs -a --direct nas:/data/ vps:/backup/    # between two hosts, which rsync re
 | `--watch`, `--watch-delay=SECONDS` | copy once, then keep copying what changes in the source until stopped (Linux, inotify); see [docs/watch.md](docs/watch.md) |
 | `--direct`, `--direct-port=N` | over ssh, send the file data on several encrypted TCP connections of its own, so one ssh encryption thread is no longer the limit; falls back to ssh if they cannot connect; see [docs/transports.md](docs/transports.md#direct-tcp-beside-ssh) |
 | `--require-pq` | refuse a connection whose key exchange is not post-quantum (ssh's ML-KEM or NTRU Prime hybrids, iroh's X25519MLKEM768), instead of using it when both ends happen to have it; see [docs/transports.md](docs/transports.md#post-quantum-key-exchange) |
+| `s3://BUCKET/PREFIX` | copy to or from S3 or an S3-compatible service, with credentials as the AWS tools read them; see [docs/object-storage.md](docs/object-storage.md) |
 | `iroh:ID/PATH`, `iroh:ID:PATH` | reach a machine by its public key over iroh (QUIC, through NAT or a relay) with `xs-helper` on both ends; see [docs/transports.md](docs/transports.md) |
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal: pip-style bars in Evangelion NERV colors, per file and for the whole transfer; `NO_COLOR` turns color off), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
