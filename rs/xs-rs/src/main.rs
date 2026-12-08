@@ -6,6 +6,7 @@ mod acls;
 mod cli;
 mod compression;
 mod config;
+mod crypto;
 mod delta;
 mod direct;
 mod errors;
@@ -192,6 +193,7 @@ const SUPPORTED: u64 = feature::CORE
     | feature::JOURNAL
     | feature::DEST_INDEX
     | feature::DIRECT_RELAY
+    | feature::DIRECT_SUITES
     | feature::TOTALS;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
@@ -756,9 +758,11 @@ fn serve_direct<R: Read, W: Write>(
     if frame.kind != frame_type::DIRECT_REQUEST {
         return protocol::bad("protocol error: expected a direct request");
     }
-    let (streams, port) = direct::decode_request(&frame.payload)?;
+    let (streams, port, client_aes) = direct::decode_request(&frame.payload)?;
+    // The AEAD: by both ends' hardware when the client said (DIRECT_SUITES), else AES-256-GCM.
+    let aead = client_aes.map_or(crypto::Aead::Aes256Gcm, |client_aes| crypto::Aead::choose(crypto::aes_hardware(), client_aes));
     let listening = match direct::server_address() {
-        Some(address) => match direct::listen(address, port, streams) {
+        Some(address) => match direct::listen(address, port, streams, aead, client_aes.is_some()) {
             Ok(listening) => Some(listening),
             Err(error) => {
                 eprintln!(
@@ -836,7 +840,8 @@ fn request_direct<R: Read, W: Write>(
     sending: bool,
 ) -> io::Result<Result<direct::Streams, xs_wire::Message>> {
     let streams = (parallel::sender_jobs(cli.options.jobs) as u32).min(direct::MAX_STREAMS);
-    xs_wire::write_frame(output, frame_type::DIRECT_REQUEST, &direct::encode_request(streams, cli.options.direct_port))?;
+    let aes = (features & feature::DIRECT_SUITES != 0).then(crypto::aes_hardware);
+    xs_wire::write_frame(output, frame_type::DIRECT_REQUEST, &direct::encode_request(streams, cli.options.direct_port, aes))?;
     output.flush()?;
     let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
         return protocol::bad("connection closed before the direct offer");
@@ -860,8 +865,9 @@ fn request_direct<R: Read, W: Write>(
         Ok(direct_streams) => {
             if cli.verbose > 1 {
                 eprintln!(
-                    "xs-rs: --direct: file data on {streams} TCP connections to {}",
-                    offer.address.map_or_else(String::new, |a| a.to_string())
+                    "xs-rs: --direct: file data on {streams} TCP connections to {}, sealed with {}",
+                    offer.address.map_or_else(String::new, |a| a.to_string()),
+                    offer.aead.name()
                 );
             }
             Ok(Ok(direct_streams))

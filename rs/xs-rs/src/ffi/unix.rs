@@ -402,6 +402,22 @@ pub fn inheritable(fd: c_int, keep: bool) -> io::Result<()> {
     }
 }
 
+/// Linux: no core dump and no ptrace by other processes of this user while a key is held
+/// (`PR_SET_DUMPABLE` 0; backlog-crypto K25). Elsewhere nothing: macOS and the BSDs have no
+/// per-process switch, and their core dumps are off by default. XS_DUMPABLE=1 skips it, for
+/// profiling or debugging a transfer with perf, strace or gdb as the same user.
+pub fn keep_secrets_out_of_dumps() {
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("XS_DUMPABLE").is_none_or(|value| value != "1") {
+        extern "C" {
+            fn prctl(option: c_int, ...) -> c_int;
+        }
+        const PR_SET_DUMPABLE: c_int = 4;
+        // SAFETY: PR_SET_DUMPABLE takes one integer argument.
+        unsafe { prctl(PR_SET_DUMPABLE, 0 as std::ffi::c_ulong) };
+    }
+}
+
 pub fn is_root() -> bool {
     ids().uid == 0
 }

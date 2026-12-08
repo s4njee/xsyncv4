@@ -156,6 +156,23 @@ F8, F9 and F10 each take xs-rs off ssh for some or all of the bytes, so each one
   - The post-quantum task on that branch moves iroh and xs-blast to `aws-lc-rs`. Moving `--direct` with them leaves one library.
   - aws-lc-sys needs cmake and a C compiler, so check the aarch64 zigbuild and the Mac build.
 - **Size.** S to decide; the cost lands in the first feature that uses it.
+- **Status (2026-12-08): done.** Decided as recommended: aws-lc-rs, and rustls on aws-lc-rs.
+  - **Built:**
+    - xs-rs moved off `ring`. `--direct`'s AEAD and randomness, and S3's SigV4 (SHA-256, HMAC), use aws-lc-rs.
+    - ureq is built with `rustls-no-provider` and given the aws-lc-rs provider, with X25519MLKEM768 first (`crypto::tls_provider`), so S3's HTTPS offers the post-quantum hybrid too.
+    - `cargo tree --workspace --target all -i ring` is empty.
+    - `rs/xs-rs/src/crypto.rs` holds the table of algorithms (K32's start), AES detection, the AEAD choice, randomness and key wiping.
+    - The Windows CI job installs NASM, which aws-lc-sys needs on MSVC.
+  - **Tested:**
+    - The full xs-rs suite (270 tests).
+    - A signed, read-only S3 listing against AWS, through the new TLS provider.
+    - Cross-builds with zig: aarch64 Linux, Windows x86_64-gnu (the release `.exe` links only system DLLs) and x86_64 musl.
+    - clippy with warnings as errors, for Linux and the Windows target.
+  - **Not done:**
+    - The release workflow's `musl-gcc` builds and macOS have not been built with aws-lc yet.
+    - The MSVC build with NASM has not run (it needs a push).
+    - aws-lc's FIPS build is not enabled.
+  - **Docs:** [docs/adr/0001-crypto-library.md](docs/adr/0001-crypto-library.md), docs/crypto.md §1, §2, §7.5, §8.
 
 ### K9. Direct TCP keyed over ssh (F9)
 
@@ -195,6 +212,10 @@ The original sketch:
   - A firewall that drops the connection must fall back to ssh, not to clear text.
 - **Links.** F9, NET-4 on `mount/serve-fs` (which waits on a LAN measurement of ssh first).
 - **Size.** M for one stream.
+- **Status (2026-12-08):** done, apart from the items below.
+  - **Done:** ChaCha20-Poly1305 without AES hardware (K38), and the library choice (K8, aws-lc-rs).
+  - **Rekey limits:** not needed at today's scale. Each stream's 64-bit counter and 256 KiB records allow far more data under one key than AES-GCM's usual bound of 2³² records (1 PiB). The key is never reused across transfers, so F19 restarts get a fresh one.
+  - **Still open:** K10's per-stream keys.
 
 ### K10. Several streams, one session
 
@@ -371,6 +392,15 @@ xs-rs trusts the remote end with the data, which is fine. It should not trust it
   - They never reach argv, the environment, logs, `--progress=json`, core dumps (`prctl(PR_SET_DUMPABLE, 0)` while keys are held) or the app protocol.
   - Extend G-06's rule, "no secret argv or event logs", to every new secret.
 - **Size.** S per feature.
+- **Status (2026-12-08): done for `--direct`'s key.**
+  - **Built:**
+    - While a transfer holds the key, the process calls `prctl(PR_SET_DUMPABLE, 0)` on Linux: no core dump, and no ptrace by the same user. `XS_DUMPABLE=1` skips it, for profiling.
+    - The key bytes in the offer are wiped with volatile writes when it is dropped (`crypto::wipe`).
+    - The key reaches no argv, environment, log or JSON. It travels only inside ssh, in DIRECT_OFFER.
+  - **Not done:**
+    - `mlock`: the key lives in aws-lc's own structures, which xs-rs cannot lock.
+    - xs-helper's key for `XS_HELPER_TCP=aes`.
+    - The secrets of later features (F7).
 
 ### K26. Keys held in hardware
 
@@ -515,6 +545,19 @@ Check these about twice a year, and adjust the docs:
   - The lab3 writeup measured iroh/QUIC from a Pi 4 at 24–28 MB/s, against 72–89 MB/s for ssh with ChaCha20.
   - On that host AES-GCM runs at 58 MB/s per core and ChaCha20 at 268 MB/s (docs/crypto.md §3).
 - **Size.** S.
+- **Status (2026-12-08): done for `--direct`.** iroh and `XS_HELPER_TCP=aes` are not done.
+  - **Built:**
+    - A new HELLO feature bit, `DIRECT_SUITES` (1<<52). With it, the client's DIRECT_REQUEST says whether it has AES instructions, and DIRECT_OFFER names the AEAD the server chose: AES-256-GCM when both ends have AES, ChaCha20-Poly1305 otherwise (`crypto::Aead::choose`).
+    - Without the bit, the messages are byte for byte the old ones, and the AEAD is AES-256-GCM.
+    - AES detection (`crypto::aes_hardware`) needs AES-NI with PCLMULQDQ on x86, or AES with PMULL on ARMv8. `XS_AES_HARDWARE=0|1` overrides it.
+    - A copy between two hosts asks for ChaCha20, since the client cannot see the receiving host's hardware.
+    - `-vv` names the AEAD.
+  - **Tested:**
+    - Unit tests: the choice, the request and offer encodings old and new, and both AEADs over real sockets.
+    - `tests/direct.rs`: `the_aead_follows_the_hardware`, four cases, push and pull.
+    - Measured on orion (Pi 4) and apollo (Ryzen): orion chose ChaCha20 and used 2.5× less CPU than forced AES-GCM; apollo chose AES-GCM. Both tables are in docs/crypto.md §3.
+  - **Not done:** iroh's rustls cipher order and `XS_HELPER_TCP=aes` on a host without AES. Both are in xs-helper and still AES-only for TCP. QUIC's order on a Pi 4 has not been checked.
+  - **Docs:** docs/transports.md (How safe it is), docs/crypto.md §2, §3, §7.5, docs/features.md.
 
 ### K39. Guard the plain-text mode
 

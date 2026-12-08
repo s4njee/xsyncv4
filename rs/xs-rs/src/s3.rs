@@ -1,5 +1,5 @@
 //! A small client for S3-compatible object storage (F12): AWS Signature Version 4 on
-//! `ring`, HTTPS through `ureq`. It does what objstore.rs needs and nothing more: list a
+//! `aws-lc-rs`, HTTPS through `ureq` with rustls on `aws-lc-rs`. It does what objstore.rs needs and nothing more: list a
 //! prefix, read an object or a range of one, write one (whole or in parts), and delete.
 //!
 //! Credentials come from the environment (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
@@ -13,7 +13,7 @@ use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ring::{digest, hmac};
+use aws_lc_rs::{digest, hmac};
 use ureq::http;
 
 /// Where a transfer reads or writes: `s3://BUCKET/PREFIX`.
@@ -123,6 +123,12 @@ impl Client {
             .timeout_per_write(Some(Duration::from_secs(30)))
             .max_idle_connections_per_host(64)
             .user_agent("xs-rs")
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(crate::crypto::tls_provider())
+                    .build(),
+            )
             .build();
         let agent: ureq::Agent = config.into();
         let mut client = match endpoint {

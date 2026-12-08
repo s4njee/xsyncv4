@@ -142,12 +142,17 @@ line says why and ends with `file data stays on ssh`:
 
 - **The key never crosses the network in the clear.** It travels inside ssh and is new for
   every transfer.
-- **Every chunk of file data is sealed with AES-256-GCM.** A changed, reordered, replayed or
-  missing chunk stops the transfer with an error. A connection that someone cuts cannot pass
+- **Every chunk of file data is sealed,** with AES-256-GCM when both machines have AES
+  instructions, and with ChaCha20-Poly1305 when either lacks them (a Raspberry Pi 4 or
+  older ARM board), where AES costs 2.5 times the CPU. `-vv` says which. Between two hosts
+  it is ChaCha20-Poly1305, since your machine cannot see the receiving host's hardware. A changed,
+  reordered, replayed or missing chunk stops the transfer with an error. A connection that someone cuts cannot pass
   for one that finished: each connection ends with a sealed end mark.
 - **Only the connections that prove the key are used.** A port scanner, another program on
   that port, or a stranger who guesses the port is dropped. The port is open only while the
   connections are being set up, at most 10 seconds, and is then closed.
+- **The key is kept out of crash dumps** on Linux while the transfer holds it, and wiped
+  afterwards. Profiling the transfer with `perf` or `strace` needs `XS_DUMPABLE=1`.
 - **What an observer still sees** is what they see with ssh: that the two machines talk, how
   much, and when. They now also see the extra connections and their port.
 

@@ -210,6 +210,9 @@ pub fn is_root() -> bool {
     false
 }
 
+/// Windows writes no core dumps of its own; nothing to do.
+pub fn keep_secrets_out_of_dumps() {}
+
 pub fn effective_uid() -> u32 {
     0
 }

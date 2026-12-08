@@ -31,6 +31,7 @@ const ONE_SIDED: u64 = feature::PROGRESS_ACK
     | feature::DRY_RUN
     | feature::DIRECT_TCP
     | feature::DIRECT_RELAY
+    | feature::DIRECT_SUITES
     | feature::TOTALS;
 
 /// Bits a relayed transfer never asks for: the journal and the transport's own data pipes
@@ -58,9 +59,9 @@ pub(crate) fn run(cli: &mut cli::Cli, specs: &[cli::RemoteSpec], files_content: 
 
     let receiving = crate::client_advertised(&cli.options, cli.verbose, b'R') & !NOT_RELAYED
         | feature::TOTALS
-        | if direct { feature::DIRECT_RELAY } else { 0 };
-    let sending =
-        crate::client_advertised(&cli.options, cli.verbose, b'S') & !NOT_RELAYED | if direct { feature::DIRECT_TCP } else { 0 };
+        | if direct { feature::DIRECT_RELAY | feature::DIRECT_SUITES } else { 0 };
+    let sending = crate::client_advertised(&cli.options, cli.verbose, b'S') & !NOT_RELAYED
+        | if direct { feature::DIRECT_TCP | feature::DIRECT_SUITES } else { 0 };
     let dest_paths = [crate::os::os_string(dest.path.clone())];
     let source_paths: Vec<OsString> = sources.iter().map(|spec| crate::os::os_string(spec.path.clone())).collect();
 
@@ -199,11 +200,15 @@ fn connect_direct(cli: &cli::Cli, sender: &mut Peer, receiver: &mut Peer) -> io:
     let offering = sender.features & feature::DIRECT_TCP != 0;
     let connecting = receiver.features & feature::DIRECT_RELAY != 0;
     let streams = (parallel::sender_jobs(cli.options.jobs) as u32).min(direct::MAX_STREAMS);
+    // The AEAD can be chosen only when both servers know DIRECT_SUITES: the receiver must read
+    // the offer's AEAD. This client does not know the receiver's hardware, so it says "no AES",
+    // and the sender chooses ChaCha20-Poly1305, which no host finds slow (backlog-crypto K38).
+    let suites = sender.features & receiver.features & feature::DIRECT_SUITES != 0;
     let offer = if offering {
         xs_wire::write_frame(
             &mut sender.output,
             frame_type::DIRECT_REQUEST,
-            &direct::encode_request(streams, cli.options.direct_port),
+            &direct::encode_request(streams, cli.options.direct_port, suites.then_some(false)),
         )?;
         sender.output.flush()?;
         match answer(sender, frame_type::DIRECT_OFFER)? {

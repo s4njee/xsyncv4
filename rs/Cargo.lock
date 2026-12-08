@@ -2381,7 +2381,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -3779,7 +3778,8 @@ dependencies = [
 name = "xs-rs"
 version = "0.1.0"
 dependencies = [
- "ring",
+ "aws-lc-rs",
+ "rustls",
  "ureq",
  "xs-wire",
 ]

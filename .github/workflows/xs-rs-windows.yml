@@ -35,6 +35,11 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
+      - name: NASM for aws-lc (the crypto library, backlog-crypto K8)
+        # aws-lc-sys assembles its x86-64 code with NASM on MSVC; without it the build stops.
+        run: |
+          choco install nasm --no-progress -y
+          "C:\Program Files\NASM" >> $env:GITHUB_PATH
       - name: zstd and xxHash from third_party
         # The archives the release builds use, checked against third_party/manifest.json, built as
         # static libraries with MSVC; build.rs links them from XS_RS_STATIC_LIB_DIR.

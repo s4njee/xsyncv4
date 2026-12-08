@@ -188,6 +188,10 @@ pub mod feature {
     /// xs-rs only: the receiving server sends its counts in a TOTALS frame before DONE, for a
     /// client copying between two hosts (F11), which sees neither end's files.
     pub const TOTALS: u64 = 1 << 51;
+    /// xs-rs only, with DIRECT_TCP or DIRECT_RELAY: the direct request says whether the connecting
+    /// end has AES instructions, and the offer names the AEAD the server chose (AES-256-GCM where
+    /// both have them, ChaCha20-Poly1305 otherwise; backlog-crypto K38). Without it, AES-256-GCM.
+    pub const DIRECT_SUITES: u64 = 1 << 52;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

@@ -9,10 +9,13 @@ build = "build.rs"
 
 [dependencies]
 xs-wire = { path = "../xs-wire" }
-# `--direct` (direct.rs): AES-256-GCM and the system's randomness, as xs-helper uses them.
-ring = "=0.17.14"
-# Object storage (s3.rs): HTTPS with rustls on ring, and the web PKI roots.
-ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+# The one crypto library (backlog-crypto K8, docs/adr/0001-crypto-library.md), as xs-helper and
+# xs-blast use it: `--direct`'s AEADs and randomness (direct.rs), S3's SHA-256 and HMAC (s3.rs),
+# and the provider under rustls for S3's HTTPS.
+aws-lc-rs = "=1.19.0"
+rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# Object storage (s3.rs): HTTPS with rustls on aws-lc-rs (not ureq's default, ring), and the web PKI roots.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [[bin]]
 name = "xs-rs"

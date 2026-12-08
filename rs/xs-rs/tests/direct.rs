@@ -50,7 +50,12 @@ impl Lab {
 
     /// `xs-rs -a ARGS` from `from` to `to`, either of which may be `fake:PATH`.
     fn run(&self, args: &[&str], from: &str, to: &str, ssh_connection: Option<&str>) -> Output {
+        self.run_env(args, from, to, ssh_connection, &[])
+    }
+
+    fn run_env(&self, args: &[&str], from: &str, to: &str, ssh_connection: Option<&str>, env: &[(&str, &str)]) -> Output {
         let mut command = Command::new(xs_rs());
+        command.envs(env.iter().copied());
         command
             .arg("-a")
             .args(args)
@@ -106,6 +111,26 @@ fn a_push_sends_file_data_on_direct_connections() {
     assert!(output.status.success(), "{}", stderr(&output));
     assert!(stderr(&output).contains("file data on 4 TCP connections to 127.0.0.1"), "{}", stderr(&output));
     lab.assert_copied();
+}
+
+/// K38: ChaCha20-Poly1305 when an end has no AES instructions, AES-256-GCM when both do. Both
+/// ends here read XS_AES_HARDWARE, which fakessh passes to the "remote".
+#[test]
+fn the_aead_follows_the_hardware() {
+    for (aes, aead) in [("0", "ChaCha20-Poly1305"), ("1", "AES-256-GCM")] {
+        for push in [true, false] {
+            let lab = Lab::new(if push { "aead-push" } else { "aead-pull" });
+            let (from, to) = if push {
+                (format!("{}/", lab.src.display()), format!("fake:{}/", lab.dst.display()))
+            } else {
+                (format!("fake:{}/", lab.src.display()), format!("{}/", lab.dst.display()))
+            };
+            let output = lab.run_env(&["--direct", "-vv"], &from, &to, Some(LOOPBACK), &[("XS_AES_HARDWARE", aes)]);
+            assert!(output.status.success(), "{}", stderr(&output));
+            assert!(stderr(&output).contains(&format!("sealed with {aead}")), "{}", stderr(&output));
+            lab.assert_copied();
+        }
+    }
 }
 
 #[test]

@@ -1,5 +1,6 @@
 //! `--direct` (F9): file data on TCP connections of its own, beside the ssh session that
-//! started the transfer, sealed with AES-256-GCM.
+//! started the transfer, sealed with AES-256-GCM, or ChaCha20-Poly1305 where an end has no AES
+//! instructions (crypto.rs, `Aead::choose`).
 //!
 //! ssh stays the authentication and the control channel: it starts the server, carries the
 //! listings, requests and every other frame, and is where the two ends agree on the data
@@ -8,7 +9,9 @@
 //! 1. The client asks (`DIRECT_REQUEST`: how many streams, and a port or 0).
 //! 2. The server listens on the address the ssh connection reached it at (`SSH_CONNECTION`)
 //!    and answers inside ssh (`DIRECT_OFFER`): that address, the port, and a fresh random
-//!    256-bit key for this transfer alone. Port 0 means it declined.
+//!    256-bit key for this transfer alone. Port 0 means it declined. With `DIRECT_SUITES`,
+//!    the request also says whether the connecting end has AES instructions, and the offer
+//!    names the AEAD the server chose; without, both use AES-256-GCM.
 //! 3. The client opens one connection per stream. On each it says the stream's index in
 //!    clear, then sends a hello sealed with the key; the server answers with a sealed ack.
 //!    Each side proves it holds the key before anything else is trusted, so a connection
@@ -30,7 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, AES_256_GCM};
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, UnboundKey};
+
+use crate::crypto::Aead;
 use xs_wire::{Decoder, Encoder};
 
 /// The most a record carries: what one write of the stream's 256 KiB buffer hands over.
@@ -68,8 +73,8 @@ fn nonce(way: Way, index: u8, counter: u64) -> Nonce {
     Nonce::assume_unique_for_key(bytes)
 }
 
-fn key_from(bytes: &[u8; 32]) -> Arc<LessSafeKey> {
-    Arc::new(LessSafeKey::new(UnboundKey::new(&AES_256_GCM, bytes).expect("a 32-byte key")))
+fn key_from(bytes: &[u8; 32], aead: Aead) -> Arc<LessSafeKey> {
+    Arc::new(LessSafeKey::new(UnboundKey::new(aead.algorithm(), bytes).expect("a 32-byte key")))
 }
 
 fn sealed(key: &LessSafeKey, way: Way, index: u8, counter: u64, kind: u8, body: &[u8]) -> io::Result<Vec<u8>> {
@@ -227,35 +232,42 @@ pub struct Streams {
     pub readers: Vec<SealedReader>,
 }
 
-/// `DIRECT_REQUEST`: how many streams the client wants, and the port it asks the server to
-/// listen on (0: any).
-pub fn encode_request(streams: u32, port: u16) -> Vec<u8> {
+/// `DIRECT_REQUEST`: how many streams the client wants, the port it asks the server to
+/// listen on (0: any), and with `DIRECT_SUITES` whether the connecting end has AES instructions.
+pub fn encode_request(streams: u32, port: u16, aes: Option<bool>) -> Vec<u8> {
     let mut e = Encoder::new();
     e.var(u64::from(streams)).var(u64::from(port));
+    if let Some(aes) = aes {
+        e.var(u64::from(aes));
+    }
     e.bytes
 }
 
-pub fn decode_request(payload: &[u8]) -> io::Result<(u32, u16)> {
+pub fn decode_request(payload: &[u8]) -> io::Result<(u32, u16, Option<bool>)> {
     let mut d = Decoder::new(payload);
-    let bad = |_| io::Error::new(io::ErrorKind::InvalidData, "protocol error: malformed direct request");
-    let streams = d.var().map_err(bad)?;
-    let port = d.var().map_err(bad)?;
-    if !d.is_empty() || streams == 0 || streams > u64::from(MAX_STREAMS) || port > u64::from(u16::MAX) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "protocol error: malformed direct request"));
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "protocol error: malformed direct request");
+    let streams = d.var().map_err(|_| bad())?;
+    let port = d.var().map_err(|_| bad())?;
+    let aes = if d.is_empty() { None } else { Some(d.var().map_err(|_| bad())?) };
+    if !d.is_empty() || streams == 0 || streams > u64::from(MAX_STREAMS) || port > u64::from(u16::MAX) || aes.is_some_and(|aes| aes > 1) {
+        return Err(bad());
     }
-    Ok((streams as u32, port as u16))
+    Ok((streams as u32, port as u16, aes.map(|aes| aes == 1)))
 }
 
-/// `DIRECT_OFFER`: where to connect, and the key; port 0 declines.
+/// `DIRECT_OFFER`: where to connect, the key, and the AEAD; port 0 declines. The AEAD is on
+/// the wire only when the request asked (`suites`); without it, AES-256-GCM.
 pub struct Offer {
     pub address: Option<IpAddr>,
     pub port: u16,
     pub key: [u8; 32],
+    pub aead: Aead,
+    pub suites: bool,
 }
 
 impl Offer {
     pub fn declined() -> Offer {
-        Offer { address: None, port: 0, key: [0; 32] }
+        Offer { address: None, port: 0, key: [0; 32], aead: Aead::Aes256Gcm, suites: false }
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -263,6 +275,9 @@ impl Offer {
         e.str(self.address.map(|address| address.to_string()).unwrap_or_default().as_bytes())
             .var(u64::from(self.port))
             .raw(&self.key);
+        if self.suites {
+            e.var(self.aead as u64);
+        }
         e.bytes
     }
 
@@ -272,6 +287,8 @@ impl Offer {
         let address = d.str().map_err(|_| bad())?;
         let port = d.var().map_err(|_| bad())?;
         let key: [u8; 32] = d.raw(32).map_err(|_| bad())?.try_into().map_err(|_| bad())?;
+        let suites = !d.is_empty();
+        let aead = if suites { Aead::from_id(d.var().map_err(|_| bad())?).ok_or_else(bad)? } else { Aead::Aes256Gcm };
         if !d.is_empty() || port > u64::from(u16::MAX) {
             return Err(bad());
         }
@@ -280,7 +297,14 @@ impl Offer {
         } else {
             Some(std::str::from_utf8(address).ok().and_then(|text| text.parse().ok()).ok_or_else(bad)?)
         };
-        Ok(Offer { address, port: port as u16, key })
+        Ok(Offer { address, port: port as u16, key, aead, suites })
+    }
+}
+
+impl Drop for Offer {
+    /// The key is done with once the streams hold their own (K25).
+    fn drop(&mut self) {
+        crate::crypto::wipe(&mut self.key);
     }
 }
 
@@ -291,9 +315,8 @@ pub fn server_address() -> Option<IpAddr> {
 }
 
 fn random_key() -> io::Result<[u8; 32]> {
-    use ring::rand::SecureRandom;
     let mut key = [0u8; 32];
-    ring::rand::SystemRandom::new().fill(&mut key).map_err(|_| io::Error::other("no system randomness for the direct key"))?;
+    crate::crypto::random(&mut key).map_err(|_| io::Error::other("no system randomness for the direct key"))?;
     Ok(key)
 }
 
@@ -307,21 +330,22 @@ pub struct Listening {
     key: Arc<LessSafeKey>,
 }
 
-/// Listen for `streams` connections on `port` (0: any) at `address`. The offer to send, or
-/// the reason there is none.
-pub fn listen(address: IpAddr, port: u16, streams: u32) -> io::Result<Listening> {
+/// Listen for `streams` connections on `port` (0: any) at `address`, sealed with `aead`. The
+/// offer to send (naming the AEAD when `suites`), or the reason there is none.
+pub fn listen(address: IpAddr, port: u16, streams: u32, aead: Aead, suites: bool) -> io::Result<Listening> {
     let listener = TcpListener::bind(SocketAddr::new(address, port))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port();
+    crate::ffi::keep_secrets_out_of_dumps();
     let key_bytes = random_key()?;
-    let key = key_from(&key_bytes);
+    let key = key_from(&key_bytes, aead);
     let stop = Arc::new(AtomicBool::new(false));
     let accepted: Arc<Mutex<Vec<Option<TcpStream>>>> = Arc::new(Mutex::new((0..streams).map(|_| None).collect()));
     let thread = {
         let (stop, accepted, key) = (stop.clone(), accepted.clone(), key.clone());
         std::thread::Builder::new().name("direct-accept".into()).spawn(move || accept_all(listener, &key, &accepted, &stop))?
     };
-    Ok(Listening { offer: Offer { address: Some(address), port, key: key_bytes }, stop, accepted, thread: Some(thread), key })
+    Ok(Listening { offer: Offer { address: Some(address), port, key: key_bytes, aead, suites }, stop, accepted, thread: Some(thread), key })
 }
 
 fn accept_all(listener: TcpListener, key: &Arc<LessSafeKey>, accepted: &Arc<Mutex<Vec<Option<TcpStream>>>>, stop: &AtomicBool) {
@@ -438,7 +462,8 @@ fn add(
 pub fn connect(offer: &Offer, streams: u32, sending: bool) -> io::Result<Streams> {
     let address = offer.address.ok_or_else(|| io::Error::other("the server declined"))?;
     let target = SocketAddr::new(address, offer.port);
-    let key = key_from(&offer.key);
+    crate::ffi::keep_secrets_out_of_dumps();
+    let key = key_from(&offer.key, offer.aead);
     let handshakes: Vec<io::Result<TcpStream>> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..streams)
             .map(|index| {
@@ -477,7 +502,11 @@ mod tests {
     use super::*;
 
     fn pair(sending_client: bool) -> (Streams, Streams) {
-        let listening = listen("127.0.0.1".parse().unwrap(), 0, 2).unwrap();
+        pair_with(sending_client, Aead::Aes256Gcm, false)
+    }
+
+    fn pair_with(sending_client: bool, aead: Aead, suites: bool) -> (Streams, Streams) {
+        let listening = listen("127.0.0.1".parse().unwrap(), 0, 2, aead, suites).unwrap();
         let offer = Offer::decode(&listening.offer.encode()).unwrap();
         let client = connect(&offer, 2, sending_client).unwrap();
         let server = listening.finish(true, !sending_client).unwrap();
@@ -486,8 +515,14 @@ mod tests {
 
     #[test]
     fn data_crosses_sealed_and_ends_cleanly() {
-        for sending_client in [true, false] {
-            let (client, server) = pair(sending_client);
+        for (sending_client, aead, suites) in [
+            (true, Aead::Aes256Gcm, false),
+            (false, Aead::Aes256Gcm, false),
+            (true, Aead::ChaCha20Poly1305, true),
+            (false, Aead::ChaCha20Poly1305, true),
+            (true, Aead::Aes256Gcm, true),
+        ] {
+            let (client, server) = pair_with(sending_client, aead, suites);
             let (writers, readers) =
                 if sending_client { (client.writers, server.readers) } else { (server.writers, client.readers) };
             assert_eq!((writers.len(), readers.len()), (2, 2));
@@ -537,7 +572,7 @@ mod tests {
 
     #[test]
     fn a_connection_without_the_key_is_refused() {
-        let listening = listen("127.0.0.1".parse().unwrap(), 0, 1).unwrap();
+        let listening = listen("127.0.0.1".parse().unwrap(), 0, 1, Aead::Aes256Gcm, false).unwrap();
         let mut wrong = Offer::decode(&listening.offer.encode()).unwrap();
         wrong.key[0] ^= 1;
         assert!(connect(&wrong, 1, true).is_err(), "a client with another key gets no ack");
@@ -550,12 +585,28 @@ mod tests {
 
     #[test]
     fn requests_and_offers_round_trip_and_reject_nonsense() {
-        assert_eq!(decode_request(&encode_request(4, 0)).unwrap(), (4, 0));
-        assert!(decode_request(&encode_request(0, 0)).is_err());
-        assert!(decode_request(&encode_request(MAX_STREAMS + 1, 0)).is_err());
-        let offer = Offer { address: Some("10.0.0.2".parse().unwrap()), port: 4000, key: [9; 32] };
-        let back = Offer::decode(&offer.encode()).unwrap();
-        assert_eq!((back.address, back.port, back.key), (offer.address, offer.port, offer.key));
+        assert_eq!(decode_request(&encode_request(4, 0, None)).unwrap(), (4, 0, None));
+        assert_eq!(decode_request(&encode_request(4, 9000, Some(false))).unwrap(), (4, 9000, Some(false)));
+        assert_eq!(decode_request(&encode_request(4, 0, Some(true))).unwrap(), (4, 0, Some(true)));
+        assert!(decode_request(&encode_request(0, 0, None)).is_err());
+        assert!(decode_request(&encode_request(MAX_STREAMS + 1, 0, None)).is_err());
+        let mut three = encode_request(4, 0, None);
+        three.push(2);
+        assert!(decode_request(&three).is_err(), "an AES flag other than 0 or 1");
+        for (aead, suites) in [(Aead::Aes256Gcm, false), (Aead::ChaCha20Poly1305, true), (Aead::Aes256Gcm, true)] {
+            let offer = Offer { address: Some("10.0.0.2".parse().unwrap()), port: 4000, key: [9; 32], aead, suites };
+            let back = Offer::decode(&offer.encode()).unwrap();
+            assert_eq!(
+                (back.address, back.port, back.key, back.aead, back.suites),
+                (offer.address, offer.port, offer.key, offer.aead, offer.suites)
+            );
+        }
+        // Without DIRECT_SUITES the offer is byte for byte what an older xs-rs sends.
+        let old = Offer { address: None, port: 1, key: [1; 32], aead: Aead::Aes256Gcm, suites: false }.encode();
+        assert_eq!(old.len(), 1 + 1 + 32);
+        let mut unknown = Offer { address: None, port: 1, key: [1; 32], aead: Aead::Aes256Gcm, suites: true }.encode();
+        *unknown.last_mut().unwrap() = 9;
+        assert!(Offer::decode(&unknown).is_err(), "an AEAD this side does not know");
         let declined = Offer::decode(&Offer::declined().encode()).unwrap();
         assert_eq!((declined.address, declined.port), (None, 0));
     }

@@ -12,6 +12,7 @@ The ideas for changing any of this are in [backlog-crypto.md](../backlog-crypto.
 - **Authentication is still classical.** Host and user keys are Ed25519. A future quantum computer could forge them, but only during a live connection. That is a smaller and later risk than recorded traffic.
 - **ssh picks ChaCha20-Poly1305 everywhere, even where AES-GCM is 3× cheaper.** OpenSSH lists ChaCha20 first, so the client's preference wins on hosts with AES hardware too: freya, and the Pi 5 (neo). At 1 GbE that costs CPU, not time: E3f measured AES-128-GCM at the same wall time within 2%, with 10–15% less CPU.
 - **The iroh transport on `features/f1-zfs-journal` is post-quantum.** Since ce8e9c1b its TLS 1.3 comes from rustls with the `aws-lc-rs` provider, which puts X25519MLKEM768 first, and `--require-pq` refuses a classical exchange (K4, K12). `--direct` (F9) sends its key inside ssh, so it inherits ssh's post-quantum exchange.
+- **One crypto library: aws-lc-rs.** Since K8, every primitive in the Rust workspace, and the TLS under iroh and S3, comes from aws-lc-rs (rustls's default, FIPS-validated, with ML-KEM). `ring` is gone. The decision is [docs/adr/0001-crypto-library.md](adr/0001-crypto-library.md), and every algorithm xs-rs uses is listed in `rs/xs-rs/src/crypto.rs`.
 - **The checksums inside the protocol are XXH3, which is not a cryptographic hash.** They catch bugs, bad memory and a bad decompressor, not an attacker. ssh's MAC covers the wire. Nothing stops a person who can write files into the source tree from building a collision on purpose.
 - **`--install` checks downloads against SHA-256 sums over HTTPS. There is no signature.** The sums come from the same place as the binary, so they prove the file arrived intact, not that the release is genuine.
 
@@ -34,7 +35,7 @@ The ideas for changing any of this are in [backlog-crypto.md](../backlog-crypto.
 | Build | Vendored zstd and xxHash archives | SHA-256 | release build (R-03) | Swapped source archives |
 | Lab | Staged binaries | SHA-256, checked on each host | `benchmarks/lab/stage.py` | Measuring a different build |
 
-On rs/p2 the build links only zstd and xxHash, through FFI. There are no crates.io dependencies and no crypto library.
+On rs/p2 the build links only zstd and xxHash, through FFI. There are no crates.io dependencies and no crypto library. On `features/f1-zfs-journal` and `main`, the one crypto library is aws-lc-rs (K8).
 
 Branch `features/f1-zfs-journal` adds the following. It is described as of dc7a9a19.
 
@@ -44,7 +45,8 @@ Branch `features/f1-zfs-journal` adds the following. It is described as of dc7a9
 | iroh/QUIC | Machine identity | Ed25519 key (`~/.config/xs-helper/secret.key`). The 64-hex ID is the public key. `listen --allow ID` is the allowlist. | `rs/xs-helper` | Anyone not on the allowlist connecting |
 | `XS_HELPER_TCP=aes` | Data streams on TCP beside iroh | AES-256-GCM, keyed per transfer over the iroh connection | `rs/xs-helper` | As iroh, for the data. `XS_HELPER_TCP=plain-insecure` has **no encryption**; it warns on every run and works only between private addresses (K39) |
 | `xs-blast` | UDP bulk prototype, rate-based with RaptorQ repair | AES-256-GCM via aws-lc-rs over 64 KiB units, with a pre-shared `XS_BLAST_KEY`; nonce = sequence number, AAD = session id | `rs/xs-blast` | Tampering and reading, given a secret key |
-| `--direct` (F9) | Data on TCP beside ssh: one connection per sending worker (`-j`, 8 by default, at most 16) | AES-256-GCM via ring. The server makes a fresh 256-bit key per transfer (ring `SystemRandom`) and sends it inside ssh (DIRECT_OFFER, frame 67). Each connection sends its index in clear, then a sealed hello, and gets a sealed ack. The nonce is direction, stream index, two zero bytes and a 64-bit counter starting at 1. Records are at most 256 KiB, and a sealed end record stops truncation. Feature bit `DIRECT_TCP` (1<<49), offered only when `SSH_CONNECTION` gives the server an address. Any failure keeps the data on ssh. | `rs/xs-rs/src/direct.rs` | Eavesdropping, injection, truncation, a stranger on the port |
+| `--direct` (F9) | Data on TCP beside ssh: one connection per sending worker (`-j`, 8 by default, at most 16) | AES-256-GCM where both ends have AES instructions, ChaCha20-Poly1305 otherwise (feature bit `DIRECT_SUITES`, 1<<52; K38), via aws-lc-rs. Against an xs-rs without the bit, AES-256-GCM. The server makes a fresh 256-bit key per transfer (aws-lc-rs `SystemRandom`) and sends it inside ssh (DIRECT_OFFER, frame 67). On Linux the process is made non-dumpable while it holds the key, and the key bytes are wiped when the offer is dropped (K25). Each connection sends its index in clear, then a sealed hello, and gets a sealed ack. The nonce is direction, stream index, two zero bytes and a 64-bit counter starting at 1. Records are at most 256 KiB, and a sealed end record stops truncation. Feature bit `DIRECT_TCP` (1<<49), offered only when `SSH_CONNECTION` gives the server an address. Any failure keeps the data on ssh. | `rs/xs-rs/src/direct.rs` | Eavesdropping, injection, truncation, a stranger on the port |
+| Object storage (F12) | Requests to S3 | SigV4 (SHA-256, HMAC-SHA-256) via aws-lc-rs. HTTPS with rustls on aws-lc-rs, X25519MLKEM768 offered first and X25519 if the server lacks it | `rs/xs-rs/src/s3.rs` | Eavesdropping, tampering, a forged request |
 
 ## 3. The transport: ssh
 
@@ -115,6 +117,18 @@ What that means at line rate:
     | iroh control, data on TCP (`XS_HELPER_TCP=aes` or `plain-insecure`) | 380–383 MB/s | 710–718 MB/s |
 
     QUIC is CPU-bound there, at about 33 µs per packet in iroh's UDP path on macOS. `aes` and `plain-insecure` ran at the same speed, because each stream seals on its own core: on hosts with AES hardware, the per-stream AEAD is not what limits these transports.
+- **`--direct`'s AEAD, measured 2026-12-08** (K38). Pulls of one file with `-vv`. "CPU" is every core's busy time on the sending host, from `/proc/stat`, so it includes sshd:
+
+  | Sender | Link | Arm | Wall | Sender CPU |
+  |---|---|---|---|---|
+  | orion (Pi 4, no AES), 512 MiB | Wi-Fi, about 17 MB/s | ssh (ChaCha20 in sshd) | 28–34 s | 8.8–9.5 s |
+  | | | `--direct`, ChaCha20-Poly1305 (chosen by itself) | 30–31 s | 6.9–7.5 s |
+  | | | `--direct`, AES-256-GCM (forced) | 29–33 s | 18.4–18.8 s |
+  | apollo (Ryzen 9 7900X, AES), 2 GiB | 10 GbE USB adapter to freya | ssh | 4.8–6.1 s | 5.6–6.7 s |
+  | | | `--direct`, AES-256-GCM (chosen by itself) | 2.5–3.9 s | 2.6–3.0 s |
+  | | | `--direct`, ChaCha20-Poly1305 (forced) | 2.5–4.5 s | 1.6–3.4 s |
+
+  Five samples per arm on orion and three on apollo; one orion round that other load disturbed is left out. On the Pi 4, AES-GCM costs 2.5× ChaCha20's CPU for the same data, which is why `--direct` now picks ChaCha20 whenever an end lacks AES. On apollo, both arms of `--direct` are about twice as fast as ssh; the receiver, freya, was busy with other work, so treat the spread as noise.
 - **QUIC on a Pi 4.** The lab3 writeup measured one iroh/QUIC connection from a Pi 4 at 24–28 MB/s, against 72–89 MB/s for ssh with ChaCha20. Without AES hardware, the per-packet cipher and the UDP path are the limit. A QUIC or TLS transport there must choose ChaCha20.
 
 The one-time cost of the post-quantum key exchange does not matter at these scales:
@@ -291,8 +305,9 @@ xs-rs needs post-quantum cryptography for four jobs. Each has a few realistic op
 | SHA-256 install checks | Grover only; fine | | Add signatures, PQ or hybrid from the start (K20) |
 | F8 iroh/QUIC | Harvest now, decrypt later (key exchange); forgery (Ed25519 IDs) | On branch `features/f1-zfs-journal`: **hybrid** X25519MLKEM768 (rustls with `aws-lc-rs`), and `--require-pq` to refuse X25519 (K12, done) | Plan hybrid identities (K13). |
 | `XS_HELPER_TCP=aes` | Inherits iroh's key exchange | Hybrid, since K12 | Nothing more |
-| F9 `--direct` | Inherits ssh's key exchange, since the key travels inside ssh | Built on that branch: AES-256-GCM, key sent over ssh | Nothing for PQ. Keep the key inside ssh (K9). |
+| F9 `--direct` | Inherits ssh's key exchange, since the key travels inside ssh | Built: AES-256-GCM or ChaCha20-Poly1305 by hardware (K38), key sent over ssh | Nothing for PQ. Keep the key inside ssh (K9). |
 | `xs-blast` | None from Shor: pre-shared symmetric key | aws-lc-rs AES-256-GCM | Done: on the chosen library (K8) |
+| S3 HTTPS (F12) | Harvest now, decrypt later | rustls on aws-lc-rs, X25519MLKEM768 offered first; the service decides | Nothing more on our side (K8) |
 | F10 server | Key exchange and identities as F8 or TLS | Planned | As F8 |
 | F7 encryption at rest | The longest-lived ciphertext there is | Planned | Symmetric content encryption with 256-bit keys. Wrap keys with hybrid ML-KEM-768 + X25519 from day one (K15, K16). |
 
@@ -334,10 +349,10 @@ The guarantee holds only as far as two conditions:
 ## 8. Rules for new cryptographic code
 
 - **No home-made primitives or protocols.** Use TLS 1.3, ssh, age, or a reviewed library's AEAD and KEM. Write the framing, not the cryptography.
-- **One crypto library, chosen once** (backlog-crypto K8).
+- **One crypto library, chosen once: aws-lc-rs** (K8, [ADR 0001](adr/0001-crypto-library.md)).
   - rs/p2 has no crates.io dependencies.
-  - `features/f1-zfs-journal` uses `aws-lc-rs` in xs-helper, xs-blast and iroh's rustls, and `ring` only in xs-rs (`--direct`, and S3 signing and HTTPS).
-  - The user prefers a larger, well-reviewed library to `ring`, and the recommendation is rustls with `aws-lc-rs`: FIPS-validated, with ML-KEM, and rustls's own default. `ring` has no ML-KEM.
+  - `features/f1-zfs-journal` and `main` use aws-lc-rs everywhere: xs-rs (`--direct`, S3), xs-helper, xs-blast, and rustls under iroh and ureq. `ring` is not in the dependency tree.
+  - Every algorithm xs-rs uses is a row in `rs/xs-rs/src/crypto.rs` (K32).
 - **Hybrid key exchange for anything new.**
 - **Algorithms are negotiated, not hardwired.** In xs-wire that means HELLO feature bits that name the suite. That way the next change is a new bit, not a new protocol version, and the C++ peer simply never sets it.
 - **Never clear text by default, never unauthenticated.** A new transport refuses to run without a proven key. Plain TCP is not an option.
