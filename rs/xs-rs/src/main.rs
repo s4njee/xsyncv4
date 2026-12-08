@@ -3,6 +3,8 @@
 //! and nanosecond mtimes; unchanged files are compared on size and whole seconds.
 
 mod acls;
+mod buffers;
+mod ciphers;
 mod cli;
 mod compression;
 mod config;
@@ -30,6 +32,7 @@ mod remote;
 mod signals;
 mod sparse;
 mod transfer;
+mod transport;
 mod watch;
 mod xattr;
 
@@ -186,7 +189,7 @@ const SUPPORTED: u64 = feature::CORE
 /// for file events, and progress acknowledgments only for a pushing `--progress` or a
 /// pushing dry run whose summary needs the receiver's totals (`remote.cpp:2987`).
 fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
-    let mut features = SUPPORTED;
+    let mut features = SUPPORTED | ciphers::feature_bit();
     if DataStreams::available() {
         features |= feature::DATA_STREAMS;
     }
@@ -559,6 +562,7 @@ fn server<R: Read, W: Write + Send + 'static>(
         return Ok(4);
     }
     let mut supported = if DataStreams::available() { SUPPORTED | feature::DATA_STREAMS } else { SUPPORTED };
+    supported |= ciphers::feature_bit();
     if direct::server_address().is_some() {
         // `--direct` (F9) needs the address the client reached this server at.
         supported |= feature::DIRECT_TCP;
@@ -924,7 +928,7 @@ fn helper_command(host: &[u8]) -> Command {
 /// `--require-pq` for `iroh:` addresses: xs-helper refuses a connection whose TLS handshake
 /// agreed on a classical key exchange.
 fn require_pq_of_helper(command: &mut Command, cli: &cli::Cli) {
-    if cli.require_pq {
+    if transport::require_pq(cli) {
         command.env("XS_HELPER_REQUIRE_PQ", "1");
     }
 }
@@ -946,7 +950,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let mut command = if iroh { helper_command(host) } else { remote::shell_command(cli, host)? };
+    let (mut command, watch) = if iroh { (helper_command(host), None) } else { remote::transfer_command(cli, host)? };
     require_pq_of_helper(&mut command, cli);
     match &cli.rsync_path {
         Some(program) => {
@@ -961,6 +965,10 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
     DataStreams::hand_to(&mut command)?;
     let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     DataStreams::close_peer_ends();
+    // ssh's log (transport.rs), once ssh is running; dropped unread, its FIFO goes.
+    if let (Ok(_), Some(watch)) = (&child, watch) {
+        watch.start();
+    }
     match child {
         Err(error) if iroh && error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             error.kind(),
@@ -1047,7 +1055,15 @@ fn open_peer(
     let push = role == b'R';
     let hello = client_hello(cli, role, paths, advertised);
     let list_only = cli.options.list_only;
-    let mut child = spawn_peer(cli, host, local, iroh)?;
+    let mut child = match spawn_peer(cli, host, local, iroh) {
+        Ok(child) => child,
+        // What --require-pq cannot enforce: refused before connecting.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            eprintln!("xs-rs: {error}");
+            return Ok(Err(4));
+        }
+        Err(error) => return Err(error),
+    };
     let control = Arc::new(IoControl::new());
     control.configure(0, cli.options.timeout, false);
     let _watchdog = Watchdog::spawn(control.clone());
@@ -1069,6 +1085,13 @@ fn open_peer(
             // Nothing answered: a remote shell's 127 means there was no program to run.
             if !local && status.code() == Some(remote::NOT_FOUND) {
                 return Ok(Err(remote_missing(cli, host, files_content)));
+            }
+            if !local && !iroh && transport::require_pq(cli) {
+                transport::finish();
+                if let Some(reason) = transport::refusal(&String::from_utf8_lossy(host)) {
+                    eprintln!("xs-rs: {reason}");
+                    return Ok(Err(4));
+                }
             }
             return Ok(Err(status.code().unwrap_or(12)));
         };
@@ -1109,6 +1132,23 @@ fn open_peer(
     let features = d.var().map_err(protocol::decode_err)? & advertised;
     if !d.is_empty() {
         return protocol::bad("protocol error: malformed server hello");
+    }
+    if !local && !iroh && ciphers::is_ssh(&remote::shell_words(cli)) {
+        // K1: what this host pair has, for the next run's cipher; K3/K4: what ssh agreed.
+        ciphers::remember(host, features & feature::AES_HARDWARE != 0);
+        let name = String::from_utf8_lossy(host);
+        if transport::require_pq(cli) {
+            if let Some(reason) = transport::confirm_pq(&name) {
+                eprintln!("xs-rs: {reason}");
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(Err(4));
+            }
+        } else if cli.verbose >= 0 {
+            if let Some(warning) = transport::classical_warning(&name) {
+                progress::eprint(&format!("xs-rs: {warning}"));
+            }
+        }
     }
     if cli.options.dry_run && push && features & feature::DRY_RUN == 0 {
         // A receiver without the bit (xs-rs 0.1.0, or C++ xs) cannot be told apart from one
@@ -1359,7 +1399,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         // fails instead, and its first run says how to install xs-rs on the peer.
         cli.fallback = Some(false);
     }
-    if cli.require_pq {
+    if transport::require_pq(cli) {
         // rsync would open an ssh connection of its own, without the requirement.
         cli.fallback = Some(false);
     }
@@ -1621,6 +1661,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
 }
 
 fn main() {
+    buffers::limit_arenas();
     // Before any thread starts, so that every thread inherits the blocked signals.
     signals::install(std::env::args_os().any(|arg| arg == "--server"));
     // Reading the umask sets it for a moment: done here, no other thread can create a file
@@ -1649,6 +1690,8 @@ fn main() {
                  --install HOST    install this version at HOST:~/.local/bin/xs-rs\n\
                  --force           with --install, replace a newer or unknown version\n\
                  --no-fallback     fail, rather than run rsync, when the remote has no xs-rs\n\
+                 --require-pq      refuse a connection without a post-quantum key exchange\n\
+                                   (or $XSYNC_REQUIRE_PQ=1)\n\
                  --server          speak the server side on stdin/stdout"
         );
         return;
@@ -1678,6 +1721,10 @@ fn main() {
     } else {
         run_client(&mut cli)
     };
+    if !matches!(result, Ok(0)) {
+        // ssh's own last words (why it could not connect) before the client's.
+        transport::finish();
+    }
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

@@ -188,6 +188,10 @@ pub mod feature {
     /// xs-rs only: the receiving server sends its counts in a TOTALS frame before DONE, for a
     /// client copying between two hosts (F11), which sees neither end's files.
     pub const TOTALS: u64 = 1 << 51;
+    /// xs-rs only: this end has AES instructions. A server keeps the client's bit only when
+    /// it has them too, so the negotiated bit means both ends do; the client then puts
+    /// AES-GCM ahead of ChaCha20 in ssh's cipher list on later runs to that host.
+    pub const AES_HARDWARE: u64 = 1 << 52;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

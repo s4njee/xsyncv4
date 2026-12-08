@@ -1925,13 +1925,14 @@ fn dir_frame(
             size: item.meta.size as i64,
             link: item.meta.link.clone(),
             rdev: 0,
-            output_source: format!("s3://{}", item.key).into_bytes(),
-            filter_source: Vec::new(),
+            output_source: Vec::new(),
             selected: false,
             sum: item.meta.sum.unwrap_or_default(),
         };
         crate::progress::seen_entry(&entry);
-        protocol::put_entry(&mut body, &entry, opts, features);
+        // FEATURES carries no filter source, so the key is only the output's source path.
+        let source = format!("s3://{}", item.key);
+        protocol::put_entry(&mut body, &entry, source.as_bytes(), opts, features);
     }
     let mut frame = Encoder::new();
     frame.var(id as u64).var(parent_plus1 as u64).var(pidx as u64).byte(flags);

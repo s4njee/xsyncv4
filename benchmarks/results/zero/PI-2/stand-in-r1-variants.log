@@ -1,0 +1,22 @@
+copy r1h cpu   wide400k xs        rep1    40.0s settled=40.3s exit=0 pi_cpu=17.6s rss=150.7MiB cg=402.9MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    33.2s settled=33.4s exit=0 pi_cpu=17.4s rss=160.9MiB cg=402.0MiB files=400000
+copy mem cpu   wide400k xs        rep1    27.6s settled=27.8s exit=0 pi_cpu=17.4s rss=212.8MiB cg=402.0MiB files=400000
+copy r1h cpu   wide400k xs        rep1    30.5s settled=30.8s exit=0 pi_cpu=17.4s rss=164.3MiB cg=402.5MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    29.1s settled=29.3s exit=0 pi_cpu=17.4s rss=146.6MiB cg=402.0MiB files=400000
+copy mem cpu   wide400k xs        rep1    28.3s settled=28.5s exit=0 pi_cpu=17.4s rss=222.1MiB cg=402.0MiB files=400000
+copy r1h cpu   wide400k xs        rep1    31.5s settled=31.7s exit=0 pi_cpu=17.6s rss=212.0MiB cg=402.0MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    38.1s settled=38.3s exit=0 pi_cpu=17.6s rss=160.0MiB cg=402.8MiB files=400000
+copy mem cpu   wide400k xs        rep1    24.8s settled=25.1s exit=0 pi_cpu=17.3s rss=208.5MiB cg=402.0MiB files=400000
+noop r1h rc=0 wall=35561ms maxrss_kib=165968 user_s=3.289 sys_s=13.999 status=0 oom_kill 0 
+noop nor1 rc=0 wall=6348ms maxrss_kib=101936 user_s=0.874 sys_s=3.679 status=0 oom_kill 0 
+noop mem rc=0 wall=6160ms maxrss_kib=13360 user_s=0.875 sys_s=3.812 status=0 oom_kill 0 
+noop r1h rc=0 wall=6602ms maxrss_kib=13360 user_s=0.779 sys_s=4.204 status=0 oom_kill 0 
+noop nor1 rc=0 wall=6270ms maxrss_kib=98336 user_s=0.912 sys_s=3.748 status=0 oom_kill 0 
+noop mem rc=0 wall=7031ms maxrss_kib=13360 user_s=0.814 sys_s=4.006 status=0 oom_kill 0 
+R1H-DONE
+copy r1h cpu   wide400k xs        rep1    29.2s settled=29.5s exit=0 pi_cpu=17.3s rss=155.0MiB cg=402.0MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    33.1s settled=33.4s exit=0 pi_cpu=17.6s rss=223.1MiB cg=402.0MiB files=400000
+copy r1h cpu   wide400k xs        rep1    30.7s settled=30.9s exit=0 pi_cpu=17.6s rss=150.3MiB cg=402.9MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    30.8s settled=31.1s exit=0 pi_cpu=17.3s rss=181.5MiB cg=403.0MiB files=400000
+copy r1h cpu   wide400k xs        rep1    34.5s settled=34.8s exit=0 pi_cpu=17.5s rss=187.8MiB cg=403.0MiB files=400000
+copy nor1 cpu   wide400k xs        rep1    38.4s settled=38.7s exit=0 pi_cpu=17.6s rss=152.1MiB cg=402.9MiB files=400000

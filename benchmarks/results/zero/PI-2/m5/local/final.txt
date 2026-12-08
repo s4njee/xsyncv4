@@ -1,0 +1,6 @@
+base r1 peak=243MiB wall=67905ms rc=0
+m5a r1 peak=145MiB wall=73572ms rc=0
+base r2 peak=241MiB wall=72252ms rc=0
+m5a r2 peak=162MiB wall=64249ms rc=0
+base r3 peak=249MiB wall=70632ms rc=0
+m5a r3 peak=181MiB wall=72936ms rc=0

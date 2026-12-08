@@ -1,0 +1,8 @@
+base r1 peak=199MiB wall=79830ms rc=0
+a2 r1 peak=167MiB wall=68654ms rc=0
+a4 r1 peak=211MiB wall=64029ms rc=0
+a1 r1 peak=148MiB wall=69598ms rc=0
+base r2 peak=212MiB wall=65768ms rc=0
+a2 r2 peak=160MiB wall=75758ms rc=0
+a4 r2 peak=161MiB wall=79549ms rc=0
+a1 r2 peak=161MiB wall=76878ms rc=0

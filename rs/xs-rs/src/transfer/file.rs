@@ -528,10 +528,27 @@ fn write_contents(file: &File, bytes: &[u8], opts: &Options) -> io::Result<()> {
     Ok(())
 }
 
-/// Write a small file under a temporary name in `dir` and rename it into place, with the
-/// syscalls fs.cpp makes: create, write, fchown and fchmod only when they change something,
-/// futimens, close, rename. No path is walked when the directory is open.
-pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {
+/// Whether a small file the destination lacks may be created under its own name, without a
+/// temporary name and a rename. An interrupted copy then leaves a file whose times were never
+/// set, which the next run's quick check resends; options that would accept such a file as
+/// it is (`-u`, `--size-only`, `--ignore-existing`) keep the temporary name.
+pub(super) fn direct_create(opts: &Options) -> bool {
+    !(opts.update || opts.size_only || opts.ignore_existing)
+}
+
+/// Write a small file in `dir` with the syscalls fs.cpp makes: create, write, fchown and
+/// fchmod only when they change something, futimens, close. A file the destination lacks
+/// (`fresh`) is created under its own name; any other is written under a temporary name and
+/// renamed into place. No path is walked when the directory is open.
+pub(super) fn write_whole(
+    dir: &DestDir,
+    name: &[u8],
+    final_path: &Path,
+    attrs: &Attrs,
+    bytes: &[u8],
+    opts: &Options,
+    fresh: bool,
+) -> io::Result<()> {
     if opts.write_devices && is_device(final_path) {
         let file = OpenOptions::new().write(true).open(final_path)?;
         file.write_all_at(bytes, 0)?;
@@ -546,6 +563,22 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
     };
     // `attrs.mode` is already `file_mode`'s answer, with or without -p.
     let created = (attrs.mode & 0o7777) | 0o600;
+    if fresh && direct_create(opts) {
+        match ffi::create_at(fd, name, created) {
+            Ok(file) => {
+                // A signal removes the half-written file, as it would a temporary one.
+                let _guard = TempGuard::new(final_path, final_path, None);
+                let result = fill(dir, name, file, created, attrs, bytes, opts);
+                if result.is_err() {
+                    let _ = ffi::unlink_at(fd, name);
+                }
+                return result;
+            }
+            // Made since the listing was read: replace it the usual way.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
     let mut made = None;
     for attempt in 0..100u64 {
         let temp = temp_name(name, attempt);
@@ -562,37 +595,40 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a temporary file"));
     };
     let _guard = TempGuard::new(&dir.path.join(OsString::from_vec(temp.clone())), &dir.path.join(OsStr::from_bytes(name)), None);
-    let result = (|| {
-        write_contents(&file, bytes, opts)?;
-        let uid = (opts.owner && ffi::is_root() && attrs.uid != ffi::effective_uid()).then_some(attrs.uid);
-        let gid = (opts.group && ffi::can_set_gid(attrs.gid) && Some(attrs.gid) != dir.new_gid).then_some(attrs.gid);
-        if uid.is_some() || gid.is_some() {
-            let _ = ffi::fchown_fd(file.as_raw_fd(), uid, gid);
-        }
-        // Set-id and sticky bits are always set explicitly: create may drop them, and so does fchown.
-        let mode = attrs.mode & 0o7777;
-        if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
-        }
-        if let Some((atime, mtime)) = file_times(opts, attrs) {
-            let _ = ffi::set_file_times(&file, atime, mtime);
-        }
-        if opts.xattrs != 0 || opts.acls {
-            let temp_path = dir.path.join(OsString::from_vec(temp.clone()));
-            if opts.xattrs != 0 {
-                let _ = xattr::apply(&attrs.xattrs, &temp_path, crate::protocol::T_REG, &opts.filters, opts);
-            }
-            if opts.acls {
-                let _ = acls::apply(&attrs.acls, &temp_path, crate::protocol::T_REG, attrs.mode, opts);
-            }
-        }
-        drop(file);
-        ffi::rename_at(fd, &temp, name)
-    })();
+    let result = fill(dir, &temp, file, created, attrs, bytes, opts).and_then(|()| ffi::rename_at(fd, &temp, name));
     if result.is_err() {
         let _ = ffi::unlink_at(fd, &temp);
     }
     result
+}
+
+/// A just-created file `written` in `dir`: its contents, then owner, mode, times (last, so a
+/// file cut short never carries the source's), xattrs and ACLs. Closes it.
+fn fill(dir: &DestDir, written: &[u8], file: File, created: u32, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {
+    write_contents(&file, bytes, opts)?;
+    let uid = (opts.owner && ffi::is_root() && attrs.uid != ffi::effective_uid()).then_some(attrs.uid);
+    let gid = (opts.group && ffi::can_set_gid(attrs.gid) && Some(attrs.gid) != dir.new_gid).then_some(attrs.gid);
+    if uid.is_some() || gid.is_some() {
+        let _ = ffi::fchown_fd(file.as_raw_fd(), uid, gid);
+    }
+    // Set-id and sticky bits are always set explicitly: create may drop them, and so does fchown.
+    let mode = attrs.mode & 0o7777;
+    if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))?;
+    }
+    if opts.xattrs != 0 || opts.acls {
+        let path = dir.path.join(OsStr::from_bytes(written));
+        if opts.xattrs != 0 {
+            let _ = xattr::apply(&attrs.xattrs, &path, crate::protocol::T_REG, &opts.filters, opts);
+        }
+        if opts.acls {
+            let _ = acls::apply(&attrs.acls, &path, crate::protocol::T_REG, attrs.mode, opts);
+        }
+    }
+    if let Some((atime, mtime)) = file_times(opts, attrs) {
+        let _ = ffi::set_file_times(&file, atime, mtime);
+    }
+    Ok(())
 }
 
 fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &Attrs, bytes: &[u8], opts: &Options) -> io::Result<()> {

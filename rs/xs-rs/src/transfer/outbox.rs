@@ -72,6 +72,7 @@ fn write_observed(
 #[derive(Default)]
 struct Queue {
     frames: VecDeque<(u8, Vec<u8>, bool)>,
+    /// Bytes queued or taken by the writer and not yet written.
     bytes: usize,
     /// No more frames: `finish` was called, or the writer stopped.
     closed: bool,
@@ -106,7 +107,12 @@ pub(super) fn stopped_writer(error: &io::Error) -> bool {
 }
 
 /// `Conn::MAX_Q` (`remote.cpp:254`): a sender's listings and data wait while this much is queued.
+/// Frames the writer has taken count until they are written: when they stopped counting as
+/// soon as they were taken, twice this could be held, and reading large files faster than
+/// the link took a csearchv3 sender from about 110 MiB to 265.
 const MAX_QUEUED: usize = 48 << 20;
+/// The writer hands room back to waiting senders after this much is written, not per frame.
+const ROOM_STEP: usize = 1 << 20;
 impl Outbox {
     fn push(&self, kind: u8, payload: Vec<u8>, activity: bool, bounded: bool) -> io::Result<()> {
         let mut queue = self.queue.lock().unwrap();
@@ -116,7 +122,9 @@ impl Outbox {
         if queue.closed {
             return Err(io::Error::new(io::ErrorKind::BrokenPipe, WriterStopped));
         }
-        queue.bytes += payload.len();
+        // What a frame holds is its capacity, which a payload built in a reused buffer can
+        // exceed its length by far.
+        queue.bytes += payload.capacity();
         queue.frames.push_back((kind, payload, activity));
         drop(queue);
         self.ready.notify_one();
@@ -190,13 +198,24 @@ impl<W: Write + Send + 'static> FrameOut<W> {
                         }
                         continue;
                     }
-                    // Take everything queued at once, as `Conn::writer` swaps its queue out.
+                    // Take everything queued at once, as `Conn::writer` swaps its queue out. The
+                    // frames still count against `MAX_QUEUED` until each is written.
                     let frames = std::mem::take(&mut queue.frames);
-                    queue.bytes = 0;
                     drop(queue);
-                    outbox.room.notify_all();
+                    let mut written = 0;
                     for (kind, payload, activity) in frames {
                         write_observed(&mut output, link.as_deref(), &worker_control, kind, &payload, activity)?;
+                        written += payload.capacity();
+                        crate::buffers::give(payload);
+                        if written >= ROOM_STEP {
+                            outbox.queue.lock().unwrap().bytes -= written;
+                            outbox.room.notify_all();
+                            written = 0;
+                        }
+                    }
+                    if written > 0 {
+                        outbox.queue.lock().unwrap().bytes -= written;
+                        outbox.room.notify_all();
                     }
                     if outbox.queue.lock().unwrap().frames.is_empty() {
                         output.flush()?;

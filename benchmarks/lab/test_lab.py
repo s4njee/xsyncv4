@@ -1143,7 +1143,16 @@ class HelperArguments(unittest.TestCase):
                           ('netem', 'set', '5', '1.234', '10'), ('netem', 'set', '5', '0', '0'),
                           ('netem', 'set', '5', '0', '3601'), ('netem', 'set', '1001', '0', '10'),
                           ('netem', 'clear', 'eth1'), ('mount-scratch', '/dev/sda1'), ('trim-scratch', '/'),
-                          ('drop-caches', '1')):
+                          ('drop-caches', '1'), ('zero',), ('zero', 'set', '400', '120', '1500', '0', '0', '0'),
+                          ('zero', 'set', '400', '120', '1500', '0', '0', '0', '0', 'x'),
+                          ('zero', 'set', '400', '1;2', '1500', '0', '0', '0', '0'),
+                          ('zero', 'set', '16', '120', '1500', '0', '0', '0', '0'),
+                          ('zero', 'set', '400', '101', '1500', '0', '0', '0', '0'),
+                          ('zero', 'enter'), ('zero', 'enter', '-1'), ('zero', 'enter', '1 2'),
+                          ('zero', 'stats', 'x'), ('zero', 'clear', 'now'), ('wifi',), ('wifi', 'set', '40000', '2', '1'),
+                          ('wifi', 'set', '40000', '2', '3', '60'), ('wifi', 'set', '50', '2', '1', '60'),
+                          ('wifi', 'set', '40000', '2', '1', '0'), ('wifi', 'set', '40000', '2', '1', '3601'),
+                          ('wifi', 'set', '40000', 'x', '1', '60'), ('wifi', 'clear', 'eth0')):
             result = self.run_helper(*arguments)
             self.assertEqual(result.returncode, 2, arguments)
             self.assertEqual(result.stdout, '', arguments)
@@ -1152,7 +1161,9 @@ class HelperArguments(unittest.TestCase):
     def test_valid_requests_need_root(self):
         for arguments in (('drop-caches',), ('governor', 'performance'), ('governor', 'restore'),
                           ('netem', 'set', '20', '0.5', '60'), ('netem', 'clear'), ('mount-scratch',),
-                          ('trim-scratch',)):
+                          ('trim-scratch',), ('zero', 'set', '400', '29', '1500', '23', '18', '2000', '600'),
+                          ('zero', 'enter', '1'), ('zero', 'reset'), ('zero', 'clear'),
+                          ('wifi', 'set', '40000', '2', '1', '60'), ('wifi', 'clear')):
             result = self.run_helper(*arguments)
             self.assertEqual(result.returncode, 4, arguments)
             self.assertIn('must run as root', result.stderr)
@@ -1160,7 +1171,9 @@ class HelperArguments(unittest.TestCase):
     def test_status_never_needs_root(self):
         result = self.run_helper('status')
         self.assertEqual(result.returncode, 0)
-        self.assertIn('version=2', result.stdout)
+        self.assertIn('version=4', result.stdout)
+        self.assertIn('zero=', result.stdout)
+        self.assertIn('wifi=', result.stdout)
 
 
 if __name__ == '__main__':

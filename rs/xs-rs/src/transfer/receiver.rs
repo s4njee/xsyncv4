@@ -8,7 +8,7 @@ use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -44,6 +44,8 @@ use dir::{generate, parse_dir, DirTable, FinalDir, ParsedDir};
 /// One small file (a WHOLE record) for a worker to write and publish.
 struct WholeJob {
     dir: Arc<DestDir>,
+    /// The destination had nothing by this name when its listing was read.
+    fresh: bool,
     name: Vec<u8>,
     final_path: PathBuf,
     attrs: Attrs,
@@ -61,6 +63,33 @@ impl WholeJob {
     fn charge(&self) -> usize {
         self.bytes.len() + 4096
     }
+
+    fn same_dir(&self, other: &WholeJob) -> bool {
+        Arc::ptr_eq(&self.dir, &other.dir) || self.dir.path == other.dir.path
+    }
+}
+
+/// Small files one worker takes from a directory at once.
+const DIR_BATCH: usize = 64;
+/// How far down the queue a worker looks for more of its directory's files.
+const DIR_LOOKAHEAD: usize = 512;
+
+/// The next small file and those queued for its directory, so that one worker fills a
+/// directory while the others fill other ones: creating files in one directory from several
+/// threads contends for that directory (APFS serializes them), and many trees, this one
+/// included, hold a few files to a directory.
+fn take_writes(writes: &mut VecDeque<WholeJob>) -> Option<Vec<WholeJob>> {
+    let first = writes.pop_front()?;
+    let mut batch = vec![first];
+    let mut at = 0;
+    while at < writes.len().min(DIR_LOOKAHEAD) && batch.len() < DIR_BATCH {
+        if writes[at].same_dir(&batch[0]) {
+            batch.push(writes.remove(at).unwrap());
+        } else {
+            at += 1;
+        }
+    }
+    Some(batch)
 }
 
 /// The receiver holds at most this much queued for its workers (`remote.cpp:2705`).
@@ -70,13 +99,26 @@ const WRITE_FAILED: &str = "write failed on ";
 /// Past this much queued data, even the workers that prefer listings write files first
 /// (`q1_soft_limit`, `remote.cpp:2707`).
 const WRITES_FIRST: usize = 4 << 20;
+/// The reader stops taking frames while listings holding more entries than this wait to be
+/// compared (about 11 MB of parsed entries), unless some directory is waiting for files.
+/// The sender walks far faster than a receiver compares, so without a bound a whole tree's
+/// listings sit parsed in memory at once; TCP carries the wait back to the sender. One
+/// listing is always taken whatever its size.
+///
+/// The exception matters. While files are owed, the DATA that brings them comes through
+/// the same reader, and holding it back keeps every directory that waits for it, each far
+/// larger than its parsed listing: on the Pi stand-in a 400k-file copy peaked at 185-221
+/// MiB with the reader held, against 153-168 without. With nothing owed (a no-op, an
+/// update of a few files) the backlog is all comparing, and the bound took a no-op of the
+/// same tree from 92-107 MiB to 13-14.
+const LISTED_MAX: usize = 32 << 10;
 
 // One per turn of a worker's loop, moved once: its size does not matter.
 #[allow(clippy::large_enum_variant)]
 enum Job {
     Generate(ParsedDir),
     Data(Vec<u8>, usize),
-    Write(WholeJob),
+    Writes(Vec<WholeJob>),
 }
 
 /// The workers' two queues, as the C++ pool's: listings to compare (newest first, so the walk
@@ -88,6 +130,9 @@ struct Lanes {
     frames: VecDeque<(Vec<u8>, usize)>,
     writes: VecDeque<WholeJob>,
     write_bytes: usize,
+    /// Entries (and the directory itself) in listings parsed but not yet compared: queued
+    /// here, waiting in `DirTable::waiting` for their parent, or being compared.
+    listed: usize,
     active: usize,
     closed: bool,
 }
@@ -107,6 +152,8 @@ struct Receiving<'a> {
     created_files: AtomicU64,
     created_dirs: AtomicU64,
     created_links: AtomicU64,
+    /// Directories kept in `DirTable::dirs` because files they need are still to come.
+    held: AtomicUsize,
     /// Entries removed, by --delete or to make way for another type (DONE's deleted count).
     deleted: AtomicU64,
     /// --delete's extras, removed once every file is in place.
@@ -178,10 +225,11 @@ impl Receiving<'_> {
 
     /// A DIR goes to the workers once its parent's generator has run (`p->waiters`).
     fn dir_arrived(&self, dir: ParsedDir) {
+        self.lanes.lock().unwrap().listed += dir.entries.len() + 1;
         if dir.parent_plus1 != 0 {
             let parent = dir.parent_plus1 - 1;
             let mut table = self.table.lock().unwrap();
-            if table.dirs.get(parent as usize).is_none_or(Option::is_none) {
+            if !table.generated(parent) {
                 table.waiting.entry(parent).or_default().push(dir);
                 return;
             }
@@ -222,6 +270,7 @@ impl Receiving<'_> {
             lanes.frames.clear();
             lanes.writes.clear();
             lanes.write_bytes = 0;
+            lanes.listed = 0;
         }
         self.work.notify_all();
         self.settled.notify_all();
@@ -338,10 +387,10 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
                         .pop_back()
                         .map(Job::Generate)
                         .or_else(|| frame(&mut lanes))
-                        .or_else(|| lanes.writes.pop_front().map(Job::Write))
+                        .or_else(|| take_writes(&mut lanes.writes).map(Job::Writes))
                 } else {
                     frame(&mut lanes)
-                        .or_else(|| lanes.writes.pop_front().map(Job::Write))
+                        .or_else(|| take_writes(&mut lanes.writes).map(Job::Writes))
                         .or_else(|| lanes.dirs.pop_back().map(Job::Generate))
                 };
                 if let Some(job) = job {
@@ -354,18 +403,30 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
                 lanes = r.work.wait(lanes).unwrap();
             }
         };
+        let mut listed = 0;
         let (result, charge) = match job {
-            Job::Generate(dir) => (generate(r, dir), 0),
+            Job::Generate(dir) => {
+                listed = dir.entries.len() + 1;
+                (generate(r, dir), 0)
+            }
             Job::Data(payload, charge) => (data_job(r, payload), charge),
-            Job::Write(job) => {
-                let charge = job.charge();
-                (write_job(r, job), charge)
+            Job::Writes(jobs) => {
+                let charge = jobs.iter().map(WholeJob::charge).sum();
+                let mut result = Ok(());
+                for job in jobs {
+                    result = write_job(r, job);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                (result, charge)
             }
         };
         {
             let mut lanes = r.lanes.lock().unwrap();
             lanes.active -= 1;
             lanes.write_bytes = lanes.write_bytes.saturating_sub(charge);
+            lanes.listed = lanes.listed.saturating_sub(listed);
         }
         r.settled.notify_all();
         if let Err(error) = result {
@@ -419,6 +480,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         hardlinks: Mutex::new(HardLinks::new(opts.hard_links && features & feature::HLINK != 0)),
         created_files: AtomicU64::new(0),
         created_dirs: AtomicU64::new(0),
+        held: AtomicUsize::new(0),
         created_links: AtomicU64::new(0),
         deleted: AtomicU64::new(0),
         deletions: Mutex::new(Vec::new()),
@@ -534,7 +596,13 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     let ids = r.ids.lock().unwrap();
                     parse_dir(opts, features, &frame, &mut streams, &ids, &mut seen_dirs)
                 };
-                parsed.map(|dir| r.dir_arrived(dir))
+                parsed.map(|dir| {
+                    r.dir_arrived(dir);
+                    // Every listing counted can be compared without reading on: a DIR never
+                    // comes before its parent's, and a worker's NEED never waits to be sent.
+                    // `held` only rises in a worker's job, which notifies `settled` after.
+                    r.wait_lanes(|lanes| lanes.listed <= LISTED_MAX || r.held.load(Ordering::Relaxed) > 0);
+                })
             }
             frame_type::DATA => {
                 r.queue_frame(std::mem::take(&mut frame.payload));

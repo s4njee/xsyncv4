@@ -1,0 +1,4 @@
+s3b-initial-1 rc=0 wall=150266ms
+s3-initial-1 rc=0 wall=151938ms
+s3b-initial-2 rc=0 wall=147049ms
+s3-initial-2 rc=0 wall=155478ms

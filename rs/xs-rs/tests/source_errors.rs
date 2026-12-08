@@ -80,8 +80,11 @@ fn check(output: &Output, dest: &Path, label: &str) {
     assert!(stderr.contains("send_files failed to open") && stderr.contains("sub/small"), "{label}: {stderr}");
     assert!(stderr.contains("sub/large"), "{label}: {stderr}");
     assert!(stderr.contains("opendir") && stderr.contains("locked"), "{label}: {stderr}");
-    // Everything readable still arrives.
+    // Everything readable still arrives, and the unreadable directory is made, empty: the
+    // receiver makes a new directory only when its own listing arrives, so the sender must
+    // send one for a directory it cannot read.
     assert_eq!(fs::read(dest.join("ok")).unwrap(), b"fine", "{label}");
+    assert!(dest.join("locked").is_dir(), "{label}: the unreadable directory was not made");
     assert!(!dest.join("sub/small").exists() && !dest.join("sub/large").exists(), "{label}");
 }
 
@@ -106,6 +109,12 @@ fn unreadable_sources_end_with_code_23_in_every_direction() {
         let dest = root.join("cpp-pull");
         let output = transfer(&cpp, Some((xs_rs(), true)), &source, &dest, &[]);
         assert_eq!(output.status.code(), Some(23), "{}", String::from_utf8_lossy(&output.stderr));
+        chmod(&dest.join("locked"), 0o755);
+        // A C++ sender pushing to an xs-rs receiver: the same directory must still be made.
+        let dest = root.join("cpp-push");
+        let output = transfer(&cpp, Some((xs_rs(), false)), &source, &dest, &[]);
+        assert_eq!(output.status.code(), Some(23), "{}", String::from_utf8_lossy(&output.stderr));
+        assert!(dest.join("locked").is_dir(), "cpp-push: the unreadable directory was not made");
         chmod(&dest.join("locked"), 0o755);
     }
     unlock(&source);

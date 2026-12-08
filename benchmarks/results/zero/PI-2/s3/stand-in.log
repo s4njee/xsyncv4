@@ -1,0 +1,22 @@
+copy s3 cpu   wide400k xs        rep1    34.1s settled=34.4s exit=0 pi_cpu=17.1s rss=38.8MiB cg=402.7MiB files=400000
+copy r1h cpu   wide400k xs        rep1    36.5s settled=36.7s exit=0 pi_cpu=17.6s rss=149.2MiB cg=403.0MiB files=400000
+copy s3 cpu   wide400k xs        rep1    37.1s settled=37.3s exit=0 pi_cpu=17.2s rss=42.5MiB cg=403.0MiB files=400000
+copy r1h cpu   wide400k xs        rep1    31.3s settled=31.5s exit=0 pi_cpu=17.6s rss=158.0MiB cg=403.0MiB files=400000
+copy s3 cpu   wide400k xs        rep1    31.8s settled=32.2s exit=0 pi_cpu=17.0s rss=42.0MiB cg=403.5MiB files=400000
+copy r1h cpu   wide400k xs        rep1    29.3s settled=29.6s exit=0 pi_cpu=17.3s rss=113.2MiB cg=402.8MiB files=400000
+copy100k s3 cpu   wide100k xs        rep1     9.3s settled=9.6s exit=0 pi_cpu=4.0s rss=32.4MiB cg=402.0MiB files=100000
+copy100k r1h cpu   wide100k xs        rep1     9.2s settled=9.5s exit=0 pi_cpu=4.0s rss=72.2MiB cg=402.7MiB files=100000
+copyd s3 rc=0 wall=38443ms maxrss_kib=36352 user_s=3.308 sys_s=13.400 status=0 
+noop s3 rc=0 wall=6384ms maxrss_kib=13856 user_s=0.848 sys_s=3.607 status=0 oom_kill 0 
+noop r1h rc=0 wall=6425ms maxrss_kib=13360 user_s=0.902 sys_s=3.680 status=0 oom_kill 0 
+noop s3 rc=0 wall=5968ms maxrss_kib=13344 user_s=0.936 sys_s=3.566 status=0 oom_kill 0 
+noop r1h rc=0 wall=6090ms maxrss_kib=13872 user_s=0.921 sys_s=3.664 status=0 oom_kill 0 
+pull s3 rc=0 wall=15216ms files=400000 maxrss_kib=13264 user_s=2.828 sys_s=13.971 status=0 oom_kill 0 
+pull r1h rc=0 wall=15061ms files=400000 maxrss_kib=13792 user_s=2.390 sys_s=14.248 status=0 oom_kill 0 
+pull s3 rc=0 wall=15090ms files=400000 maxrss_kib=13936 user_s=2.661 sys_s=13.983 status=0 oom_kill 0 
+pull r1h rc=0 wall=15214ms files=400000 maxrss_kib=13904 user_s=2.686 sys_s=13.727 status=0 oom_kill 0 
+small s3 wifi  small    xs        rep1    55.5s settled=67.4s exit=0 pi_cpu=6.3s rss=46.0MiB cg=401.8MiB files=26224
+small r1h wifi  small    xs        rep1    79.2s settled=93.1s exit=0 pi_cpu=6.2s rss=50.0MiB cg=402.0MiB files=26224
+wifi=off
+zero=off
+S3-PI-DONE

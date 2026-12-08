@@ -13,7 +13,7 @@ use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use xs_wire::resume::ResumePrefix;
@@ -55,8 +55,65 @@ pub(in crate::transfer) struct ParsedDir {
 /// Directories whose generator has run, and directories waiting for their parent's.
 #[derive(Default)]
 pub(super) struct DirTable {
-    pub(super) dirs: Vec<Option<RecvDir>>,
+    /// A generated directory's state, kept only while files it needs are still to come.
+    /// Boxed, so a slot that is empty (most of them, in a large tree) costs a pointer.
+    pub(super) dirs: Vec<Option<Box<RecvDir>>>,
+    /// Which directories' generators have run, kept for the whole transfer.
+    pub(super) generated: Vec<bool>,
+    /// What a subdirectory's generator needs from its parent's listing, by (parent id,
+    /// index), from the parent's generate until the subdirectory's own.
+    pub(super) children: HashMap<(u32, u32), ChildRow>,
     pub(super) waiting: HashMap<u32, Vec<ParsedDir>>,
+}
+
+impl DirTable {
+    pub(super) fn generated(&self, id: u32) -> bool {
+        self.generated.get(id as usize).copied().unwrap_or(false)
+    }
+
+    fn mark_generated(&mut self, id: u32) {
+        if self.generated.len() <= id as usize {
+            self.generated.resize(id as usize + 1, false);
+        }
+        self.generated[id as usize] = true;
+    }
+}
+
+/// A subdirectory's row of its parent's listing, as its own generator needs it.
+pub(super) struct ChildRow {
+    path: PathBuf,
+    rel: Vec<u8>,
+    /// Made by this transfer (or, in a dry run, would be): nothing to list in it.
+    created: bool,
+    /// Made by this transfer, but its `mkdir` waits for its own generator.
+    deferred: bool,
+    /// What the destination had there, when it was a directory this transfer keeps.
+    before: Option<Stat>,
+    mode: u32,
+    /// Not made (--existing, --ignore-existing): its listing is ignored.
+    skipped: bool,
+}
+
+/// Rows for every subdirectory in a listing, so its parent's state need not outlive it.
+fn save_child_rows(table: &mut DirTable, id: u32, rel: &[u8], dest: &Path, entries: &[EntryMeta], rows: impl Fn(usize) -> (bool, bool, Option<Stat>, bool)) {
+    for (index, entry) in entries.iter().enumerate() {
+        if entry.kind != T_DIR {
+            continue;
+        }
+        let (created, deferred, before, skipped) = rows(index);
+        table.children.insert(
+            (id, index as u32),
+            ChildRow {
+                path: dest.join(OsStr::from_bytes(&entry.name)),
+                rel: scan::join_rel(rel, &entry.name),
+                created,
+                deferred,
+                before,
+                mode: entry.attrs.mode,
+                skipped,
+            },
+        );
+    }
 }
 
 pub(super) struct FinalDir {
@@ -185,27 +242,11 @@ fn leaf_final(opts: &Options, path: &Path, attrs: &Attrs, before: Option<&Stat>)
 /// The listing of a directory that was not made: nothing in it is compared, made or
 /// requested, and its subdirectories' listings are skipped in turn.
 fn skip_listing(r: &Receiving, id: u32, rel: Vec<u8>, dest: PathBuf, entries: Vec<EntryMeta>) -> io::Result<()> {
-    let count = entries.len();
     let children = {
         let mut table = r.table.lock().unwrap();
-        if table.dirs.len() <= id as usize {
-            table.dirs.resize_with(id as usize + 1, || None);
-        }
-        table.dirs[id as usize] = Some(RecvDir {
-            out: None,
-            rel,
-            dest,
-            entries,
-            rename_to: None,
-            need: HashSet::new(),
-            existing: vec![None; count],
-            dir_created: vec![false; count],
-            skipped: vec![true; count],
-            prefixes: HashMap::new(),
-            delta_candidates: HashSet::new(),
-            delta_requested: HashSet::new(),
-            bases: HashMap::new(),
-        });
+        // Its subdirectories are skipped in turn; nothing in it is needed, so no state is kept.
+        save_child_rows(&mut table, id, &rel, &dest, &entries, |_| (false, false, None, true));
+        table.mark_generated(id);
         table.waiting.remove(&id).unwrap_or_default()
     };
     let mut f = Encoder::new();
@@ -257,9 +298,6 @@ pub(super) struct RecvDir {
     pub(super) rename_to: Option<Vec<u8>>,
     pub(super) need: HashSet<u32>,
     pub(super) existing: Vec<Option<Stat>>,
-    pub(super) dir_created: Vec<bool>,
-    /// Directories not made (--existing, --ignore-existing): their listings are ignored.
-    pub(super) skipped: Vec<bool>,
     pub(super) prefixes: HashMap<u32, ResumePrefix>,
     pub(super) delta_candidates: HashSet<u32>,
     pub(super) delta_requested: HashSet<u32>,
@@ -274,6 +312,17 @@ impl RecvDir {
         self.need.remove(&idx);
         if self.need.is_empty() {
             self.out = None;
+        }
+    }
+}
+
+/// Drop a directory's state once every file it needed has arrived or failed: nothing
+/// looks it up after that, and a large tree would otherwise hold every listing to the end.
+pub(super) fn release_finished(dirs: &mut [Option<Box<RecvDir>>], id: u32, held: &AtomicUsize) {
+    if let Some(slot) = dirs.get_mut(id as usize) {
+        if slot.as_ref().is_some_and(|dir| dir.need.is_empty()) {
+            *slot = None;
+            held.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }
@@ -440,36 +489,21 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             (dest_arg.to_path_buf(), None, flags & protocol::DF_ATTRS != 0, before, created, exists)
         }
     } else {
-        let (path, created, before, mode, skipped) = {
-            let table = r.table.lock().unwrap();
-            let parent = table
-                .dirs
-                .get((parent_plus1 - 1) as usize)
-                .and_then(|d| d.as_ref())
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "protocol error: DIR frame before its parent"))?;
-            let entry = parent
-                .entries
-                .get(pidx as usize)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "protocol error: bad parent in DIR frame"))?;
-            if entry.kind != T_DIR {
-                return bad("protocol error: inconsistent directory path");
+        let ChildRow { path, rel: expected, created, deferred, before, mode, skipped } = {
+            let mut table = r.table.lock().unwrap();
+            if !table.generated(parent_plus1 - 1) {
+                return bad("protocol error: DIR frame before its parent");
             }
-            let expected = scan::join_rel(&parent.rel, &entry.name);
-            if expected != rel {
-                return bad("protocol error: inconsistent directory path");
-            }
-            let path = parent.dest.join(OsStr::from_bytes(&entry.name));
-            let created = parent.dir_created.get(pidx as usize).copied().unwrap_or(false);
-            // The parent's destination listing already carries this entry's metadata;
-            // do not stat it again just to decide whether it needs work.
-            let before = if created {
-                None
-            } else {
-                parent.existing.get(pidx as usize).cloned().flatten().filter(|m| m.is_dir())
-            };
-            let skipped = parent.skipped.get(pidx as usize).copied().unwrap_or(false);
-            (path, created, before, entry.attrs.mode, skipped)
+            // The parent's destination listing already carried this entry's metadata; it is
+            // not stat'ed again just to decide whether it needs work.
+            table
+                .children
+                .remove(&(parent_plus1 - 1, pidx))
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "protocol error: bad parent in DIR frame"))?
         };
+        if expected != rel {
+            return bad("protocol error: inconsistent directory path");
+        }
         if skipped {
             return skip_listing(r, id, rel, path, entries);
         }
@@ -483,7 +517,17 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             _ => (before, None),
         };
         let mut created = created;
-        if let Some(metadata) = &before {
+        let mut before = before;
+        if deferred {
+            // The parent left this directory to be made now, just before its own files are
+            // asked for. Something else may have made it meanwhile.
+            if make_dir(&path, mode)? {
+                r.created_dirs.fetch_add(1, Ordering::Relaxed);
+            } else {
+                created = false;
+                before = fs::symlink_metadata(&path).ok().map(|m| Stat::from(&m)).filter(|m| m.is_dir());
+            }
+        } else if let Some(metadata) = &before {
             if !opts.dry_run {
                 working_changed = set_dir_working_mode_with(&path, metadata);
             }
@@ -521,6 +565,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     let mut need = Vec::new();
     let mut existing_entries = Vec::with_capacity(entries.len());
     let mut dir_created = vec![false; entries.len()];
+    let mut dir_deferred = vec![false; entries.len()];
     let mut skipped = vec![false; entries.len()];
     // Inodes whose attributes this pass changed: another name for one is looked at afresh,
     // so a hard link fixed through its first name is not reported again under the next.
@@ -576,6 +621,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     existing_entries.push(before);
                     continue;
                 }
+                // No DIR frame follows for a mount point under -x, or any directory without -r:
+                // its attributes are finished here.
+                let leaf = entry.rdev == 1 || (!opts.recursive && !entry.selected);
                 let made = if !keep {
                     dir_modified = true;
                     if let Some(m) = existing {
@@ -583,6 +631,14 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     }
                     if opts.dry_run {
                         r.created_dirs.fetch_add(1, Ordering::Relaxed);
+                        true
+                    } else if !leaf {
+                        // Its own DIR frame always follows (an unreadable source directory is
+                        // sent empty), so it is made then, next to its files. Made here, a whole
+                        // listing's subdirectories would be written out empty long before their
+                        // files arrive, and each directory block written twice: on a card,
+                        // about 40% more writes for a tree of small directories.
+                        dir_deferred[index] = true;
                         true
                     } else {
                         let made = make_dir(&target, entry.attrs.mode)?;
@@ -598,9 +654,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                     false
                 };
                 dir_created[index] = made;
-                // No DIR frame follows for a mount point under -x, or any directory without
-                // -r: its attributes are finished here.
-                if (entry.rdev == 1 || (!opts.recursive && !entry.selected)) && !opts.dry_run {
+                if leaf && !opts.dry_run {
                     r.finals.lock().unwrap().push(leaf_final(opts, &target, &entry.attrs, existing.filter(|_| keep)));
                 }
             }
@@ -923,24 +977,33 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     let out = (!need_set.is_empty()).then(|| Arc::new(DestDir::open(&dir_path)));
     let children = {
         let mut table = r.table.lock().unwrap();
-        if table.dirs.len() <= id as usize {
-            table.dirs.resize_with(id as usize + 1, || None);
-        }
-        table.dirs[id as usize] = Some(RecvDir {
-            out,
-            rel,
-            dest: dir_path,
-            entries,
-            rename_to,
-            need: need_set,
-            existing: existing_entries,
-            dir_created,
-            skipped,
-            prefixes,
-            delta_candidates,
-            delta_requested: HashSet::new(),
-            bases: HashMap::new(),
+        save_child_rows(&mut table, id, &rel, &dir_path, &entries, |index| {
+            let created = dir_created[index];
+            let before = if created { None } else { existing_entries[index].filter(|m| m.is_dir()) };
+            (created, dir_deferred[index], before, skipped[index])
         });
+        table.mark_generated(id);
+        // Kept only while files are still to come: DATA, delta requests and range writes
+        // look it up, and the last of them lets it go (`release_finished`).
+        if !need_set.is_empty() {
+            if table.dirs.len() <= id as usize {
+                table.dirs.resize_with(id as usize + 1, || None);
+            }
+            r.held.fetch_add(1, Ordering::Relaxed);
+            table.dirs[id as usize] = Some(Box::new(RecvDir {
+                out,
+                rel,
+                dest: dir_path,
+                entries,
+                rename_to,
+                need: need_set,
+                existing: existing_entries,
+                prefixes,
+                delta_candidates,
+                delta_requested: HashSet::new(),
+                bases: HashMap::new(),
+            }));
+        }
         table.waiting.remove(&id).unwrap_or_default()
     };
     r.tx.send(frame_type::NEED, f.bytes)?;

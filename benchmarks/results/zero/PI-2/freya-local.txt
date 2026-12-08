@@ -1,0 +1,21 @@
+Local copies on freya, wide400k (and wide100k, congress/data/93) into /dev/shm. Peak VmHWM per
+process, sampled every 50 ms (peak.py). client = sender, peer = the --local-peer receiver.
+Default jobs is -j4 unless shown.
+
+copy wide400k -j4      base: client 170 / 146, peer 182 / 197 MiB
+                       mem:  client 135 / 119, peer 136 / 124 MiB
+copy wide100k -j4      base: client 49 / 48,   peer 57 / 57
+                       mem:  client 31 / 28,   peer 38 / 35
+copy congress/93 -j4   base: client 43 / 66,   peer 50 / 62
+                       mem:  client 54 / 55,   peer 37 / 40
+no-op wide400k -j4     base: client 40 / 35,   peer 141 / 154
+                       mem:  client 6 / 8,     peer 5 / 5
+copy wide400k -j1      base: client 27, peer 166
+                       mem:  client 27, peer 31
+                       r1h:  client 55, peer 52; no-op client 6, peer 5
+
+Receiver behind a pipe (fakessh push), peak RSS from rusage-wrap, starved with a user
+systemd scope (CPUQuota) on 4 CPUs:
+copy wide400k, 60% CPU   base 210 / 246 / 241, mem 210 / 230 / 212 MiB
+copy wide400k, 400% CPU  base 203 / 245 / 207, mem 179 / 178 / 156 MiB
+r1h -j1 over the pipe: copy 62 MiB, no-op 13.5 MiB

@@ -1,0 +1,5 @@
+default r1 peak=239MiB wall=69715ms rc=0
+262144 r1 peak=139MiB wall=77875ms rc=0
+default r2 peak=246MiB wall=70005ms rc=0
+262144 r2 peak=129MiB wall=77676ms rc=0
+THR-DONE

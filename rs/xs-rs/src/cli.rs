@@ -30,6 +30,10 @@ pub struct Cli {
     pub install: Option<OsString>,
     /// `--fallback` / `--no-fallback`; unset leaves it to `$XSYNC_FALLBACK`.
     pub fallback: Option<bool>,
+    /// `--require-pq` / `--no-require-pq`: the connection must use a post-quantum key exchange,
+    /// or fail (ssh's `KexAlgorithms`, xs-helper's XS_HELPER_REQUIRE_PQ). Unset leaves it to
+    /// `$XSYNC_REQUIRE_PQ`.
+    pub require_pq: Option<bool>,
     recursive_setting: i8,
     relative_explicit: bool,
     dirs_explicit: bool,
@@ -54,9 +58,6 @@ pub struct Cli {
     /// FILE names the directories to list (`watch::Batch`); without it the run is full.
     pub watch_child: bool,
     pub watch_batch: Option<OsString>,
-    /// `--require-pq`: the connection must use a post-quantum key exchange, or fail (ssh's
-    /// `KexAlgorithms`, xs-helper's XS_HELPER_REQUIRE_PQ).
-    pub require_pq: bool,
 }
 
 impl Cli {
@@ -141,6 +142,7 @@ impl Cli {
             // Accepted no-ops that C++ also accepts: their behaviour is intrinsic
             // to this engine, so there is nothing to switch off.
             "fallback" => self.fallback = Some(on),
+            "require-pq" => self.require_pq = Some(on),
             "update" => self.options.update = on,
             "checksum" => self.options.checksum = on,
             "size-only" => self.options.size_only = on,
@@ -175,7 +177,6 @@ impl Cli {
             "dest-index" => self.options.dest_index = on,
             "watch" => self.watch = on,
             "direct" => self.options.direct = on,
-            "require-pq" => self.require_pq = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {

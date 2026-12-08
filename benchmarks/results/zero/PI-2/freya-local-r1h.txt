@@ -1,0 +1,8 @@
+copy-400k-j4 base rc=0 wall=1.7s client=154MiB peer=[182]MiB
+noop-400k-j4 base rc=0 wall=0.4s client=29MiB peer=[137]MiB
+copy-400k-j4 r1h rc=0 wall=1.6s client=116MiB peer=[109]MiB
+noop-400k-j4 r1h rc=0 wall=0.3s client=9MiB peer=[5]MiB
+copy-400k-j4 base rc=0 wall=1.5s client=217MiB peer=[187]MiB
+noop-400k-j4 base rc=0 wall=0.4s client=32MiB peer=[142]MiB
+copy-400k-j4 r1h rc=0 wall=1.6s client=144MiB peer=[129]MiB
+noop-400k-j4 r1h rc=0 wall=0.3s client=11MiB peer=[8]MiB

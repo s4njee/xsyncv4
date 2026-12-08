@@ -1,0 +1,15 @@
+cpu   wide400k xs        rep1    31.3s settled=31.5s exit=0 pi_cpu=17.4s rss=207.7MiB cg=402.0MiB files=400000
+cpu   wide400k xs        rep1    34.7s settled=35.1s exit=0 pi_cpu=17.3s rss=183.0MiB cg=402.8MiB files=400000
+cpu   wide400k xs        rep1    40.4s settled=40.7s exit=0 pi_cpu=17.8s rss=224.2MiB cg=402.9MiB files=400000
+cpu   wide400k xs        rep1    34.4s settled=34.7s exit=0 pi_cpu=17.3s rss=181.2MiB cg=402.9MiB files=400000
+noop-400k base rc=0 wall=36456ms maxrss_kib=184976 user_s=3.087 sys_s=13.912 status=0
+cpu_usage_usec=17302280
+noop-400k mem rc=0 wall=6008ms maxrss_kib=13360 user_s=0.728 sys_s=3.896 status=0
+cpu_usage_usec=4932700
+noop-400k base rc=0 wall=7160ms maxrss_kib=161856 user_s=0.802 sys_s=3.853 status=0
+cpu_usage_usec=5110235
+noop-400k mem rc=0 wall=5930ms maxrss_kib=13840 user_s=0.914 sys_s=3.393 status=0
+cpu_usage_usec=4611627
+wifi=off
+zero=off
+NOOP-AB-DONE

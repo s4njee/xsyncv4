@@ -35,25 +35,58 @@ pub fn shell_quote(text: &[u8]) -> Vec<u8> {
     quoted
 }
 
-/// `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh; split into words, then the host.
-pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
-    let rsh = cli
-        .rsh
+/// The remote shell: `-e`, else `$XSYNC_RSH`, else `$RSYNC_RSH`, else ssh.
+pub fn shell_string(cli: &Cli) -> OsString {
+    cli.rsh
         .clone()
         .or_else(|| std::env::var_os("XSYNC_RSH"))
         .or_else(|| std::env::var_os("RSYNC_RSH"))
-        .unwrap_or_else(|| OsString::from("ssh"));
-    let words = cli::split_words(&rsh);
+        .unwrap_or_else(|| OsString::from("ssh"))
+}
+
+/// The remote shell's words.
+pub fn shell_words(cli: &Cli) -> Vec<OsString> {
+    cli::split_words(&shell_string(cli))
+}
+
+/// The remote shell's words, then the host.
+pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
+    Ok(shell(cli, host, false)?.0)
+}
+
+/// The command that carries a transfer: over ssh it may also get a cipher list
+/// (`ciphers::choose`) and have its log watched for what it negotiated (`transport`).
+pub fn transfer_command(cli: &Cli, host: &[u8]) -> io::Result<(Command, Option<crate::transport::Watch>)> {
+    shell(cli, host, true)
+}
+
+fn shell(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<(Command, Option<crate::transport::Watch>)> {
+    let words = shell_words(cli);
     if words.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty remote shell command"));
     }
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
-    if cli.require_pq {
+    let mut watch = None;
+    let pq = crate::transport::require_pq(cli);
+    if pq {
+        crate::transport::refuse_kex_in_e(&words)?;
         require_pq(&mut command, &words[0])?;
     }
+    if transfer && crate::ciphers::is_ssh(&words) {
+        let config = crate::transport::ssh_config(&words, host);
+        let cipher = crate::ciphers::choose(&words, host, config.as_deref());
+        if cli.verbose >= 2 && !cipher.is_empty() {
+            eprintln!("xs-rs: both ends have AES instructions; asking ssh for aes128-gcm first");
+        }
+        command.args(cipher);
+        watch = crate::transport::watch(&mut command, &words, config.as_deref());
+        if pq && watch.is_none() {
+            crate::transport::unwatched_pq_check(config.as_deref())?;
+        }
+    }
     command.arg(OsStr::from_bytes(host));
-    Ok(command)
+    Ok((command, watch))
 }
 
 /// ssh's post-quantum key exchanges, best first: ML-KEM hybrids (OpenSSH 9.9, the default
@@ -71,7 +104,7 @@ fn require_pq(command: &mut Command, program: &OsStr) -> io::Result<()> {
     }
     if name != b"ssh" {
         return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
+            io::ErrorKind::Unsupported,
             format!(
                 "--require-pq works with ssh and xs-helper; {} is neither (require it in that program's own settings and leave out --require-pq)",
                 program.to_string_lossy()

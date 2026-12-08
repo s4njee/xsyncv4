@@ -796,8 +796,9 @@ impl Ui {
         );
         if let Some((success, code)) = complete {
             out.push_str(&format!(
-                ",\"success\":{success},\"exit_code\":{}",
-                code.map_or_else(|| "null".to_string(), |code| code.to_string())
+                ",\"success\":{success},\"exit_code\":{},\"transport\":{}",
+                code.map_or_else(|| "null".to_string(), |code| code.to_string()),
+                crate::transport::json()
             ));
         }
         out.push_str("}\n");
@@ -1351,6 +1352,9 @@ pub fn summary(stats: bool, verbose: i64, dry_run: bool, human: bool) -> String 
             fmt_num(total),
             if dry_run { " (DRY RUN)" } else { "" }
         ));
+        if let Some(transport) = crate::transport::describe() {
+            out.push_str(&format!("transport is {transport}\n"));
+        }
     }
     if dry_run && verbose >= 0 {
         out.push_str(&format!(

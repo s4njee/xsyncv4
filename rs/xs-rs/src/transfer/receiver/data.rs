@@ -33,7 +33,7 @@ use crate::transfer::hardlink::HardLinks;
 use crate::transfer::event::{taken_event, transferred_code};
 use crate::transfer::outbox::FrameTx;
 
-use super::dir::RecvDir;
+use super::dir::{release_finished, RecvDir};
 use super::{Receiving, WholeJob};
 
 pub(super) struct DataState {
@@ -95,7 +95,7 @@ pub(in crate::transfer) fn decode_data(payload: Vec<u8>, features: u64) -> io::R
 /// Write one small file and report it.
 pub(super) fn write_job(r: &Receiving, job: WholeJob) -> io::Result<()> {
     let bytes = &job.records[job.bytes.clone()];
-    write_whole(&job.dir, &job.name, &job.final_path, &job.attrs, bytes, r.opts)?;
+    write_whole(&job.dir, &job.name, &job.final_path, &job.attrs, bytes, r.opts, job.fresh)?;
     r.created_files.fetch_add(1, Ordering::Relaxed);
     crate::progress::STATS.done_files.fetch_add(1, Ordering::Relaxed);
     crate::progress::small_file_done();
@@ -175,7 +175,7 @@ pub(super) fn process_delta_request(
     payload: &[u8],
     opts: &Options,
     features: u64,
-    dirs: &mut [Option<RecvDir>],
+    dirs: &mut [Option<Box<RecvDir>>],
 ) -> io::Result<()> {
     if features & feature::DELTA == 0 {
         return bad("protocol error: unnegotiated delta request");
@@ -221,7 +221,7 @@ pub(super) fn process_data(
     features: u64,
     streams: &mut xattr::Incoming,
     ids: &idmap::Receiver,
-    dirs: &mut [Option<RecvDir>],
+    dirs: &mut [Option<Box<RecvDir>>],
     infiles: &mut HashMap<(u32, u32, u32), InFile>,
     pool: &mut WritePool,
     r: &Receiving,
@@ -293,6 +293,7 @@ pub(super) fn process_data(
                 let event = taken_event(&code, &event_path, &event_source, T_REG, bytes.len() as i64, bytes.len() as i64);
                 r.queue_write(WholeJob {
                     dir: target,
+                    fresh: before.is_none(),
                     name,
                     final_path,
                     attrs,
@@ -484,6 +485,7 @@ pub(super) fn process_data(
             }
             _ => return bad("protocol error: unknown DATA record"),
         }
+        release_finished(dirs, id, &r.held);
     }
     Ok(added_bytes)
 }
@@ -534,7 +536,7 @@ pub(super) fn cleanup_partial(infiles: &mut HashMap<(u32, u32, u32), InFile>, op
 /// returned; a failed attempt is removed only after its writes have drained.
 pub(super) fn finish_ready(
     r: &Receiving,
-    dirs: &mut [Option<RecvDir>],
+    dirs: &mut [Option<Box<RecvDir>>],
     infiles: &mut HashMap<(u32, u32, u32), InFile>,
     key: (u32, u32, u32),
 ) -> io::Result<u64> {
@@ -587,6 +589,7 @@ pub(super) fn finish_ready(
             dir.received(key.1);
             dir.bases.remove(&key.1);
         }
+        release_finished(dirs, key.0, &r.held);
         r.partial_failure.store(true, Ordering::Relaxed);
         if opts.partial && prefix_ok && status == 2 {
             let keep = contiguous(&infile.ranges, total);
@@ -610,6 +613,7 @@ pub(super) fn finish_ready(
         dir.received(key.1);
         dir.bases.remove(&key.1);
     }
+    release_finished(dirs, key.0, &r.held);
     let code = transferred_code(opts, before.as_ref(), &entry);
     let event = taken_event(&code, &event_path, &entry.output_source, T_REG, total, total);
     r.emit_or_defer(link_key.as_ref(), &event_path, event)?;
@@ -618,7 +622,7 @@ pub(super) fn finish_ready(
 
 pub(super) fn drain_writes(
     r: &Receiving,
-    dirs: &mut [Option<RecvDir>],
+    dirs: &mut [Option<Box<RecvDir>>],
     infiles: &mut HashMap<(u32, u32, u32), InFile>,
     pool: &WritePool,
 ) -> io::Result<u64> {

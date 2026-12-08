@@ -131,6 +131,10 @@ def check_inventory(name, host, report, now=None):
                 problems.append(f'{name}: a netem qdisc or its timer is still active')
             if state.get('governor_saved') != 'no':
                 problems.append(f'{name}: a previous run left the governor changed')
+            if state.get('wifi', 'off') != 'off' or state.get('wifi_timer', 'off') != 'off':
+                problems.append(f'{name}: the wifi link shaping or its timer is still active')
+            if state.get('zero', 'off') != 'off' or state.get('maxfreq_saved', 'no') != 'no':
+                problems.append(f'{name}: the zero profile is still set, or left the frequency capped')
     return problems
 
 

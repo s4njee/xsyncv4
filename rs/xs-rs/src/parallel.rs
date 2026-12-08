@@ -13,7 +13,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -61,7 +61,8 @@ extern "C" {
 const EINTR: i32 = 4;
 
 fn read_at(file: &File, offset: u64, want: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = vec![0u8; want];
+    let mut buffer = crate::buffers::take(want);
+    buffer.resize(want, 0);
     let mut done = 0usize;
     while done < want {
         let count = unsafe {
@@ -92,6 +93,11 @@ fn read_at(file: &File, offset: u64, want: usize) -> io::Result<Vec<u8>> {
 /// workers, passing each completed range to `emit` on the calling thread.
 /// Returns false if any range came up short; the emitted ranges are padded so
 /// the peer sees a complete, well-formed attempt and the END marks failure.
+///
+/// At most two ranges per worker wait for `emit`. Reading usually outruns
+/// compressing and sending, and with no bound a whole file came to sit in
+/// memory: on csearchv3 to the Mac, a few files of 50-113 MiB read at once
+/// took the sender from about 110 MiB to 344-431.
 pub fn read_ranges<F>(path: &Path, total: u64, jobs: usize, span: u64, mut emit: F) -> io::Result<bool>
 where
     F: FnMut(u64, Vec<u8>) -> io::Result<()>,
@@ -102,8 +108,11 @@ where
     let ranges = total.div_ceil(span) as usize;
     let workers = jobs.clamp(1, ranges.max(1));
     let next = AtomicUsize::new(0);
-    let (tx, rx) = channel::<(u64, Vec<u8>, bool)>();
+    let (tx, rx) = sync_channel::<(u64, Vec<u8>, bool)>(workers * 2);
     std::thread::scope(|scope| -> io::Result<bool> {
+        // Owned here, so an early return drops it before the scope joins the
+        // workers: one blocked on a full queue then fails its send and stops.
+        let rx = rx;
         for _ in 0..workers {
             let tx = tx.clone();
             let next = &next;
@@ -240,5 +249,48 @@ impl Drop for WritePool {
         for worker in self.workers.drain(..) {
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(tag: &str, len: usize) -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!("xs-rs-ranges-{tag}-{}", std::process::id()));
+        let bytes: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn every_range_arrives_once_with_its_bytes() {
+        let len = 37 * 4096 + 123;
+        let path = temp_file("all", len);
+        let mut seen = vec![false; len.div_ceil(4096)];
+        let complete = read_ranges(&path, len as u64, 4, 4096, |offset, bytes| {
+            let index = (offset / 4096) as usize;
+            assert!(!seen[index], "range {index} twice");
+            seen[index] = true;
+            for (i, byte) in bytes.iter().enumerate() {
+                assert_eq!(*byte, ((offset as usize + i) % 251) as u8);
+            }
+            // A slow consumer: the workers fill the bounded queue and wait.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            Ok(())
+        })
+        .unwrap();
+        assert!(complete);
+        assert!(seen.iter().all(|&s| s));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_failed_emit_returns_without_waiting_on_blocked_workers() {
+        let len = 64 * 4096;
+        let path = temp_file("fail", len);
+        let result = read_ranges(&path, len as u64, 4, 4096, |_, _| Err(io::Error::other("stop")));
+        assert!(result.is_err());
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -1,0 +1,44 @@
+#!/bin/sh
+# zero-exec PROGRAM ARGS...: run PROGRAM inside the zero profile's cgroup (see xsbench-helper
+# `zero set`), so a bigger host stands in for a Pi Zero 2 W. Name it as the remote program:
+#
+#   xs-rs -a --rsync-path='~/.local/bin/zero-exec xs-rs' SRC/ HOST:DST/
+#   rsync -a --rsync-path='~/.local/bin/zero-exec rsync' SRC/ HOST:DST/
+#
+# The program's peak RSS and CPU time go to ~/xsbench/zero.rusage; the cgroup's own counters
+# (memory peak with page cache, CPU including the kernel and sshd, I/O) are read with
+# `xsbench-helper zero stats`. Fails with 126 when the profile is not set, rather than
+# quietly running unconstrained.
+set -eu
+# This process, and the sshd session above it: on the small host, sshd's cipher runs on the
+# same slow cores and counts against the same memory.
+pids=$$
+pid=$$
+for _ in 1 2 3 4; do
+  pid=$(awk '/^PPid:/ { print $2 }' "/proc/$pid/status" 2>/dev/null) || break
+  case "$pid" in '' | 0 | 1) break ;; esac
+  case "$(cat "/proc/$pid/comm" 2>/dev/null)" in
+    sshd*)
+      [ "$(stat -c %u "/proc/$pid")" = "$(id -u)" ] && pids="$pids $pid"
+      break
+      ;;
+  esac
+done
+for pid in $pids; do
+  if ! moved=$(sudo -n /usr/local/sbin/xsbench-helper zero enter "$pid" 2>&1); then
+    echo "zero-exec: $moved" >&2
+    exit 126
+  fi
+done
+PATH=$HOME/.local/bin:$PATH
+export PATH
+out=$HOME/xsbench/zero.rusage
+mkdir -p "${out%/*}"
+rm -f "$out"
+case "$1" in
+  '~/'*) program="$HOME/${1#??}" ;;
+  *) program=$1 ;;
+esac
+shift
+[ -x "$HOME/.local/bin/rusage-wrap" ] || { echo "zero-exec: ~/.local/bin/rusage-wrap is missing" >&2; exit 126; }
+exec "$HOME/.local/bin/rusage-wrap" "$out" "$program" "$@"
