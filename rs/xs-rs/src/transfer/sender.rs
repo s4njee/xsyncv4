@@ -368,7 +368,7 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
     }
     for entry in &entries {
         crate::progress::seen_entry(&entry.meta);
-        protocol::put_entry(&mut body, &entry.meta, opts, features);
+        protocol::put_entry(&mut body, &entry.meta, entry.path.as_os_str().as_bytes(), opts, features);
         if features & feature::XATTRS != 0 {
             s.streams.put(&mut body, &entry.meta.attrs.xattrs, features, &s.tx)?;
         }

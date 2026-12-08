@@ -146,11 +146,10 @@ pub struct EntryMeta {
     pub size: i64,
     pub link: Vec<u8>,
     pub rdev: u32,
-    /// The sender's source path, carried by every entry when `PF_OUTPUT` is negotiated.
+    /// The sender's source path, carried by every entry when `PF_OUTPUT` is negotiated. Only
+    /// a receiver fills it (from the wire): a sender encodes `SourceEntry::path` instead, so it
+    /// does not hold every path in the tree twice more.
     pub output_source: Vec<u8>,
-    /// `FilterList::absolute_path` of the source, carried when filters, relative
-    /// paths or files-from are negotiated.
-    pub filter_source: Vec<u8>,
     /// Whether a selected directory must be descended into (`IF_SELECTED_CHILD`).
     pub selected: bool,
     /// With `-c`, a regular file's XXH3-128 (low, high), sent after its size.
@@ -175,7 +174,9 @@ pub fn get_dir_attrs(d: &mut Decoder<'_>, features: u64) -> Res<Attrs> {
     Ok(Attrs { mode, uid, gid, mtime, mtime_ns, atime, size: 0, ..Attrs::default() })
 }
 
-pub fn put_entry(e: &mut Encoder, entry: &EntryMeta, opts: &Options, features: u64) {
+/// `source` is the entry's source path, sent as its output and filter source when those are
+/// negotiated.
+pub fn put_entry(e: &mut Encoder, entry: &EntryMeta, source: &[u8], opts: &Options, features: u64) {
     e.str(&entry.name).byte(entry.kind).var(entry.attrs.mode as u64).svar(entry.attrs.mtime).var(entry.attrs.mtime_ns as u64);
     if opts.owner || features & feature::CHOWN != 0 {
         e.var(entry.attrs.uid as u64);
@@ -215,10 +216,10 @@ pub fn put_entry(e: &mut Encoder, entry: &EntryMeta, opts: &Options, features: u
         if entry.kind != T_REG {
             e.var(entry.size.max(0) as u64);
         }
-        e.str(&entry.output_source);
+        e.str(source);
     }
     if features & (feature::CVS_FILTERS | feature::RELATIVE | feature::FILES_FROM) != 0 {
-        e.str(&entry.filter_source);
+        e.str(source);
     }
 }
 
@@ -291,14 +292,15 @@ pub fn get_entry(d: &mut Decoder<'_>, opts: &Options, features: u64) -> Res<Entr
         attrs.size = size;
         output_source = d.str().map_err(decode_err)?.to_vec();
     }
-    let mut filter_source = Vec::new();
+    // `FilterList::absolute_path` of the source, sent when filters, relative paths or
+    // files-from are negotiated. Nothing here uses it, so it is checked and not kept.
     if features & (feature::CVS_FILTERS | feature::RELATIVE | feature::FILES_FROM) != 0 {
-        filter_source = d.str().map_err(decode_err)?.to_vec();
+        let filter_source = d.str().map_err(decode_err)?;
         if filter_source.contains(&0) {
             return bad("protocol error: NUL in filter source path");
         }
     }
-    Ok(EntryMeta { name, kind, attrs, size, link, rdev, output_source, filter_source, selected, sum })
+    Ok(EntryMeta { name, kind, attrs, size, link, rdev, output_source, selected, sum })
 }
 
 /// File attributes inside DATA records: mode, uid, gid, mtime, nanoseconds.
@@ -694,15 +696,15 @@ mod tests {
             size: 3,
             link: Vec::new(),
             rdev: 0,
-            output_source: b"/s/a".to_vec(),
-            filter_source: Vec::new(),
+            // A sender leaves this empty: the path given to put_entry is sent.
+            output_source: Vec::new(),
             selected: false,
             sum: [0; 2],
         };
         let opts = Options { owner: true, group: true, ..Options::default() };
         let features = feature::CORE | feature::HLINK | feature::OUTPUT;
         let mut e = Encoder::new();
-        put_entry(&mut e, &entry, &opts, features);
+        put_entry(&mut e, &entry, b"/s/a", &opts, features);
         assert_eq!(
             e.bytes,
             [

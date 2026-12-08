@@ -171,8 +171,7 @@ fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata, opts: &Options) -> i
         size: m.len() as i64,
         link,
         rdev: if kind == T_CHR || kind == T_BLK { m.rdev() as u32 } else { 0 },
-        output_source: path.as_os_str().as_bytes().to_vec(),
-        filter_source: path.as_os_str().as_bytes().to_vec(),
+        output_source: Vec::new(),
         selected: false,
         sum: [0; 2],
     };
@@ -220,7 +219,6 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                     xattrs: crate::xattr::XattrSet::default(),
                     acls: crate::acls::AclSet::default(),
                 };
-                let source = child.as_os_str().as_bytes().to_vec();
                 let meta = EntryMeta {
                     name: item.name,
                     kind: T_REG,
@@ -228,8 +226,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
                     size: item.size as i64,
                     link: Vec::new(),
                     rdev: 0,
-                    output_source: source.clone(),
-                    filter_source: source,
+                    output_source: Vec::new(),
                     selected: false,
                     sum: [0; 2],
                 };
@@ -610,8 +607,7 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
                     size: implied_meta.len() as i64,
                     link: Vec::new(),
                     rdev: 0,
-                    output_source: physical.as_os_str().as_bytes().to_vec(),
-                    filter_source: physical.as_os_str().as_bytes().to_vec(),
+                    output_source: Vec::new(),
                     selected: true,
                     sum: [0; 2],
                 },
