@@ -35,15 +35,15 @@ The ideas for changing any of this are in [backlog-crypto.md](../backlog-crypto.
 
 On rs/p2 the build links only zstd and xxHash, through FFI. There are no crates.io dependencies and no crypto library.
 
-Branch `features/f1-zfs-journal` (at 5d201228, with F9 in progress) adds:
+Branch `features/f1-zfs-journal` adds the following. It is described at 5d201228; F9 is in commits b28d8070 and 4cfdadc5, not pushed yet.
 
 | Layer | What | Algorithm | Code | Protects against |
 |---|---|---|---|---|
 | iroh/QUIC (F8) | Key exchange, encryption | TLS 1.3 from rustls 0.23.46 with the `ring` provider: X25519, P-256 or P-384 (**classical**), then AES-GCM or ChaCha20-Poly1305 | `rs/xs-helper`, iroh 1.4.1 | Eavesdropping, tampering, the relay reading traffic |
 | iroh/QUIC | Machine identity | Ed25519 key (`~/.config/xs-helper/secret.key`). The 64-hex ID is the public key. `listen --allow ID` is the allowlist. | `rs/xs-helper` | Anyone not on the allowlist connecting |
 | `XS_HELPER_TCP=aes` | Data streams on TCP beside iroh | AES-256-GCM, keyed per transfer over the iroh connection | `rs/xs-helper` | As iroh, for the data. `XS_HELPER_TCP=plain` has **no encryption** |
-| `xs-blast` | UDP bulk test tool | AES-256-GCM via ring, with a pre-shared `XS_BLAST_KEY`; nonce = sequence number, AAD = session id | `rs/xs-blast` | Tampering and reading, given a secret key |
-| `--direct` (F9, in progress) | Data on TCP beside ssh | AES-256-GCM via ring. The server sends a fresh 256-bit key inside ssh (DIRECT_OFFER). Each connection proves the key with a sealed hello and ack. The nonce is direction, stream index and a counter. A sealed end record stops truncation. If the data connections fail, the data stays on ssh. | `rs/xs-rs/src/direct.rs` | Eavesdropping, injection, truncation, a stranger on the port |
+| `xs-blast` | UDP bulk prototype, rate-based with RaptorQ repair | AES-256-GCM via ring over 64 KiB units, with a pre-shared `XS_BLAST_KEY`; nonce = sequence number, AAD = session id | `rs/xs-blast` | Tampering and reading, given a secret key |
+| `--direct` (F9) | Data on TCP beside ssh: one connection per sending worker (`-j`, 8 by default, at most 16) | AES-256-GCM via ring. The server makes a fresh 256-bit key per transfer (ring `SystemRandom`) and sends it inside ssh (DIRECT_OFFER, frame 67). Each connection sends its index in clear, then a sealed hello, and gets a sealed ack. The nonce is direction, stream index, two zero bytes and a 64-bit counter starting at 1. Records are at most 256 KiB, and a sealed end record stops truncation. Feature bit `DIRECT_TCP` (1<<49), offered only when `SSH_CONNECTION` gives the server an address. Any failure keeps the data on ssh. | `rs/xs-rs/src/direct.rs` | Eavesdropping, injection, truncation, a stranger on the port |
 
 ## 3. The transport: ssh
 
@@ -103,6 +103,17 @@ What that means at line rate:
   - rsync's CPU fell further with AES-128 (0.29–0.44 of xs's against 0.41–0.50 with ChaCha20).
 
   At 1 GbE the cipher costs CPU, not time, which confirms H12 for this pair. xs-rs has not been measured.
+- **Transports on the features branch.**
+  - `--direct` from freya to neo at 1 GbE (512 MiB, 2026-12-08) ran at 113 MB/s on both push and pull, against 107–113 MB/s for ssh. Both are at line rate, so this shows the sealing costs nothing visible at 1 GbE, not how much faster it is. There is no 10 GbE figure yet.
+  - Between the Mac and mars on the direct cable (8 × 256 MiB, from the iroh branch's notes):
+
+    | Transport | Push | Pull |
+    |---|---|---|
+    | ssh | 365–374 MB/s | 396–693 MB/s |
+    | iroh QUIC | 32–97 MB/s | 52–91 MB/s |
+    | iroh control, data on TCP (`XS_HELPER_TCP=aes` or `plain`) | 380–383 MB/s | 710–718 MB/s |
+
+    QUIC is CPU-bound there, at about 33 µs per packet in iroh's UDP path on macOS. `aes` and `plain` ran at the same speed, because each stream seals on its own core: on hosts with AES hardware, the per-stream AEAD is not what limits these transports.
 - **QUIC on a Pi 4.** The lab3 writeup measured one iroh/QUIC connection from a Pi 4 at 24–28 MB/s, against 72–89 MB/s for ssh with ChaCha20. Without AES hardware, the per-packet cipher and the UDP path are the limit. A QUIC or TLS transport there must choose ChaCha20.
 
 The one-time cost of the post-quantum key exchange does not matter at these scales:
