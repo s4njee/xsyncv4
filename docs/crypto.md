@@ -95,6 +95,34 @@ Measured 2026-12-08: `openssl speed -evp` on one core, 16 KiB buffers. XXH3 is f
 | neo (Pi 5) | 2.22 | 0.71 | 1.51 | 0.35 | |
 | orion (Pi 4) | 0.058 | 0.27 | 0.14 | 0.16 | |
 
+Measured again 2026-12-08 with the libraries xs-rs itself uses (K37): XXH3 from xxHash, the rest from aws-lc-rs, and BLAKE3 for K6. The program is `rs/xs-rs/examples/crypto_bench.rs`. Figures are GB/s on one core, on 1 MiB buffers; 256 KiB gave the same within 3%. neo was offline.
+
+| Host | XXH3-64 | XXH3-128 | BLAKE3 | BLAKE3, all cores | SHA-256 | AES-128-GCM | AES-256-GCM | ChaCha20-Poly1305 |
+|---|---|---|---|---|---|---|---|---|
+| apollo (Ryzen 9 7900X, 24 threads) | 28.7 | 28.7 | 8.6 | 94 | 2.27 | 18.1 | 15.7 | 3.92 |
+| orion (Pi 4, 4 cores, no crypto extensions) | 4.2 | 4.1 | 0.36 | 1.31 | 0.13 | 0.05 | 0.04 | 0.21 |
+
+What these numbers say:
+
+- **For K6's hash.** BLAKE3 is about 3.8× faster than SHA-256 on apollo and 2.8× faster on orion, but 3 to 12 times slower than XXH3 on one core. On orion, one core of BLAKE3 (360 MB/s) is still three times 1 GbE.
+- **For K38.** On orion, ChaCha20 is 5× faster than AES-256-GCM, which is why `--direct` picks it there. On apollo it is the other way round (15.7 against 3.9).
+
+Public-key operations with aws-lc-rs (K40), in µs per operation:
+
+| Operation | apollo | orion |
+|---|---|---|
+| X25519: two keys and an agreement | 27 | 183 |
+| ML-KEM-768 keygen | 9.1 | 73 |
+| ML-KEM-768 encapsulate | 9.5 | 79 |
+| ML-KEM-768 decapsulate | 11.2 | 89 |
+| Ed25519 sign / verify | 5.7 / 24.8 | 45 / 218 |
+| ML-DSA-44 sign / verify | 58 / 16 | 449 / 159 |
+| ML-DSA-65 sign / verify | 85 / 26 | 711 / 271 |
+
+Sizes, as measured: an ML-KEM-768 public key is 1,184 bytes and a ciphertext 1,088. ML-DSA-44 has a 1,312-byte key and 2,420-byte signature; ML-DSA-65 has 1,952 and 3,309.
+
+So the post-quantum half of a hybrid key exchange (keygen, encapsulate and decapsulate: about 240 µs on a Pi 4, 30 µs on a Ryzen) costs about as much as the X25519 half. That is well under the 5 ms per connection in §9's hypothesis, before counting any network time.
+
 What that means at line rate:
 
 - **neo at 1 GbE (118 MB/s).** ChaCha20 costs about 17% of a core, and AES-GCM would cost about 5%. That only matters when the four cores are busy, which is the case PI-4 and PI-9 describe.

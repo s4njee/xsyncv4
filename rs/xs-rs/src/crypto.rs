@@ -8,13 +8,12 @@
 //! | Use | Algorithm | Chosen by | Code |
 //! |---|---|---|---|
 //! | DATA frame check | XXH3-64, seed 0 | fixed (protocol v4) | transfer/sender.rs, transfer/receiver/data.rs |
-//! | Delta block hashes | rolling sum, then XXH3-64 (seeded with `HASH_SEED`) | feature bit `HASH_SEED` | delta.rs |
-//! | Whole-file digest (DELTA_END, `-c`, resume) | XXH3-128 (seeded with `HASH_SEED`) | feature bit `HASH_SEED` | delta.rs, scan.rs, resume.rs |
+//! | Delta block hashes | rolling sum, then XXH3-64, seed 0 | fixed (protocol v4; K7 plans a per-transfer seed) | delta.rs |
+//! | Whole-file digest (DELTA_END, `-c`, resume) | XXH3-128, seed 0 | fixed (protocol v4; K6 plans a cryptographic choice) | delta.rs, scan.rs, resume.rs |
 //! | `--direct` records | AES-256-GCM, or ChaCha20-Poly1305 | `DIRECT_SUITES`, by both ends' hardware (`Aead::choose`) | direct.rs |
 //! | `--direct` key | 256 random bits, sent inside ssh | | direct.rs |
 //! | S3 requests | SigV4: SHA-256, HMAC-SHA-256 | AWS | s3.rs |
 //! | S3 HTTPS | TLS 1.3 or 1.2 (rustls), X25519MLKEM768 first | the server | s3.rs, `tls_provider` |
-//! | ssh cipher order | AES-GCM first only where both ends have AES (`--ssh-cipher=auto`) | K1 | remote.rs |
 //!
 //! The transports' own cryptography (ssh's key exchange, iroh's TLS) belongs to ssh and
 //! xs-helper; docs/crypto.md has the full inventory.

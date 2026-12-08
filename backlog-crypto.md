@@ -530,6 +530,10 @@ Check these about twice a year, and adjust the docs:
   - Record the numbers in docs/crypto.md §3.
 - **Why.** docs/crypto.md has openssl and xxhsum numbers. K1, K6 and K9 need the same numbers measured at xs-rs's own buffer sizes and thread counts.
 - **Size.** S.
+- **Status (2026-12-08): done on apollo and orion.** neo was offline, and the Mac could not be reached.
+  - **Built:** `rs/xs-rs/examples/crypto_bench.rs` (`cargo run --release --example crypto_bench`). It measures XXH3-64 and XXH3-128 (xxHash), SHA-256, AES-128/256-GCM and ChaCha20-Poly1305 (aws-lc-rs), and BLAKE3 on one thread and on all threads, at 256 KiB and 1 MiB. BLAKE3 is a dev-dependency only, so xs-rs itself does not link it.
+  - **Results:** in docs/crypto.md §3. BLAKE3 is 3–4× faster than SHA-256 and 3–12× slower than XXH3 on one core. On the Pi 4, ChaCha20 is 5× faster than AES-GCM.
+  - **Not done:** neo and the Mac.
 
 ---
 
@@ -600,6 +604,12 @@ All of them use the lab's paired-block design (experiments.md §5): both arms in
   - Record operations per second and the bytes of each key, ciphertext and signature.
 - **Why.** Every later item is these numbers multiplied by how often each operation happens. The A72 and A53 numbers decide whether any of it matters.
 - **Size.** S.
+- **Status (2026-12-08): the aws-lc-rs half is done, on apollo and orion.**
+  - **Results:** the same `crypto_bench` measures X25519, ML-KEM-768 (keygen, encapsulate, decapsulate), Ed25519, ML-DSA-44 and ML-DSA-65, with sizes. They are in docs/crypto.md §3. On a Pi 4, ML-KEM-768's three operations take about 240 µs in all, and X25519's take 183 µs.
+  - **Not done:**
+    - `openssl speed -kem-algorithms` and `-signature-algorithms`;
+    - SLH-DSA, which aws-lc-rs does not expose;
+    - neo, and an A53 host.
 
 ### K41. ssh connection setup: post-quantum against classical
 

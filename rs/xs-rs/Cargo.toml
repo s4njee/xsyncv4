@@ -20,3 +20,8 @@ ureq = { version = "=3.5.2", default-features = false, features = ["rustls-no-pr
 [[bin]]
 name = "xs-rs"
 path = "src/main.rs"
+
+# Only for examples/crypto_bench.rs (backlog-crypto K37): BLAKE3 is measured against XXH3 and
+# SHA-256 before K6 decides whether xs-rs uses it.
+[dev-dependencies]
+blake3 = { version = "=1.8.9", features = ["rayon"] }
