@@ -1056,9 +1056,63 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
 }
 
+/// `xs-rs --serve-fs [--label NAME] [--workers N] ROOT`: serve ROOT read-only to an xs
+/// mount (`docs/mount-protocol.md`) on stdin/stdout, as `--server` serves a transfer.
+fn serve_fs(args: &[std::ffi::OsString]) -> i32 {
+    let mut options = xs_fs::server::ServeOptions::new("");
+    let mut root = None;
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.to_str() {
+            Some("--label") => options.label = iter.next().map(|label| label.to_string_lossy().into_owned()),
+            Some("--workers") => match iter.next().and_then(|n| n.to_str()?.parse().ok()) {
+                Some(n) => options.workers = n,
+                None => {
+                    eprintln!("xs-rs: --workers needs a number");
+                    return 1;
+                }
+            },
+            _ if root.is_none() => root = Some(arg.clone()),
+            _ => {
+                eprintln!("xs-rs: --serve-fs takes one ROOT, then got {}", arg.to_string_lossy());
+                return 1;
+            }
+        }
+    }
+    let Some(root) = root else {
+        eprintln!("xs-rs: --serve-fs needs a ROOT");
+        return 1;
+    };
+    options.root = root.into();
+    let result = protocol_stdio().and_then(|(input, output)| {
+        let input = BufReader::with_capacity(256 << 10, input);
+        xs_fs::server::serve(input, BufWriter::with_capacity(256 << 10, output), &options)
+    });
+    match result {
+        Ok(()) => 0,
+        Err(error) => {
+            // A reason already sent to the client would otherwise reach the same terminal
+            // twice, through ssh.
+            if !xs_fs::server::was_reported(&error) {
+                eprintln!("xs-rs: {error}");
+            }
+            if error.kind() == io::ErrorKind::InvalidData {
+                2
+            } else {
+                12
+            }
+        }
+    }
+}
+
 fn main() {
+    let serving_fs = std::env::args_os().nth(1).is_some_and(|arg| arg == "--serve-fs");
     // Before any thread starts, so that every thread inherits the blocked signals.
-    signals::install(std::env::args_os().any(|arg| arg == "--server"));
+    signals::install(serving_fs || std::env::args_os().any(|arg| arg == "--server"));
+    if serving_fs {
+        let args: Vec<_> = std::env::args_os().skip(2).collect();
+        std::process::exit(serve_fs(&args));
+    }
     // Reading the umask sets it for a moment: done here, no other thread can create a file
     // under the wrong mask meanwhile.
     ffi::current_umask();
@@ -1072,7 +1126,7 @@ fn main() {
     if cli.help {
         println!(
             "xs-rs: a Rust xs speaking the version 4 stream\n\n\
-             usage: xs-rs [options] SRC... DEST\n       xs-rs --server\n\n\
+             usage: xs-rs [options] SRC... DEST\n       xs-rs --server\n       xs-rs --serve-fs [--label NAME] [--workers N] ROOT\n\n\
              -a, --archive         archive mode\n\
              -n, --dry-run         show what would change and write nothing\n\
              -j, --jobs=N          worker threads (default 4; -jN splits one large file)\n\
@@ -1085,7 +1139,8 @@ fn main() {
                  --install HOST    install this version at HOST:~/.local/bin/xs-rs\n\
                  --force           with --install, replace a newer or unknown version\n\
                  --no-fallback     fail, rather than run rsync, when the remote has no xs-rs\n\
-                 --server          speak the server side on stdin/stdout"
+                 --server          speak the server side on stdin/stdout\n\
+                 --serve-fs ROOT   serve ROOT read-only to an xs mount on stdin/stdout"
         );
         return;
     }

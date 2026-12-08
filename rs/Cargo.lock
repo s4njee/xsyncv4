@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
+name = "xs-fs"
+version = "0.1.0"
+dependencies = [
+ "xs-wire",
+]
+
+[[package]]
 name = "xs-rs"
 version = "0.1.0"
 dependencies = [
+ "xs-fs",
  "xs-wire",
 ]
 

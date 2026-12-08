@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 xs-wire = { path = "../xs-wire" }
+xs-fs = { path = "../xs-fs" }
 
 [[bin]]
 name = "xs-rs"
