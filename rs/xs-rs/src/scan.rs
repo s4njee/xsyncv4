@@ -2,11 +2,11 @@
 //! `symlink_metadata`, and the root rules of `build_root` in local.cpp.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use crate::os::OsStrExt;
+use crate::os::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crate::filter::FilterList;
@@ -56,7 +56,7 @@ pub static OPEN_NOATIME: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub fn open_source(path: &Path) -> io::Result<fs::File> {
     #[cfg(target_os = "linux")]
     if OPEN_NOATIME.load(std::sync::atomic::Ordering::Relaxed) {
-        use std::os::unix::fs::OpenOptionsExt;
+        use crate::os::OpenOptionsExt;
         const O_NOATIME: i32 = 0o1000000;
         match fs::OpenOptions::new().read(true).custom_flags(O_NOATIME).open(path) {
             Err(error) if error.raw_os_error() == Some(1) => {}
@@ -166,7 +166,7 @@ pub fn entry_for_followed(path: &Path, name: Vec<u8>, opts: &Options, follow: bo
 /// An entry from its metadata, already looked up; only a symlink's target is read here.
 fn entry_from(path: &Path, name: Vec<u8>, m: &fs::Metadata, opts: &Options) -> io::Result<SourceEntry> {
     let kind = kind_of(m);
-    let link = if kind == T_LNK { fs::read_link(path)?.into_os_string().into_vec() } else { Vec::new() };
+    let link = if kind == T_LNK { crate::os::link_bytes(&fs::read_link(path)?) } else { Vec::new() };
     let meta = EntryMeta {
         name,
         kind,
@@ -204,7 +204,7 @@ fn scan_bulk(path: &Path, opts: &Options) -> Option<Vec<SourceEntry>> {
         if item.name.is_empty() || item.name == b"." || item.name == b".." {
             continue;
         }
-        let child = path.join(OsString::from_vec(item.name.clone()));
+        let child = path.join(crate::os::name(&item.name));
         let entry = match item.nlink {
             Some(nlink) if item.complete && item.mode & 0o170000 == 0o100000 => {
                 let attrs = Attrs {
@@ -269,7 +269,7 @@ pub fn scan_dir(path: &Path, opts: &Options) -> io::Result<Vec<SourceEntry>> {
                 continue;
             }
         };
-        let name = item.file_name().as_bytes().to_vec();
+        let name = crate::os::name_bytes(&item.file_name()).into_owned();
         if name.is_empty() || name == b"." || name == b".." {
             continue;
         }
@@ -484,7 +484,7 @@ impl RelativePath {
         Ok(Self {
             base,
             logical,
-            physical: PathBuf::from(OsString::from_vec(physical)),
+            physical: PathBuf::from(crate::os::os_string(physical)),
             contents,
             cut_prefix,
         })
@@ -592,15 +592,15 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
         }
         let mut logical = Vec::new();
         let mut physical = if path.cut_prefix {
-            PathBuf::from(OsString::from_vec(join_rel(&path.base, b".")))
+            PathBuf::from(crate::os::os_string(join_rel(&path.base, b".")))
         } else {
-            PathBuf::from(OsString::from_vec(path.base.clone()))
+            PathBuf::from(crate::os::os_string(path.base.clone()))
         };
         let mut start = 0;
         while let Some(offset) = path.logical[start..].iter().position(|&b| b == b'/') {
             let end = start + offset;
             let name = path.logical[start..end].to_vec();
-            physical = physical.join(OsStr::from_bytes(&name));
+            physical = physical.join(crate::os::name(&name));
             let Ok(implied_meta) = fs::metadata(&physical) else { break };
             if kind_of(&implied_meta) != T_DIR {
                 break;
@@ -633,7 +633,7 @@ pub fn build_selection(sources: &[OsString], names: Option<&[Vec<u8>]>, opts: &O
         if name.is_empty() {
             let attrs = attrs_from(&metadata);
             selection.root_attrs = Some(attrs.clone());
-            selection.root_base = PathBuf::from(OsString::from_vec(join_rel(path.physical.as_os_str().as_bytes(), b".")));
+            selection.root_base = PathBuf::from(crate::os::os_string(join_rel(path.physical.as_os_str().as_bytes(), b".")));
             any_contents = true;
             scan_selected(&mut selection, b"", &path.physical, &attrs, opts, filters, opts.recursive, &mut visited)?;
             continue;
@@ -703,7 +703,7 @@ pub fn build_partial(
     // Each directory's filter context, folded down from the root as the walk would.
     let mut contexts: BTreeMap<Vec<u8>, std::sync::Arc<FilterList>> = BTreeMap::new();
     contexts.insert(Vec::new(), std::sync::Arc::new(filters.in_directory(base, false)));
-    let physical = |rel: &[u8]| if rel.is_empty() { base.to_path_buf() } else { base.join(OsStr::from_bytes(rel)) };
+    let physical = |rel: &[u8]| if rel.is_empty() { base.to_path_buf() } else { base.join(crate::os::rel(rel)) };
     // Sorted, a directory comes before everything inside it.
     let targets: BTreeSet<&Vec<u8>> = complete.iter().chain(walk.iter()).collect();
     let mut walked: Vec<&[u8]> = Vec::new();

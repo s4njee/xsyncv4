@@ -1,5 +1,6 @@
 //! Progress output, `--stats` and `-h`: what a transfer prints when stderr is not a
 //! terminal (the live display is exercised by hand in a pty; its parts have unit tests).
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

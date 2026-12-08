@@ -7,11 +7,10 @@
 //! instead of requested (`if (o.dry_run)` in `Receiver::gen`, `remote.cpp`).
 
 use std::collections::{HashMap, HashSet};
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+use crate::os::OsStrExt;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -138,7 +137,7 @@ fn same_secs(opts: &Options, a: i64, b: i64) -> bool {
 /// contents and should leave the times exact (`same_time_exact`), otherwise to the second.
 fn same_time(opts: &Options, before: &Stat, entry: &EntryMeta) -> bool {
     if opts.checksum && opts.modify_window == 0 {
-        before.mtime() == entry.attrs.mtime && before.mtime_nsec() == entry.attrs.mtime_ns as i64
+        before.mtime() == entry.attrs.mtime && crate::os::same_nsec(before.mtime_nsec(), entry.attrs.mtime_ns as i64)
     } else {
         same_secs(opts, before.mtime(), entry.attrs.mtime)
     }
@@ -173,7 +172,7 @@ fn leaf_final(opts: &Options, path: &Path, attrs: &Attrs, before: Option<&Stat>)
     let (mode_ok, time_ok, owner_ok) = match before {
         Some(metadata) => (
             metadata.mode() & 0o7777 == mode,
-            metadata.mtime() == attrs.mtime && metadata.mtime_nsec() == attrs.mtime_ns as i64,
+            metadata.mtime() == attrs.mtime && crate::os::same_nsec(metadata.mtime_nsec(), attrs.mtime_ns as i64),
             uid.is_none_or(|id| metadata.uid() == id) && gid.is_none_or(|id| metadata.gid() == id),
         ),
         // Made just now, by make_dir with a working mode.
@@ -391,7 +390,7 @@ fn note_metadata(opts: &Options, before: &mut Stat, target: &Path, kind: u8, att
 fn set_perms(opts: &Options, target: &Path, kind: u8, before: &Stat, source_mode: u32) {
     if let Some(mode) = wanted_perms(opts, kind, before, source_mode) {
         if mode != before.mode() & 0o7777 {
-            let _ = fs::set_permissions(target, fs::Permissions::from_mode(mode));
+            let _ = crate::os::set_mode(target, mode);
         }
     }
 }
@@ -412,7 +411,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         let is_dir = exists.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         if flags & protocol::DF_SINGLE != 0 && !trailing && !is_dir {
             let parent = dest_arg.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            let name = dest_arg.file_name().map(|n| n.as_bytes().to_vec()).unwrap_or_default();
+            let name = dest_arg.file_name().map(|n| crate::os::name_bytes(n).into_owned()).unwrap_or_default();
             if name.is_empty() {
                 return bad("protocol error: bad single-file destination");
             }
@@ -458,7 +457,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             if expected != rel {
                 return bad("protocol error: inconsistent directory path");
             }
-            let path = parent.dest.join(OsStr::from_bytes(&entry.name));
+            let path = parent.dest.join(crate::os::name(&entry.name));
             let created = parent.dir_created.get(pidx as usize).copied().unwrap_or(false);
             // The parent's destination listing already carries this entry's metadata;
             // do not stat it again just to decide whether it needs work.
@@ -537,14 +536,14 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 let name = rename_to.as_ref().unwrap_or(&entry.name);
                 listing.get(name).is_some_and(|m| {
                     m.kind() == entry.kind
-                        && xattr::differs(&entry.attrs.xattrs, &dir_path.join(OsStr::from_bytes(name)), entry.kind, &opts.filters, opts)
+                        && xattr::differs(&entry.attrs.xattrs, &dir_path.join(crate::os::name(name)), entry.kind, &opts.filters, opts)
                 })
             })
             .collect()
     };
     for (index, entry) in entries.iter().enumerate() {
         let name = rename_to.clone().unwrap_or_else(|| entry.name.clone());
-        let target = dir_path.join(OsStr::from_bytes(&name));
+        let target = dir_path.join(crate::os::name(&name));
         let mut before = listing.get(&name).cloned();
         if before.as_ref().is_some_and(|m| touched.contains(&(m.dev(), m.ino()))) {
             before = fs::symlink_metadata(&target).ok().map(|m| Stat::from(&m));
@@ -676,7 +675,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 let same = existing
                     .and_then(|m| if m.is_symlink() { fs::read_link(&target).ok() } else { None })
-                    .map(|p| p.as_os_str().as_bytes() == entry.link.as_slice())
+                    .map(|p| crate::os::link_matches(&p, &entry.link))
                     .unwrap_or(false);
                 if !same && existing.is_none() && opts.existing {
                     existing_entries.push(before);
@@ -694,7 +693,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 if !same {
                     dir_modified = true;
                     if !opts.dry_run {
-                        std::os::unix::fs::symlink(OsStr::from_bytes(&entry.link), &target)?;
+                        crate::os::symlink(&entry.link, &target)?;
                     }
                     r.created_links.fetch_add(1, Ordering::Relaxed);
                     let code = link_code(opts, existing, entry);
@@ -730,7 +729,8 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             T_FIFO | T_SOCK | T_CHR | T_BLK => {
                 let device = matches!(entry.kind, T_CHR | T_BLK);
                 let same = existing.is_some_and(|m| m.kind() == entry.kind)
-                    && (!device || fs::symlink_metadata(&target).is_ok_and(|m| std::os::unix::fs::MetadataExt::rdev(&m) as u32 == entry.rdev));
+                    && (!device
+                        || fs::symlink_metadata(&target).is_ok_and(|m| crate::os::MetadataExt::rdev(&m) as u32 == entry.rdev));
                 if if existing.is_some() { opts.ignore_existing } else { opts.existing } {
                     existing_entries.push(before);
                     continue;
@@ -845,7 +845,9 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         let (mode_ok, time_ok, owner_ok) = match &before {
             Some(metadata) => (
                 !working_changed && metadata.mode() & 0o7777 == mode,
-                !dir_modified && metadata.mtime() == attrs.mtime && metadata.mtime_nsec() == attrs.mtime_ns as i64,
+                !dir_modified
+                    && metadata.mtime() == attrs.mtime
+                    && crate::os::same_nsec(metadata.mtime_nsec(), attrs.mtime_ns as i64),
                 uid.is_none_or(|id| metadata.uid() == id) && gid.is_none_or(|id| metadata.gid() == id),
             ),
             // Made by make_dir with mode | 0700 under the umask; its times changed as it filled.
@@ -900,7 +902,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             // A kept partial file is resumed; a device written into is not.
             let prefix = if entry.size > protocol::SMALL_MAX as i64 && existing_entries[index as usize].as_ref().is_none_or(|m| m.is_file()) {
                 let name = rename_to.as_deref().unwrap_or(&entry.name);
-                resume::destination_prefix(&dir_path.join(OsStr::from_bytes(name)), entry.size)
+                resume::destination_prefix(&dir_path.join(crate::os::name(name)), entry.size)
             } else {
                 ResumePrefix::default()
             };

@@ -8,6 +8,7 @@
 //! `real_bucket_round_trip` runs against real S3 when `XS_TEST_S3_URL` names a prefix to use
 //! (`s3://BUCKET/some/prefix/`), with credentials from the environment or ~/.aws. It writes
 //! under that prefix and deletes what it wrote.
+#![cfg(unix)]
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;

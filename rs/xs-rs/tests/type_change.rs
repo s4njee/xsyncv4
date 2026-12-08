@@ -2,6 +2,7 @@
 //! of a file, symlink or special is replaced only when empty. A non-empty one is kept,
 //! reported, and the transfer ends with code 23. Tests that need the C++ binary return
 //! early when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::symlink;

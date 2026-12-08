@@ -1,5 +1,6 @@
 //! `PF_HLINK` against the parent's C++ xs. Tests that need the C++ binary
 //! return early when XS_BIN is unset, as the other interop tests do.
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;

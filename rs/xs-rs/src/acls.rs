@@ -3,9 +3,9 @@
 //! `system.posix_acl_default` xattrs; the wire carries validated records, never
 //! an opaque kernel blob.
 
+use crate::os::OsStrExt;
 use std::ffi::CString;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use xs_wire::{Decoder, Encoder};
@@ -30,6 +30,11 @@ const ENOTSUP: i32 = 95;
 const ENODATA: i32 = 93;
 #[cfg(target_os = "macos")]
 const ENOTSUP: i32 = 45;
+// Windows: the xattr stand-ins fail with ERROR_NOT_SUPPORTED; ERROR_NOT_FOUND never comes.
+#[cfg(windows)]
+const ENODATA: i32 = 1168;
+#[cfg(windows)]
+const ENOTSUP: i32 = 50;
 const ERANGE: i32 = 34;
 
 

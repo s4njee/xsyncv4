@@ -6,8 +6,8 @@
 //! and an `unknown option` fallthrough). `-j/--jobs` is the worker budget: an
 //! explicit value above one also permits splitting one large file into ranges.
 
+use crate::os::OsStrExt;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use crate::protocol::Options;
 
@@ -744,7 +744,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     'v' => cli.verbose += 1,
                     'j' => {
                         let value = if index < bytes.len() {
-                            let value = OsString::from_vec(bytes[index..].to_vec());
+                            let value = crate::os::os_string(bytes[index..].to_vec());
                             index = bytes.len();
                             value
                         } else {
@@ -754,7 +754,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     }
                     'e' => {
                         let value = if index < bytes.len() {
-                            let value = OsString::from_vec(bytes[index..].to_vec());
+                            let value = crate::os::os_string(bytes[index..].to_vec());
                             index = bytes.len();
                             value
                         } else {
@@ -764,7 +764,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                     }
                     'f' => {
                         let value = if index < bytes.len() {
-                            let value = OsString::from_vec(bytes[index..].to_vec());
+                            let value = crate::os::os_string(bytes[index..].to_vec());
                             index = bytes.len();
                             value
                         } else {
@@ -897,6 +897,10 @@ pub fn parse_remote(arg: &OsStr) -> RemoteSpec {
             break;
         }
         if ch == b':' {
+            // Windows: `C:` begins a path on a drive, not a host's.
+            if cfg!(windows) && i == 1 && bytes[0].is_ascii_alphabetic() {
+                break;
+            }
             if i + 1 < bytes.len() && bytes[i + 1] == b':' {
                 return RemoteSpec { remote: true, host: bytes[..i].to_vec(), path: bytes[i + 2..].to_vec(), iroh: false };
             }
@@ -941,7 +945,7 @@ pub fn split_words(command: &OsStr) -> Vec<OsString> {
             present = true;
         } else if matches!(ch, b' ' | b'\t' | b'\n') {
             if present {
-                words.push(OsString::from_vec(std::mem::take(&mut word)));
+                words.push(crate::os::os_string(std::mem::take(&mut word)));
                 present = false;
             }
         } else {
@@ -950,7 +954,7 @@ pub fn split_words(command: &OsStr) -> Vec<OsString> {
         }
     }
     if present {
-        words.push(OsString::from_vec(word));
+        words.push(crate::os::os_string(word));
     }
     words
 }
@@ -962,7 +966,7 @@ pub fn expand_home(path: &[u8]) -> Vec<u8> {
     let slash = path.iter().position(|&b| b == b'/');
     let user = &path[1..slash.unwrap_or(path.len())];
     let home = if user.is_empty() {
-        std::env::var_os("HOME").map(|v| v.into_vec()).unwrap_or_default()
+        std::env::var_os("HOME").map(crate::os::into_bytes).unwrap_or_default()
     } else {
         // A user name lookup outside the MVP; leave it unchanged rather than guessing.
         return path.to_vec();

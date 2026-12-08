@@ -3,6 +3,7 @@
 //! The checks that need no network run always. The real transfer over iroh needs xs-helper
 //! built (`cargo build --release -p xs-helper`) and reaches n0's relay and discovery servers,
 //! so it runs only when asked: `cargo test -p xs-rs --test iroh -- --ignored`.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

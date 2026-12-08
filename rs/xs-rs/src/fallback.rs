@@ -3,12 +3,11 @@
 //! `fallback_to_rsync` (`src/fallback.cpp`), limited to a missing remote program: a remote
 //! that runs and refuses the protocol is an error, not a reason to fall back.
 
-use std::ffi::{OsStr, OsString};
+use crate::os::MetadataExt;
+use crate::os::OsStrExt;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Seek, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -106,7 +105,7 @@ pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
                 flags.extend_from_slice(attached);
             }
             if flags.len() > 1 {
-                kept.push(OsStr::from_bytes(&flags).to_owned());
+                kept.push(crate::os::text(&flags).into_owned());
             }
             flags = vec![b'-'];
             if attached.is_empty() {
@@ -119,7 +118,7 @@ pub fn rsync_arguments(args: &[OsString]) -> Vec<OsString> {
             break;
         }
         if flags.len() > 1 {
-            kept.push(OsStr::from_bytes(&flags).to_owned());
+            kept.push(crate::os::text(&flags).into_owned());
         }
     }
     kept
@@ -177,7 +176,14 @@ pub fn run_rsync(cli: &Cli, reason: &str, strict_code: i32, stdin: Option<&[u8]>
     }
     let _ = io::stdout().flush();
     // exec resets the signal mask that `signals::install` set, so rsync handles ^C itself.
-    let error = command.exec();
+    #[cfg(unix)]
+    let error = std::os::unix::process::CommandExt::exec(&mut command);
+    // Windows cannot replace a process: rsync runs as a child, and its code is ours.
+    #[cfg(windows)]
+    let error = match command.status() {
+        Ok(status) => return status.code().unwrap_or(crate::remote::NOT_FOUND),
+        Err(error) => error,
+    };
     eprintln!("xs-rs: cannot execute {}: {error}", rsync.display());
     crate::remote::NOT_FOUND
 }

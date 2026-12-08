@@ -5,9 +5,9 @@
 //! at once, a server streams LIST_ENTRY frames and a LIST_END, and the client prints those.
 //! Every file type is listed whatever `-l` or `-D` say, and no file is ever opened.
 
+use crate::os::OsStrExt;
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -74,7 +74,7 @@ pub fn walk(sources: &[OsString], opts: &Options, emit: &mut dyn FnMut(Event) ->
             if bytes == b".." || bytes.ends_with(b"/..") {
                 let mut slashed = bytes.to_vec();
                 slashed.push(b'/');
-                OsString::from_vec(slashed)
+                crate::os::os_string(slashed)
             } else {
                 source.clone()
             }

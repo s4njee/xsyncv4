@@ -1,6 +1,7 @@
 //! Everyday rsync behaviour: --delete and its family, the comparison modes (-u, -c,
 //! --size-only, --existing, --ignore-existing, --modify-window) and -x, in every direction:
 //! locally, xs-rs to xs-rs, and with the C++ xs as either peer (when XS_BIN is set).
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -3,6 +3,7 @@
 //!
 //! What proves a run listed only what changed: a destination file changed in place, in a
 //! directory nothing touched on the source, is left alone; a full run would put it right.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::Write;

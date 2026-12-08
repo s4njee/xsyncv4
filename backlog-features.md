@@ -332,6 +332,19 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** L.
 
+**Status (2026-12-08): built, not yet run on Windows.** Branch `features/f1-zfs-journal`.
+
+- **Built:** xs-rs compiles for `x86_64-pc-windows-gnu` (zig, from Linux) and `x86_64-pc-windows-msvc` (CI), as client, local copier and server.
+  - `rs/xs-rs/src/os.rs` is the platform layer: Unix's metadata, file-type, open, positioned-I/O and name traits on Unix, small Windows equivalents on Windows. `ffi.rs` keeps zstd and XXH3; its system calls moved to `ffi/unix.rs`, with `ffi/windows.rs` giving the same functions from Win32 (times, console size and escapes, local time, standard handles). Owners by number, devices, FIFOs, directory-relative files and descriptor passing answer `Unsupported`; xattrs and ACLs fail as on a filesystem without them.
+  - Ctrl-C and closing the console clean up temporary files as SIGINT does. Local paths take `\` and drive letters (`C:` is never a host). Times compare at 100 ns, so unchanged files are not copied again. Read-only files are replaced and deleted. `same_inode` no longer takes Windows' missing inode numbers (0) as one file.
+  - Names (WIN-3's rules, in both directions): `:` `?` `*` and the like to the private-use area and back, trailing dots and spaces, non-UTF-8 bytes as lone surrogates. WTF-8 for Windows names with lone surrogates of their own.
+  - `rs/scripts/build-release.sh x86_64-pc-windows-gnu` builds `xs-rs.exe` with zstd and xxHash from `third_party/`.
+- **Tested:**
+  - On Linux: the name mapping's unit tests (`os::tests`, both directions and round trips); the whole suite, unchanged; clippy with `-D warnings` for Linux and for the Windows target.
+  - Written, not yet run: `rs/xs-rs/tests/windows.rs` (local copies with `C:\` paths, read-only files, 100 ns times, mapped names on the wire, `--delete`, and pushing and pulling through a Windows server reached by `cmd /c`), run with the unit tests by `.github/workflows/xs-rs-windows.yml` on Windows Server 2025. The Unix integration tests are now `#![cfg(unix)]`.
+- **Not done:** a run on a Windows PC and against Linux over real ssh. Names that differ only in case, and reserved names (`CON`, `NUL`...). Windows ACLs, alternate data streams and attributes beyond read-only. File IDs (so no hard-link detection on a Windows source). `--watch` (ReadDirectoryChangesW) and the USN journal (F1). `--install` to Windows, a Windows release asset, iroh (`xs-helper`), `XS_DATA_STREAMS`, Windows on ARM. A blocked read on Windows does not wake for a stop request (no `poll` on pipes).
+- **Docs:** [docs/windows.md](docs/windows.md).
+
 ---
 
 ## 4. Access instead of copy

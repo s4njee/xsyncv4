@@ -12,19 +12,24 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 /// rsync's `RERR_SIGNAL`.
 pub const EXIT_SIGNAL: i32 = 20;
 
+#[cfg(unix)]
 const SIGHUP: i32 = 1;
+#[cfg(unix)]
 const SIGINT: i32 = 2;
+#[cfg(unix)]
 const SIGTERM: i32 = 15;
 #[cfg(target_os = "linux")]
 const SIG_BLOCK: i32 = 0;
 #[cfg(target_os = "macos")]
 const SIG_BLOCK: i32 = 1;
 
+#[cfg(unix)]
 /// Larger than any platform's `sigset_t` (glibc's is 128 bytes, macOS's 4).
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SigSet([u64; 16]);
 
+#[cfg(unix)]
 extern "C" {
     fn sigemptyset(set: *mut SigSet) -> i32;
     fn sigaddset(set: *mut SigSet, signal: i32) -> i32;
@@ -54,6 +59,7 @@ pub fn watch_child(pid: Option<u32>) {
     WATCH_CHILD.store(pid.map_or(0, |pid| pid as i32), Ordering::Relaxed);
 }
 
+#[cfg(unix)]
 fn stop_set() -> SigSet {
     let mut set = SigSet([0; 16]);
     // SAFETY: `set` is a writable buffer at least as large as sigset_t.
@@ -68,6 +74,7 @@ fn stop_set() -> SigSet {
 
 /// Call first in `main`, before any thread exists. `server` silences the exit message,
 /// which only the client prints.
+#[cfg(unix)]
 pub fn install(server: bool) {
     SERVER.store(server, Ordering::Relaxed);
     let set = stop_set();
@@ -104,6 +111,7 @@ pub fn install(server: bool) {
 
 /// A watch's exit: its run (which a terminal's Ctrl-C reached too) is told to stop and
 /// waited for, so that it leaves no temporary files; then the watch ends.
+#[cfg(unix)]
 fn stop_watching() -> ! {
     let pid = WATCH_CHILD.load(Ordering::Relaxed);
     if pid > 0 {
@@ -122,4 +130,32 @@ fn stop_watching() -> ! {
     }
     // SAFETY: as in `install`.
     unsafe { _exit(if pid > 0 { EXIT_SIGNAL } else { 0 }) }
+}
+
+/// Windows: Ctrl-C, Ctrl-Break and closing the console window reach a handler the system
+/// runs on a thread of its own, which cleans up as the Unix signal thread does.
+#[cfg(windows)]
+pub fn install(server: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(handler: Option<extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    extern "system" fn handler(_event: u32) -> i32 {
+        if WATCHING.load(Ordering::Relaxed) && !WATCH_QUIET.load(Ordering::Relaxed) {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "xs-rs: stopped watching");
+        }
+        crate::transfer::abandon_temps();
+        crate::progress::restore_cursor();
+        if !SERVER.load(Ordering::Relaxed) {
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(stderr, "\nxs-rs: received Ctrl-C or a close request (code {EXIT_SIGNAL})");
+            let _ = stderr.flush();
+        }
+        std::process::exit(EXIT_SIGNAL)
+    }
+    SERVER.store(server, Ordering::Relaxed);
+    // SAFETY: the handler is a plain function that lives as long as the process.
+    unsafe { SetConsoleCtrlHandler(Some(handler), 1) };
+    let _ = WATCH_CHILD.load(Ordering::Relaxed);
 }

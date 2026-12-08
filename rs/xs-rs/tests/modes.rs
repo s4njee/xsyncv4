@@ -1,6 +1,7 @@
 //! Permissions without -p, as rsync and the C++ engine set them: a new file or directory gets
 //! the source's permission bits less the umask, with no set-id or sticky bits; an existing
 //! one keeps its own mode. With -p the source's mode is copied whole.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

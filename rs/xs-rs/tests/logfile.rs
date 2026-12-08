@@ -1,5 +1,6 @@
 //! `--log-file`: rsync's log, written by the client whichever side sends, with the same
 //! lines rsync writes: the file-list line, each changed item, diagnostics and the totals.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

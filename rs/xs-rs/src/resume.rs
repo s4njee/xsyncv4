@@ -1,9 +1,9 @@
 //! Destination and source resume prefixes: the checks `destination_resume_prefix`,
 //! `hash_prefix_fd`, `source_unchanged` and `out_restore_prefix` make in src/fs.cpp.
 
+use crate::os::{FileExt, MetadataExt, OpenOptionsExt};
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use xs_wire::resume::ResumePrefix;

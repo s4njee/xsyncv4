@@ -2,11 +2,11 @@
 //! The walk sends DIR listings; `-j` workers read what each NEED asks for, packing small
 //! records into per-worker DATA blocks across NEEDs. The receiver's frames come back here.
 
+use crate::os::OsStrExt;
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc;

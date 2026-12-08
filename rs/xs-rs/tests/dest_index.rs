@@ -5,6 +5,7 @@
 //! name, does not change its directory's identity. A run that trusts the index leaves it
 //! alone; a run that reads the directory sees it and fixes it. (That is also the rule the
 //! option documents: nothing else may change files in the destination in place.)
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

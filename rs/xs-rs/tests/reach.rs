@@ -1,6 +1,7 @@
 //! Reaching a remote: the lookup that finds the remote program, the rsync fallback when
 //! there is none, and `--install`. Each "remote" is this machine through fakessh, with its
 //! own HOME and a PATH holding only the tools the test allows.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::symlink;

@@ -1,5 +1,6 @@
 //! PF_DELTA against the parent's C++ xs and against a deliberately hostile peer.
 //! Interop tests skip when XS_BIN is unset; the raw tests drive the Rust server.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::Write;

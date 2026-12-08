@@ -208,7 +208,7 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | Direct TCP beside ssh, several streams | `--direct`, `--direct-port=N` | Available | ssh logs in and carries the listings; file data goes on one TCP connection per sending worker (up to 16) to the address ssh reached, each sealed with AES-256-GCM under a key made for that transfer and handed over inside ssh. Falls back to ssh by itself when the port is blocked. Over iroh, `xs-helper` has its own form (`XS_HELPER_TCP=plain\|aes`). See [transports.md](transports.md#direct-tcp-beside-ssh) |
 | Post-quantum key exchange | default; `--require-pq` to refuse a classical one; `xs-helper listen --require-pq` | Available | iroh: X25519MLKEM768 through rustls on aws-lc-rs. ssh: OpenSSH's own (`mlkem768x25519-sha256` from 10.0, `sntrup761x25519-sha512` from 9.0); `--require-pq` passes only those as `KexAlgorithms` and turns off the rsync fallback. Identities and signatures stay ed25519. See [transports.md](transports.md#post-quantum-key-exchange) |
 | A long-running server with keys and exports | `xs-rs serve` | Planned (F10) | |
-| Windows as a sender and receiver | | Planned (F13) | |
+| Windows as a sender and receiver | `xs-rs` on Windows; `--rsync-path=xs-rs` to reach a Windows PC over ssh | Partial (F13) | Built and linted for Windows, not yet run on Windows: the `xs-rs-windows` CI job runs its tests. Keeps contents, modification times (to 100 ns) and read-only; not owners, other permission bits, ACLs or xattrs. No `--watch` there yet. See [windows.md](windows.md) |
 
 ## 10. Output, progress and logs
 
@@ -242,7 +242,7 @@ More performance work is in [backlog-optimize.md](../backlog-optimize.md).
 | Releases | GitHub releases with `SHA256SUMS` | Available | |
 | Build from source | `cargo install --path rs/xs-rs` | Available | No crates.io dependencies; zstd and xxHash through FFI |
 | Version names its commit | `xs-rs --version` | Available | |
-| Windows | | Planned (F13) | The mount's Windows client is on `mount/serve-fs` |
+| Windows | x86-64 `xs-rs.exe` from the `xs-rs-windows` CI job, or `rs/scripts/build-release.sh x86_64-pc-windows-gnu` | Partial (F13) | Not in releases yet. See [windows.md](windows.md). The mount's Windows client is on `mount/serve-fs` |
 
 ## 13. Knowing what changed without walking
 
@@ -301,6 +301,7 @@ and what to do when it falls back.
 | btrfs: list only what changed | `--journal` | Planned (F1) | `btrfs subvolume find-new` |
 | APFS: list only what changed | `--journal` | Planned (F1) | FSEvents history |
 | NTFS: list only what changed | `--journal` | Planned (F1, with F13) | The USN journal, when the sender is on Windows |
+| Windows: names Unix allows and Windows does not | automatic | Partial (F13) | `:` `?` `*` and the like, trailing dots and spaces, and non-UTF-8 bytes are stored as Cygwin and WSL store them, and come back unchanged. Names that differ only in case, and reserved names such as `CON`, are not handled yet. See [windows.md](windows.md#names-windows-cannot-hold) |
 | btrfs: snapshot before or after a run | `--snapshot-dest`, `--snapshot-source` | Planned (F4) | |
 
 What the benchmarks learned about measuring on ZFS (its cache, and how it reports free space) is in

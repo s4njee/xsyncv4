@@ -1,5 +1,6 @@
 //! `--list-only` and the one-path form: the same lines whether the sources are here or on
 //! a server (xs-rs, or the C++ xs when XS_BIN is set), and nothing is ever written.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

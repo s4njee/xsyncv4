@@ -1,13 +1,11 @@
 //! Destination files: temporary names, partial writes and their coverage, atomic
 //! publication, directory creation, and the before/after listing used to compare.
 
+use crate::os::AsRawFd;
+use crate::os::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -329,7 +327,7 @@ pub(crate) fn abandon_temps() {
         let keep = open.keep.as_ref().map_or(0, |keep| keep.load(Ordering::Relaxed));
         if keep > 0 {
             let trimmed = OpenOptions::new().write(true).open(&open.temp).and_then(|file| file.set_len(keep as u64));
-            if trimmed.is_ok() && fs::rename(&open.temp, &open.final_path).is_ok() {
+            if trimmed.is_ok() && crate::os::rename(&open.temp, &open.final_path).is_ok() {
                 continue;
             }
         }
@@ -428,7 +426,7 @@ impl Drop for DestDir {
 
 pub(super) fn create_temp(dir: &Path, name: &[u8]) -> io::Result<(PathBuf, File)> {
     for attempt in 0..100u64 {
-        let path = dir.join(OsString::from_vec(temp_name(name, attempt)));
+        let path = dir.join(crate::os::name(&temp_name(name, attempt)));
         match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -442,9 +440,9 @@ pub(super) fn remove_any(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.is_dir() {
-                fs::remove_dir_all(path)
+                crate::os::remove_dir_all(path)
             } else {
-                fs::remove_file(path)
+                crate::os::remove_file(path)
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -455,7 +453,7 @@ pub(super) fn remove_any(path: &Path) -> io::Result<()> {
 pub(super) fn set_dir_working_mode_with(path: &Path, metadata: &Stat) -> bool {
     let mode = metadata.mode() & 0o7777;
     if mode & 0o300 != 0o300 {
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode | 0o700));
+        let _ = crate::os::set_mode(path, mode | 0o700);
         true
     } else {
         false
@@ -492,7 +490,7 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
     let attrs = infile.attrs.clone().unwrap_or_default();
     idmap::chown_file(&infile.file, opts, &attrs);
     // `attrs.mode` is already `file_mode`'s answer.
-    let _ = infile.file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
+    let _ = crate::os::set_file_mode(&infile.file, attrs.mode & 0o7777);
     if let Some((atime, mtime)) = file_times(opts, &attrs) {
         let _ = ffi::set_times(&infile.temp, atime, mtime, false);
     }
@@ -502,7 +500,7 @@ pub(super) fn finish_infile(infile: &mut InFile, opts: &Options) -> io::Result<b
     if opts.acls {
         let _ = acls::apply(&attrs.acls, &infile.temp, crate::protocol::T_REG, attrs.mode, opts);
     }
-    match fs::rename(&infile.temp, &infile.final_path) {
+    match crate::os::rename(&infile.temp, &infile.final_path) {
         Ok(()) => Ok(true),
         Err(error) => {
             let _ = fs::remove_file(&infile.temp);
@@ -561,7 +559,7 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
     let Some((temp, file)) = made else {
         return Err(io::Error::new(io::ErrorKind::AlreadyExists, "cannot create a temporary file"));
     };
-    let _guard = TempGuard::new(&dir.path.join(OsString::from_vec(temp.clone())), &dir.path.join(OsStr::from_bytes(name)), None);
+    let _guard = TempGuard::new(&dir.path.join(crate::os::name(&temp)), &dir.path.join(crate::os::name(name)), None);
     let result = (|| {
         write_contents(&file, bytes, opts)?;
         let uid = (opts.owner && ffi::is_root() && attrs.uid != ffi::effective_uid()).then_some(attrs.uid);
@@ -572,13 +570,13 @@ pub(super) fn write_whole(dir: &DestDir, name: &[u8], final_path: &Path, attrs: 
         // Set-id and sticky bits are always set explicitly: create may drop them, and so does fchown.
         let mode = attrs.mode & 0o7777;
         if mode & 0o7000 != 0 || created & 0o777 & !ffi::current_umask() != mode {
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
+            crate::os::set_file_mode(&file, mode)?;
         }
         if let Some((atime, mtime)) = file_times(opts, attrs) {
             let _ = ffi::set_file_times(&file, atime, mtime);
         }
         if opts.xattrs != 0 || opts.acls {
-            let temp_path = dir.path.join(OsString::from_vec(temp.clone()));
+            let temp_path = dir.path.join(crate::os::name(&temp));
             if opts.xattrs != 0 {
                 let _ = xattr::apply(&attrs.xattrs, &temp_path, crate::protocol::T_REG, &opts.filters, opts);
             }
@@ -601,7 +599,7 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
     let result = (|| {
         write_contents(&file, bytes, opts)?;
         idmap::chown_file(&file, opts, attrs);
-        file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777))?;
+        crate::os::set_file_mode(&file, attrs.mode & 0o7777)?;
         if let Some((atime, mtime)) = file_times(opts, attrs) {
             let _ = ffi::set_times(&temp, atime, mtime, false);
         }
@@ -612,7 +610,7 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
             let _ = acls::apply(&attrs.acls, &temp, crate::protocol::T_REG, attrs.mode, opts);
         }
         drop(file);
-        fs::rename(&temp, final_path)
+        crate::os::rename(&temp, final_path)
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
@@ -625,7 +623,7 @@ fn write_whole_by_path(path_dir: &Path, name: &[u8], final_path: &Path, attrs: &
 fn device_attrs(file: &File, attrs: &Attrs, opts: &Options) {
     idmap::chown_file(file, opts, attrs);
     if opts.perms {
-        let _ = file.set_permissions(fs::Permissions::from_mode(attrs.mode & 0o7777));
+        let _ = crate::os::set_file_mode(file, attrs.mode & 0o7777);
     }
     if let Some((atime, mtime)) = file_times(opts, attrs) {
         let _ = ffi::set_file_times(file, atime, mtime);
@@ -635,7 +633,7 @@ fn device_attrs(file: &File, attrs: &Attrs, opts: &Options) {
 /// Whether `path` is a device node (not following a symlink): `--write-devices` writes
 /// into one rather than replace it.
 pub(super) fn is_device(path: &Path) -> bool {
-    use std::os::unix::fs::FileTypeExt;
+    use crate::os::FileTypeExt;
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_char_device() || m.file_type().is_block_device())
 }
 
@@ -647,7 +645,7 @@ pub(super) fn make_dir(path: &Path, mode: u32) -> io::Result<bool> {
             // The final pass sets the real mode; until then only our own rwx matters, which
             // the umask rarely touches.
             if ffi::current_umask() & 0o700 != 0 {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(working));
+                let _ = crate::os::set_mode(path, working);
             }
             Ok(true)
         }
@@ -688,7 +686,7 @@ fn bulk_listing(path: &Path) -> Option<BTreeMap<Vec<u8>, Stat>> {
                 differs: MetadataDiffers::default(),
             }
         } else {
-            match fs::symlink_metadata(path.join(OsString::from_vec(entry.name.clone()))) {
+            match fs::symlink_metadata(path.join(crate::os::name(&entry.name))) {
                 Ok(metadata) => Stat::from(&metadata),
                 Err(_) => continue,
             }
@@ -708,7 +706,7 @@ pub(super) fn destination_listing(path: &Path) -> BTreeMap<Vec<u8>, Stat> {
         for item in items.flatten() {
             // Not followed, and on Linux a statx relative to the directory's fd.
             if let Ok(metadata) = item.metadata() {
-                map.insert(item.file_name().as_bytes().to_vec(), Stat::from(&metadata));
+                map.insert(crate::os::name_bytes(&item.file_name()).into_owned(), Stat::from(&metadata));
             }
         }
     }

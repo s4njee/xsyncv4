@@ -1,5 +1,6 @@
 //! `PF_OUTPUT`, `PF_DIR_OUTPUT` and `PF_PROGRESS_ACK` against the C++ xs and a hostile
 //! peer. Tests that need the C++ binary return early when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

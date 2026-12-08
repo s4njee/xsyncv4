@@ -262,8 +262,8 @@ impl<T: Read> Read for Counted<T> {
     }
 }
 
-impl<T: std::os::unix::io::AsRawFd> std::os::unix::io::AsRawFd for Counted<T> {
-    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {
+impl<T: crate::os::AsRawFd> crate::os::AsRawFd for Counted<T> {
+    fn as_raw_fd(&self) -> crate::os::RawFd {
         self.0.as_raw_fd()
     }
 }

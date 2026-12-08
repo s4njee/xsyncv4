@@ -102,7 +102,7 @@ pub fn targets(opts: &Options, attrs: &Attrs) -> (Option<u32>, Option<u32>) {
 
 /// Apply `targets` to an open file before it is published.
 pub fn chown_file(file: &std::fs::File, opts: &Options, attrs: &Attrs) {
-    use std::os::unix::io::AsRawFd;
+    use crate::os::AsRawFd;
     let (uid, gid) = targets(opts, attrs);
     if uid.is_some() || gid.is_some() {
         let _ = ffi::fchown_fd(file.as_raw_fd(), uid, gid);

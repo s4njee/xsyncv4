@@ -1,5 +1,6 @@
 //! `-S`/`--sparse`, `--preallocate` and `--fsync`: how the receiver writes, whichever side
 //! that is. The contents never change; with `-S` runs of zeros stay holes.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;

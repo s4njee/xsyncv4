@@ -12,6 +12,8 @@ cd "$repo"
 
 cflags=(-O2)
 cmake_platform=()
+archiver=ar
+cargo_build=(cargo build)
 case "$target" in
   x86_64-unknown-linux-musl)
     c_compiler=musl-gcc
@@ -28,6 +30,17 @@ case "$target" in
     export MACOSX_DEPLOYMENT_TARGET=11.0
     cflags+=(-arch "$arch" "-mmacosx-version-min=$MACOSX_DEPLOYMENT_TARGET")
     cmake_platform+=("-DCMAKE_OSX_ARCHITECTURES=$arch" "-DCMAKE_OSX_DEPLOYMENT_TARGET=$MACOSX_DEPLOYMENT_TARGET")
+    ;;
+  x86_64-pc-windows-gnu)
+    # Cross-built with zig, from Linux or Windows: wrappers give cmake one-word tools.
+    printf '#!/bin/sh\nexec zig cc -target x86_64-windows-gnu "$@"\n' > "$work/zig-cc"
+    printf '#!/bin/sh\nexec zig c++ -target x86_64-windows-gnu "$@"\n' > "$work/zig-cxx"
+    printf '#!/bin/sh\nexec zig ar "$@"\n' > "$work/zig-ar"
+    chmod +x "$work/zig-cc" "$work/zig-cxx" "$work/zig-ar"
+    c_compiler="$work/zig-cc"
+    archiver="$work/zig-ar"
+    cmake_platform+=(-DCMAKE_SYSTEM_NAME=Windows "-DCMAKE_CXX_COMPILER=$work/zig-cxx" "-DCMAKE_AR=$archiver")
+    cargo_build=(cargo zigbuild)
     ;;
   *)
     echo "Unsupported release target: $target" >&2
@@ -59,9 +72,11 @@ cmake --build "$work/zstd-build" --target libzstd_static --parallel 4
 cp "$work/zstd-build/lib/libzstd.a" "$work/lib/"
 
 "$c_compiler" "${cflags[@]}" -c "$work/xxHash-0.8.3/xxhash.c" -o "$work/xxhash.o"
-ar rcs "$work/lib/libxxhash.a" "$work/xxhash.o"
+"$archiver" rcs "$work/lib/libxxhash.a" "$work/xxhash.o"
 
 export XS_RS_STATIC_LIB_DIR="$work/lib"
 export CARGO_TARGET_DIR="$repo/rs/target"
-cargo build --release --locked --manifest-path rs/Cargo.toml -p xs-rs --target "$target"
-install -m 755 "$CARGO_TARGET_DIR/$target/release/xs-rs" "$output"
+"${cargo_build[@]}" --release --locked --manifest-path rs/Cargo.toml -p xs-rs --target "$target"
+binary="$CARGO_TARGET_DIR/$target/release/xs-rs"
+if [[ "$target" == *-windows-* ]]; then binary+=.exe; fi
+install -m 755 "$binary" "$output"

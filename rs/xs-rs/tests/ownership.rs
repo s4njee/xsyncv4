@@ -1,5 +1,6 @@
 //! `PF_CHOWN` and `PF_IDMAP` against the parent's C++ xs. Tests that need the
 //! C++ binary skip when `XS_BIN` is unset, as the other interop tests do.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;

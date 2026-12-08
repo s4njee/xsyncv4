@@ -23,10 +23,9 @@ const CHUNK_MAX: usize = 65536;
 const ENOTSUP: i32 = 95;
 #[cfg(target_os = "macos")]
 const ENOTSUP: i32 = 45;
-
-extern "C" {
-    fn geteuid() -> u32;
-}
+// ERROR_NOT_SUPPORTED: what the Windows stand-ins below report.
+#[cfg(windows)]
+const ENOTSUP: i32 = 50;
 
 // The link-level xattr calls, shared with acls.rs (Linux keeps POSIX ACLs in xattrs).
 #[cfg(target_os = "linux")]
@@ -70,6 +69,45 @@ mod darwin {
 #[cfg(target_os = "macos")]
 pub(crate) use darwin::{lgetxattr, llistxattr, lremovexattr, lsetxattr};
 
+// Windows keeps no Unix extended attributes: every call fails as unsupported, as on a Unix
+// file system without them, so nothing is read and nothing is set.
+#[cfg(windows)]
+mod none {
+    use std::os::raw::{c_char, c_int, c_void};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetLastError(code: u32);
+    }
+    fn fail() {
+        // SAFETY: SetLastError only sets this thread's last-error value.
+        unsafe { SetLastError(super::ENOTSUP as u32) }
+    }
+    pub unsafe fn llistxattr(_path: *const c_char, _list: *mut c_char, _size: usize) -> isize {
+        fail();
+        -1
+    }
+    pub unsafe fn lgetxattr(_path: *const c_char, _name: *const c_char, _value: *mut c_void, _size: usize) -> isize {
+        fail();
+        -1
+    }
+    pub unsafe fn lsetxattr(
+        _path: *const c_char,
+        _name: *const c_char,
+        _value: *const c_void,
+        _size: usize,
+        _flags: c_int,
+    ) -> c_int {
+        fail();
+        -1
+    }
+    pub unsafe fn lremovexattr(_path: *const c_char, _name: *const c_char) -> c_int {
+        fail();
+        -1
+    }
+}
+#[cfg(windows)]
+pub(crate) use none::{lgetxattr, llistxattr, lremovexattr, lsetxattr};
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct XattrSet {
     pub complete: bool,
@@ -87,7 +125,7 @@ fn unsupported(error: &io::Error) -> bool {
 }
 
 fn path_arg(path: &Path) -> io::Result<CString> {
-    use std::os::unix::ffi::OsStrExt;
+    use crate::os::OsStrExt;
     CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
 }
 
@@ -180,7 +218,7 @@ fn remove(path: &Path, name: &[u8]) -> io::Result<()> {
 }
 
 fn am_root() -> bool {
-    unsafe { geteuid() == 0 }
+    crate::ffi::is_root()
 }
 
 pub fn supported_type(kind: u8) -> bool {

@@ -2,6 +2,7 @@
 //!
 //! fakessh hands the "remote" xs-rs this process's environment, so SSH_CONNECTION here is
 //! what a real sshd would set: the server listens on its third field, 127.0.0.1.
+#![cfg(unix)]
 
 use std::fs;
 use std::net::TcpListener;

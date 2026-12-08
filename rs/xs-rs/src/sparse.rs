@@ -7,11 +7,12 @@
 //! written whole; `compact` punches their zero blocks out afterwards, as `sparse_compact`
 //! does.
 
+use crate::os::AsRawFd;
+use crate::os::FileExt;
 use std::fs::File;
 use std::io;
+#[cfg(unix)]
 use std::os::raw::c_int;
-use std::os::unix::fs::FileExt;
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const BLOCK: u64 = 4096;
@@ -94,12 +95,18 @@ fn punch(fd: c_int, offset: u64, length: u64) -> bool {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn punch(_fd: c_int, _offset: u64, _length: u64) -> bool {
+fn punch(_fd: crate::os::RawFd, _offset: u64, _length: u64) -> bool {
     false
 }
 
 /// Where the next data at or after `offset` begins and where it ends, or `None` past the
 /// last; without SEEK_DATA the whole rest of the file counts as data.
+#[cfg(windows)]
+fn next_extent(_fd: crate::os::RawFd, offset: u64, size: u64) -> Option<(u64, u64)> {
+    (offset < size).then_some((offset, size))
+}
+
+#[cfg(unix)]
 fn next_extent(fd: c_int, offset: u64, size: u64) -> Option<(u64, u64)> {
     extern "C" {
         fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
@@ -164,6 +171,8 @@ pub fn preallocate(file: &File, size: u64) {
     if size == 0 {
         return;
     }
+    #[cfg(windows)]
+    let _ = file;
     #[cfg(target_os = "linux")]
     {
         extern "C" {
@@ -238,11 +247,14 @@ mod tests {
         let file = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
         compact(&file).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        use std::os::unix::fs::MetadataExt;
         // Not every file system punches holes (tmpfs and ext4 do); when it can, most of the
-        // 256 KiB is gone.
-        let blocks = std::fs::metadata(&path).unwrap().blocks();
-        assert!(blocks <= 64 * 8, "{blocks}");
+        // 256 KiB is gone. Windows does not punch: only the contents are checked there.
+        #[cfg(unix)]
+        {
+            use crate::os::MetadataExt;
+            let blocks = std::fs::metadata(&path).unwrap().blocks();
+            assert!(blocks <= 64 * 8, "{blocks}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

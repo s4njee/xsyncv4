@@ -1,5 +1,6 @@
 //! A transfer stopped by SIGINT or SIGTERM exits 20 and leaves no temporary file; with
 //! --partial it keeps the verified prefix, and the next run resumes from it.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

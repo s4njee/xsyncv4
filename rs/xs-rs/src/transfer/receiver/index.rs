@@ -17,9 +17,9 @@
 //! The index is taken away at the start of every run that writes to the destination
 //! (registry.rs), and written back only after a run that ended with code 0.
 
+use crate::os::MetadataExt;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
@@ -174,7 +174,7 @@ pub(super) fn untouched(opts: &Options, before: Option<&Stat>, entry: &EntryMeta
     if mtime_compared && before.mtime() != entry.attrs.mtime {
         return false;
     }
-    if opts.times && opts.checksum && before.mtime_nsec() != entry.attrs.mtime_ns as i64 {
+    if opts.times && opts.checksum && !crate::os::same_nsec(before.mtime_nsec(), entry.attrs.mtime_ns as i64) {
         return false;
     }
     if entry.kind != T_LNK

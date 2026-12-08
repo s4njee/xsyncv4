@@ -8,8 +8,7 @@
 
 use std::fs::File;
 use std::io;
-use std::os::raw::{c_int, c_void};
-use std::os::unix::io::AsRawFd;
+use crate::os::FileExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::ops::Range;
@@ -53,36 +52,16 @@ pub fn explicit_ranges(jobs: i64) -> bool {
     jobs > 1
 }
 
-extern "C" {
-    fn pread(fd: c_int, buffer: *mut c_void, count: usize, offset: i64) -> isize;
-    fn pwrite(fd: c_int, buffer: *const c_void, count: usize, offset: i64) -> isize;
-}
-
-const EINTR: i32 = 4;
-
 fn read_at(file: &File, offset: u64, want: usize) -> io::Result<Vec<u8>> {
     let mut buffer = vec![0u8; want];
     let mut done = 0usize;
     while done < want {
-        let count = unsafe {
-            pread(
-                file.as_raw_fd(),
-                buffer[done..].as_mut_ptr().cast(),
-                want - done,
-                (offset + done as u64) as i64,
-            )
-        };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(EINTR) {
-                continue;
-            }
-            return Err(error);
+        match file.read_at(&mut buffer[done..], offset + done as u64) {
+            Ok(0) => break,
+            Ok(count) => done += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
         }
-        if count == 0 {
-            break;
-        }
-        done += count as usize;
     }
     buffer.truncate(done);
     Ok(buffer)
@@ -145,7 +124,7 @@ where
 }
 
 pub struct WriteJob {
-    fd: c_int,
+    fd: Fd,
     /// A DATA frame's records, and where in them this write's bytes are.
     records: Arc<Vec<u8>>,
     bytes: Range<usize>,
@@ -161,32 +140,38 @@ pub struct WriteDone {
     pub result: io::Result<()>,
 }
 
-fn write_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
-    if crate::sparse::enabled() {
-        return crate::sparse::write_runs(bytes, offset as u64, |run, at| write_all_at(fd, run, at as i64));
+/// An open output, shared with the writers by its descriptor (a handle on Windows). The
+/// receiver keeps the file open until every write queued for it is done.
+#[derive(Clone, Copy)]
+pub struct Fd(isize);
+
+impl Fd {
+    pub fn of(file: &File) -> Fd {
+        #[cfg(unix)]
+        let raw = std::os::unix::io::AsRawFd::as_raw_fd(file) as isize;
+        #[cfg(windows)]
+        let raw = std::os::windows::io::AsRawHandle::as_raw_handle(file) as isize;
+        Fd(raw)
     }
-    write_all_at(fd, bytes, offset)
+
+    fn with<R>(self, use_file: impl FnOnce(&File) -> R) -> R {
+        // SAFETY: the descriptor is open for as long as a write is queued on it (see above),
+        // and ManuallyDrop keeps this borrowed File from closing it.
+        #[cfg(unix)]
+        let file = unsafe { <File as std::os::unix::io::FromRawFd>::from_raw_fd(self.0 as i32) };
+        #[cfg(windows)]
+        let file = unsafe { <File as std::os::windows::io::FromRawHandle>::from_raw_handle(self.0 as _) };
+        use_file(&std::mem::ManuallyDrop::new(file))
+    }
 }
 
-fn write_all_at(fd: c_int, bytes: &[u8], offset: i64) -> io::Result<()> {
-    let mut done = 0usize;
-    while done < bytes.len() {
-        let count = unsafe {
-            pwrite(fd, bytes[done..].as_ptr().cast(), bytes.len() - done, offset + done as i64)
-        };
-        if count < 0 {
-            let error = io::Error::last_os_error();
-            if error.raw_os_error() == Some(EINTR) {
-                continue;
-            }
-            return Err(error);
+fn write_at(fd: Fd, bytes: &[u8], offset: i64) -> io::Result<()> {
+    fd.with(|file| {
+        if crate::sparse::enabled() {
+            return crate::sparse::write_runs(bytes, offset as u64, |run, at| file.write_all_at(run, at));
         }
-        if count == 0 {
-            return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite wrote nothing"));
-        }
-        done += count as usize;
-    }
-    Ok(())
+        file.write_all_at(bytes, offset as u64)
+    })
 }
 
 /// A pool of receiving writers. Files are only published after every queued
@@ -219,7 +204,7 @@ impl WritePool {
         Self { jobs, done, workers, next: 0 }
     }
 
-    pub fn submit(&mut self, fd: c_int, records: Arc<Vec<u8>>, bytes: Range<usize>, offset: i64, end: i64, key: (u32, u32, u32)) {
+    pub fn submit(&mut self, fd: Fd, records: Arc<Vec<u8>>, bytes: Range<usize>, offset: i64, end: i64, key: (u32, u32, u32)) {
         let index = self.next % self.jobs.len();
         self.next = self.next.wrapping_add(1);
         let _ = self.jobs[index].send(WriteJob { fd, records, bytes, offset, key, end });

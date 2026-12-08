@@ -6,7 +6,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::ffi::OsStrExt;
+use crate::os::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -52,7 +52,7 @@ pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
     if cli.require_pq {
         require_pq(&mut command, &words[0])?;
     }
-    command.arg(OsStr::from_bytes(host));
+    command.arg(crate::os::text(host));
     Ok(command)
 }
 
@@ -182,7 +182,7 @@ fn remote(cli: &Cli, host: &[u8], script: &[u8], input: Option<File>) -> io::Res
     let mut command = shell_command(cli, host)?;
     let mut remote_command = b"sh -c ".to_vec();
     remote_command.extend_from_slice(&shell_quote(script));
-    command.arg(OsStr::from_bytes(&remote_command));
+    command.arg(crate::os::text(&remote_command));
     command.stdin(input.map(Stdio::from).unwrap_or_else(Stdio::null)).stdout(Stdio::piped()).stderr(Stdio::inherit());
     let mut child = command.spawn()?;
     let mut output = Vec::new();
@@ -401,9 +401,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn quoting_survives_a_shell() {
         let text = b"it's a \"test\" $HOME `x`";
-        let output = Command::new("sh").arg("-c").arg(OsStr::from_bytes(&[b"printf %s ", &shell_quote(text)[..]].concat())).output().unwrap();
+        let output = Command::new("sh").arg("-c").arg(crate::os::text(&[b"printf %s ", &shell_quote(text)[..]].concat())).output().unwrap();
         assert_eq!(output.stdout, text);
     }
 }

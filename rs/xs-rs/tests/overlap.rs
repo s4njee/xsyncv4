@@ -1,5 +1,6 @@
 //! Several source directories with the same subdirectories are merged, as rsync merges them:
 //! every source's entries arrive, and the first source wins where names clash.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

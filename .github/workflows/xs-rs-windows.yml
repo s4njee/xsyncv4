@@ -1,0 +1,88 @@
+name: xs-rs-windows
+
+# F13 (backlog-features.md): xs-rs on Windows. Builds it with MSVC against the pinned zstd and xxHash
+# in third_party/, runs the unit tests, the Windows end-to-end tests (rs/xs-rs/tests/windows.rs:
+# local copies, read-only files, 100 ns times, mapped names, a Windows server through `cmd /c`) and
+# clippy, and keeps xs-rs.exe as an artifact. The Unix integration tests are cfg(unix) and run in the
+# Linux workflows.
+
+on:
+  push:
+    paths: ['rs/xs-wire/**', 'rs/xs-rs/**', 'rs/Cargo.*', 'third_party/**', '.github/workflows/xs-rs-windows.yml']
+  pull_request:
+    paths: ['rs/xs-wire/**', 'rs/xs-rs/**', 'rs/Cargo.*', 'third_party/**', '.github/workflows/xs-rs-windows.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xs-rs-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy
+          rustup default stable
+      - name: zstd and xxHash from third_party
+        # The archives the release builds use, checked against third_party/manifest.json, built as
+        # static libraries with MSVC; build.rs links them from XS_RS_STATIC_LIB_DIR.
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP 'native'
+          $lib = Join-Path $work 'lib'
+          New-Item -ItemType Directory -Force $lib | Out-Null
+          $manifest = Get-Content third_party/manifest.json | ConvertFrom-Json
+          foreach ($name in 'zstd-1.5.7.tar.gz', 'xxhash-0.8.3.tar.gz') {
+            $hash = (Get-FileHash "third_party/$name" -Algorithm SHA256).Hash.ToLower()
+            if ($hash -ne $manifest.$name.sha256) { Write-Error "checksum mismatch: $name"; exit 1 }
+            tar -xzf "third_party/$name" -C $work
+            if ($LASTEXITCODE -ne 0) { exit 1 }
+          }
+          cmake -S "$work/zstd-1.5.7/build/cmake" -B "$work/zstd-build" -DZSTD_BUILD_STATIC=ON -DZSTD_BUILD_SHARED=OFF `
+            -DZSTD_BUILD_PROGRAMS=OFF -DZSTD_BUILD_TESTS=OFF -DZSTD_LEGACY_SUPPORT=OFF -DZSTD_MULTITHREAD_SUPPORT=OFF `
+            -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build "$work/zstd-build" --config Release --target libzstd_static --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          # zstd names its MSVC static library zstd_static.lib.
+          Copy-Item (Get-ChildItem "$work/zstd-build" -Recurse -Include zstd_static.lib, zstd.lib)[0].FullName "$lib/zstd.lib"
+          cmake -S "$work/xxHash-0.8.3/cmake_unofficial" -B "$work/xxhash-build" -DBUILD_SHARED_LIBS=OFF `
+            -DXXHASH_BUILD_XXHSUM=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          cmake --build "$work/xxhash-build" --config Release --parallel 4
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          Copy-Item (Get-ChildItem "$work/xxhash-build" -Recurse -Filter xxhash.lib)[0].FullName "$lib/xxhash.lib"
+          "XS_RS_STATIC_LIB_DIR=$lib" >> $env:GITHUB_ENV
+      - name: Build
+        run: cargo build --release --locked --manifest-path rs/Cargo.toml -p xs-rs
+      - name: Tests
+        run: cargo test --locked --manifest-path rs/Cargo.toml -p xs-wire -p xs-rs --no-fail-fast
+      - name: Clippy
+        run: cargo clippy --locked --manifest-path rs/Cargo.toml -p xs-wire -p xs-rs --all-targets -- -D warnings
+      - name: Smoke test the release build
+        run: |
+          $exe = "rs\target\release\xs-rs.exe"
+          & $exe --version
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          $scratch = Join-Path $env:RUNNER_TEMP 'smoke'
+          New-Item -ItemType Directory -Force "$scratch\source\dir" | Out-Null
+          Set-Content "$scratch\source\dir\file" 'xs-rs Windows smoke test'
+          & $exe -az "$scratch\source\" "$scratch\dest"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if ((Get-Content "$scratch\dest\dir\file") -ne 'xs-rs Windows smoke test') { Write-Error 'the copy differs'; exit 1 }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xs-rs-windows-x64
+          path: rs/target/release/xs-rs.exe
+          if-no-files-found: error

@@ -1,5 +1,6 @@
 //! `-j/--jobs` crosses the wire and splits one large file the way the C++
 //! engine does. Run with `XS_BIN=.../parent/build/xs`; skip when it is unset.
+#![cfg(unix)]
 
 use std::ffi::OsStr;
 use std::fs;

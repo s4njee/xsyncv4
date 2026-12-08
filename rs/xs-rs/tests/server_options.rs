@@ -1,5 +1,6 @@
 //! An xs-rs server refuses, with code 4 and before any write, the options a C++ client
 //! may send that it does not implement, instead of ignoring them. Needs XS_BIN.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

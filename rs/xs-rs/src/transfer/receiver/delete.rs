@@ -7,8 +7,6 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
@@ -49,7 +47,7 @@ pub(super) fn note_extras<'l>(
         if filters.protected(&rel, is_dir, r.opts.delete_excluded, false) {
             continue;
         }
-        found.push(Candidate { path: dir.join(std::ffi::OsStr::from_bytes(name)), rel, is_dir });
+        found.push(Candidate { path: dir.join(crate::os::name(name)), rel, is_dir });
     }
     let any = !found.is_empty();
     r.deletions.lock().unwrap().extend(found);
@@ -102,7 +100,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
         let filters = opts.filters.in_directory(path, true);
         let mut children = match list(path) {
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+                let _ = crate::os::set_mode(path, 0o700);
                 list(path)
             }
             other => other,
@@ -125,7 +123,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
                 ok = false;
                 continue;
             }
-            if !remove_tree(r, &path.join(std::ffi::OsStr::from_bytes(&name)), child_is_dir, &child_rel, limited, report) {
+            if !remove_tree(r, &path.join(crate::os::name(&name)), child_is_dir, &child_rel, limited, report) {
                 ok = false;
             }
         }
@@ -140,7 +138,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
             }
         }
     } else if !opts.dry_run {
-        if let Err(error) = fs::remove_file(path) {
+        if let Err(error) = crate::os::remove_file(path) {
             if error.kind() != io::ErrorKind::NotFound {
                 crate::progress::eprint(&format!("xs-rs: delete_file: unlink \"{}\" failed: {}", path.display(), crate::errors::describe(&error)));
                 r.partial_failure.store(true, Ordering::Relaxed);
@@ -164,7 +162,7 @@ pub(super) fn remove_tree(r: &Receiving, path: &Path, is_dir: bool, rel: &[u8], 
 fn list(path: &Path) -> io::Result<Vec<(Vec<u8>, bool)>> {
     let mut entries: Vec<(Vec<u8>, bool)> = fs::read_dir(path)?
         .flatten()
-        .map(|item| (item.file_name().as_bytes().to_vec(), item.file_type().is_ok_and(|kind| kind.is_dir())))
+        .map(|item| (crate::os::name_bytes(&item.file_name()).into_owned(), item.file_type().is_ok_and(|kind| kind.is_dir())))
         .collect();
     entries.sort();
     Ok(entries)

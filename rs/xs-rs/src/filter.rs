@@ -1,7 +1,7 @@
 //! rsync filter rules as `src/filter.cpp` implements them.
 
+use crate::os::OsStrExt;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 /// How a rule's pattern is matched, as `add_rule` classifies it in filter.cpp (rsync's

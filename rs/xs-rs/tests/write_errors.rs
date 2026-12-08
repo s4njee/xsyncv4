@@ -2,6 +2,7 @@
 //! with SIGXFSZ ignored, so a write past it fails with EFBIG) ends the transfer: one message
 //! naming the file, rsync's exit code 11, and no temporary file left. It used to hang: a
 //! failed range write was never counted as returned, and the cleanup waited for it forever.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

@@ -4,6 +4,7 @@
 //!
 //! The "ssh" here is a script named ssh: it answers `-Q kex` from $FAKE_KEX, writes the rest of
 //! its arguments to a log, and hands them to tests/fakessh.sh.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

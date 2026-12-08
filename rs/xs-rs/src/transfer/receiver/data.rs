@@ -3,11 +3,8 @@
 
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -121,7 +118,7 @@ pub(super) fn open_infile(
 ) -> io::Result<InFile> {
     let partial = opts.partial;
     let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
-    let final_path = dir.dest.join(OsStr::from_bytes(&name));
+    let final_path = dir.dest.join(crate::os::name(&name));
     let device = opts.write_devices && is_device(&final_path);
     let (temp, file) = if device { (final_path.clone(), fs::OpenOptions::new().write(true).open(&final_path)?) } else { create_temp(&dir.dest, &name)? };
     if opts.preallocate && !device {
@@ -161,7 +158,7 @@ pub(super) fn open_infile(
 /// old bytes a skipped run of zeros would leave behind.
 fn write_out(infile: &InFile, bytes: &[u8], offset: u64) -> io::Result<()> {
     if infile.device {
-        std::os::unix::fs::FileExt::write_all_at(&infile.file, bytes, offset)
+        crate::os::FileExt::write_all_at(&infile.file, bytes, offset)
     } else {
         crate::sparse::write_at(&infile.file, bytes, offset)
     }
@@ -203,7 +200,7 @@ pub(super) fn process_delta_request(
         return bad("protocol error: duplicate delta request");
     }
     let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
-    let path = dir.dest.join(OsStr::from_bytes(&name));
+    let path = dir.dest.join(crate::os::name(&name));
     let basis = delta::destination_basis(&path).ok().flatten().map(Arc::new);
     let signature = basis.as_ref().map(|basis| basis.signature.clone());
     let reply = delta::signature_reply(id, idx, signature.as_ref(), opts.compress, opts.compress_level);
@@ -285,7 +282,7 @@ pub(super) fn process_data(
                 let bytes = d.str().map_err(decode_err)?;
                 let start = bytes.as_ptr() as usize - records.as_ptr() as usize;
                 let name = dir.rename_to.clone().unwrap_or_else(|| entry.name.clone());
-                let final_path = dir.dest.join(OsStr::from_bytes(&name));
+                let final_path = dir.dest.join(crate::os::name(&name));
                 added_bytes += bytes.len() as u64;
                 let target = dir.out.clone().unwrap_or_else(|| Arc::new(DestDir::by_path(&dir.dest)));
                 dir.received(idx);
@@ -406,7 +403,8 @@ pub(super) fn process_data(
                 } else {
                     infile.pending += 1;
                     let start = bytes.as_ptr() as usize - records.as_ptr() as usize;
-                    pool.submit(infile.file.as_raw_fd(), records.clone(), start..start + bytes.len(), offset, end, key);
+                    let fd = crate::parallel::Fd::of(&infile.file);
+                    pool.submit(fd, records.clone(), start..start + bytes.len(), offset, end, key);
                     added_bytes += bytes.len() as u64;
                     infile.slot.add(bytes.len() as u64);
                 }
@@ -522,7 +520,10 @@ pub(super) fn cleanup_partial(infiles: &mut HashMap<(u32, u32, u32), InFile>, op
         if opts.partial && infile.prefix_ok && infile.status != Some(1) && !infile.device {
             let total = infile.total.unwrap_or(0);
             let keep = contiguous(&infile.ranges, total);
-            if !infile.device && infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
+            if !infile.device
+                && infile.file.set_len(keep as u64).is_ok()
+                && crate::os::rename(&infile.temp, &infile.final_path).is_ok()
+            {
                 continue;
             }
         }
@@ -590,7 +591,10 @@ pub(super) fn finish_ready(
         r.partial_failure.store(true, Ordering::Relaxed);
         if opts.partial && prefix_ok && status == 2 {
             let keep = contiguous(&infile.ranges, total);
-            if !infile.device && infile.file.set_len(keep as u64).is_ok() && fs::rename(&infile.temp, &infile.final_path).is_ok() {
+            if !infile.device
+                && infile.file.set_len(keep as u64).is_ok()
+                && crate::os::rename(&infile.temp, &infile.final_path).is_ok()
+            {
                 return Ok(0);
             }
         }

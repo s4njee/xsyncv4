@@ -17,11 +17,11 @@
 //! links changed in place (its other names are in directories nobody named). Without
 //! inotify (not Linux, or out of watches), a full run every `POLL_INTERVAL` stands in.
 
+use crate::os::OsStrExt;
+use crate::os::{MetadataExt, OpenOptionsExt};
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Condvar, Mutex};
@@ -161,6 +161,7 @@ struct Pending {
     polling: bool,
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 impl Pending {
     fn complete(&mut self, rel: &[u8]) {
         self.batch.complete.insert(rel.to_vec());
@@ -183,6 +184,7 @@ struct Shared {
 
 /// The parent of a relative path; the source's own parent is itself (its attributes go
 /// with its own listing).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parent(rel: &[u8]) -> &[u8] {
     rel.iter().rposition(|&b| b == b'/').map_or(&[][..], |at| &rel[..at])
 }
@@ -204,6 +206,7 @@ fn warn(verbose: i64, text: &str) {
 /// Starts each run: this program again, with the user's arguments.
 struct Runner {
     program: PathBuf,
+    #[cfg_attr(windows, allow(dead_code))]
     arg0: OsString,
     args: Vec<OsString>,
     batches: u64,
@@ -225,9 +228,9 @@ impl Runner {
     /// One run: full without a batch. Its exit code, or 12 if it could not start or was
     /// killed.
     fn run(&mut self, batch: Option<&Batch>, first: bool, verbose: i64) -> i32 {
-        use std::os::unix::process::CommandExt;
         let mut command = Command::new(&self.program);
-        command.arg0(&self.arg0);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::arg0(&mut command, &self.arg0);
         let file = match batch {
             Some(batch) => match self.write_batch(batch) {
                 Ok(file) => {
@@ -336,7 +339,7 @@ fn next_run(shared: &Shared, delay: Duration, wake: Option<Instant>, events: boo
 fn hard_linked(source: &Path, files: &BTreeSet<Vec<u8>>) -> Option<PathBuf> {
     files
         .iter()
-        .map(|rel| source.join(OsStr::from_bytes(rel)))
+        .map(|rel| source.join(crate::os::rel(rel)))
         .find(|path| std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1))
 }
 
@@ -418,7 +421,7 @@ pub fn run(cli: &Cli) -> io::Result<i32> {
 
 #[cfg(not(target_os = "linux"))]
 fn start_watcher(_: &Path, _: &crate::protocol::Options, _: i64, _: Arc<Shared>) -> Result<(), String> {
-    Err("this system has no inotify".into())
+    Err(if cfg!(windows) { "--watch is not available on Windows yet" } else { "this system has no inotify" }.into())
 }
 
 #[cfg(target_os = "linux")]
@@ -437,14 +440,14 @@ fn start_watcher(source: &Path, opts: &crate::protocol::Options, verbose: i64, s
 
 #[cfg(target_os = "linux")]
 mod inotify {
+    use crate::os::MetadataExt;
+    use crate::os::OsStrExt;
     use std::collections::HashMap;
     use std::ffi::CString;
     use std::fs::File;
     use std::io::Read;
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::raw::{c_char, c_int};
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::fs::MetadataExt;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::Instant;
@@ -550,7 +553,7 @@ mod inotify {
             if rel.is_empty() {
                 self.base.clone()
             } else {
-                self.base.join(std::ffi::OsStr::from_bytes(rel))
+                self.base.join(crate::os::rel(rel))
             }
         }
 
@@ -612,7 +615,7 @@ mod inotify {
                     if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
                         continue;
                     }
-                    let child = join_rel(&rel, entry.file_name().as_bytes());
+                    let child = join_rel(&rel, &crate::os::name_bytes(&entry.file_name()));
                     if filters.excluded(&child, true) {
                         continue;
                     }

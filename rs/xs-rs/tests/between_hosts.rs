@@ -4,6 +4,7 @@
 //!
 //! Both "hosts" are this machine through fakessh. A host named `isolated` runs in a network
 //! namespace of its own (`unshare -rn`), where nothing outside can be reached.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

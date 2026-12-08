@@ -1,5 +1,6 @@
 //! Filters, relative paths and files-from against the parent's C++ xs.
 //! Skipped when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};

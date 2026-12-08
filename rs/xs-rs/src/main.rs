@@ -16,6 +16,7 @@ mod idmap;
 mod journal;
 mod listing;
 mod logfile;
+mod os;
 mod output;
 mod parallel;
 mod perms;
@@ -33,9 +34,9 @@ mod transfer;
 mod watch;
 mod xattr;
 
+use crate::os::OsStrExt;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 
@@ -73,8 +74,13 @@ impl DataStreams {
         DATA_STREAMS.lock().unwrap().take().unwrap_or_default()
     }
 
+    /// Windows: no descriptors are handed down; the streams stay unused.
+    #[cfg(windows)]
+    fn inherited() {}
+
+    #[cfg(unix)]
     fn inherited() {
-        use std::os::unix::io::FromRawFd;
+        use crate::os::FromRawFd;
         let list = |name: &str| -> Vec<std::fs::File> {
             std::env::var(name)
                 .ok()
@@ -113,8 +119,14 @@ impl DataStreams {
     }
 
     /// The remote shell's environment and inherited descriptors, set on its command before spawn.
+    #[cfg(windows)]
+    fn hand_to(_command: &mut Command) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn hand_to(command: &mut Command) -> io::Result<()> {
-        use std::os::unix::io::AsRawFd;
+        use crate::os::AsRawFd;
         let guard = DATA_STREAMS.lock().unwrap();
         let Some(streams) = guard.as_ref() else {
             return Ok(());
@@ -488,13 +500,26 @@ fn write_message(output: &mut impl Write, kind: u8, code: u64, text: &str) -> io
 /// The server's protocol streams: stdin, and a duplicate of stdout, with fd 1 itself
 /// pointed at /dev/null so nothing else can write protocol bytes (`remote.cpp:3218-3221`).
 /// Both are plain files: `io::stdout()` is line buffered, and binary frames are full of newlines.
+#[cfg(unix)]
 fn protocol_stdio() -> io::Result<(std::fs::File, std::fs::File)> {
-    use std::os::unix::io::{AsFd, AsRawFd, FromRawFd};
+    use crate::os::{AsRawFd, FromRawFd};
+    use std::os::fd::AsFd;
     let output = std::fs::File::from(io::stdout().as_fd().try_clone_to_owned()?);
     let null = std::fs::OpenOptions::new().write(true).open("/dev/null")?;
     ffi::redirect(null.as_raw_fd(), 1)?;
     // SAFETY: fd 0 is this process's stdin, which nothing else reads once the server runs.
     let input = unsafe { std::fs::File::from_raw_fd(0) };
+    Ok((input, output))
+}
+
+/// Windows: the same, with the standard output handle pointed at `NUL`.
+#[cfg(windows)]
+fn protocol_stdio() -> io::Result<(std::fs::File, std::fs::File)> {
+    use std::os::windows::io::AsHandle;
+    let output = std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?);
+    let input = std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?);
+    let null = std::fs::OpenOptions::new().write(true).open("NUL")?;
+    ffi::redirect_stdout(null)?;
     Ok((input, output))
 }
 
@@ -505,7 +530,7 @@ struct StoppableInput<F> {
     control: Arc<IoControl>,
 }
 
-impl<F: Read + std::os::unix::io::AsRawFd> Read for StoppableInput<F> {
+impl<F: Read + crate::os::AsRawFd> Read for StoppableInput<F> {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         loop {
             if self.control.stop_requested() {
@@ -675,14 +700,16 @@ fn server<R: Read, W: Write + Send + 'static>(
         };
     }
     if list_only {
-        let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
+        let sources: Vec<OsString> =
+            hello.paths.iter().map(|path| os::local_argument(os::os_string(cli::expand_home(path)))).collect();
         listing::serve(&mut writer, &sources, &hello.options, features)
     } else if hello.role == b'R' {
         let dest = hello.paths.first().cloned().unwrap_or_else(|| b".".to_vec());
         let dest = cli::expand_home(&dest);
         run_receiver(&mut input, writer, &hello.options, features, &dest, control, None, data_streams(direct_streams, features).1)
     } else {
-        let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
+        let sources: Vec<OsString> =
+            hello.paths.iter().map(|path| os::local_argument(os::os_string(cli::expand_home(path)))).collect();
         run_sender(
             &mut input,
             writer,
@@ -917,7 +944,7 @@ fn helper_command(host: &[u8]) -> Command {
         .or(beside)
         .unwrap_or_else(|| std::path::PathBuf::from("xs-helper"));
     let mut command = Command::new(program);
-    command.arg("connect").arg(OsStr::from_bytes(host));
+    command.arg("connect").arg(crate::os::text(host));
     command
 }
 
@@ -942,7 +969,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
             }
             let mut argument = b"--chown=".to_vec();
             argument.extend_from_slice(&value);
-            command.arg(OsString::from_vec(argument));
+            command.arg(crate::os::os_string(argument));
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
@@ -954,7 +981,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Resul
         }
         None => {
             let lookup = remote::lookup_command(std::env::var_os("XSYNC_REMOTE_PATH").as_deref());
-            command.arg(OsString::from_vec(lookup));
+            command.arg(crate::os::os_string(lookup));
         }
     }
     command.arg("--server");
@@ -974,7 +1001,7 @@ fn load_files_from(cli: &mut cli::Cli) -> io::Result<Vec<u8>> {
     let Some(path) = cli.files_from.clone() else {
         return Ok(Vec::new());
     };
-    use std::os::unix::ffi::OsStrExt;
+    use crate::os::OsStrExt;
     if path.as_bytes() == b"-" {
         let mut content = Vec::new();
         io::stdin().read_to_end(&mut content)?;
@@ -1505,7 +1532,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     if !local && !object_store {
         DataStreams::for_client()?;
     }
-    let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
+    let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| crate::os::os_string(p.clone())).collect();
 
     let advertised = client_advertised(&cli.options, cli.verbose, role);
     let mut peer = match open_peer(cli, &host, local || object_store, iroh, role, &hello_paths, advertised, &files_content)? {
@@ -1569,7 +1596,7 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     let mut events = output::Output::new(&cli.options, cli.verbose);
     if !push {
-        events.set_destination(std::path::Path::new(OsStr::from_bytes(&local_dest)));
+        events.set_destination(std::path::Path::new(&*crate::os::text(&local_dest)));
     }
     // A push's bar follows what the receiver acknowledges as written.
     progress::STATS.acknowledged.store(push && features & feature::PROGRESS_ACK != 0, std::sync::atomic::Ordering::Relaxed);
@@ -1623,6 +1650,8 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
 fn main() {
     // Before any thread starts, so that every thread inherits the blocked signals.
     signals::install(std::env::args_os().any(|arg| arg == "--server"));
+    #[cfg(windows)]
+    ffi::enable_escapes();
     // Reading the umask sets it for a moment: done here, no other thread can create a file
     // under the wrong mask meanwhile.
     ffi::current_umask();
@@ -1633,6 +1662,15 @@ fn main() {
             std::process::exit(1);
         }
     };
+    // Windows: a local path's `\` becomes `/`, so `C:\games\` ends in a separator as
+    // `/games/` does, and the rest of the engine reads one kind.
+    if cfg!(windows) {
+        for path in cli.paths.iter_mut() {
+            if !cli::parse_remote(path).remote {
+                *path = os::local_argument(std::mem::take(path));
+            }
+        }
+    }
     if cli.help {
         println!(
             "xs-rs: a Rust xs speaking the version 4 stream\n\n\

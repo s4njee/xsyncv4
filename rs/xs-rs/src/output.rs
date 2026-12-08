@@ -2,10 +2,8 @@
 //! Events are collected and sorted when stdout is not a terminal, as the C++ does,
 //! and printed as they arrive on a terminal.
 
-use std::ffi::{OsStr, OsString};
+use crate::os::MetadataExt;
 use std::io::{self, IsTerminal, Write};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -240,10 +238,10 @@ impl Output {
             return None;
         }
         if self.pushing {
-            (!event.source.is_empty()).then(|| PathBuf::from(OsString::from_vec(event.source.clone())))
+            (!event.source.is_empty()).then(|| PathBuf::from(crate::os::os_string(event.source.clone())))
         } else {
             let destination = self.destination.as_ref()?;
-            Some(if event.path.is_empty() { destination.clone() } else { destination.join(OsStr::from_bytes(&event.path)) })
+            Some(if event.path.is_empty() { destination.clone() } else { destination.join(crate::os::rel(&event.path)) })
         }
     }
 

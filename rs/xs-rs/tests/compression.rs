@@ -1,5 +1,6 @@
 //! ZSTD interop with the parent's C++ xs: frame flags, skip suffixes, explicit levels,
 //! and the refusals a hostile or older peer meets. Skipped when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::Write;

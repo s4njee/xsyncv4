@@ -5,6 +5,7 @@
 //! What proves a run listed only part of the tree: a file planted straight into the
 //! destination, in a directory that did not change, survives `--delete`. A full listing
 //! removes it.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;

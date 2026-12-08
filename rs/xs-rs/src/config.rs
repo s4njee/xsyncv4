@@ -1,9 +1,7 @@
 //! The configuration frames that follow HELLO: reading and applying the
 //! negotiated IO, compression, ownership and output settings.
 
-use std::ffi::OsString;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use xs_wire::config::{decode_files_end, files_data, files_end, Config};
@@ -227,7 +225,7 @@ pub(crate) fn read_configuration<R: Read, W: Write>(
             let path = if path.is_empty() { if role == b'S' { b".".to_vec() } else { Vec::new() } } else { path };
             send_files(
                 writer,
-                &PathBuf::from(OsString::from_vec(path)),
+                &PathBuf::from(crate::os::os_string(path)),
                 record_from0,
                 if role == b'S' { Some(&mut options.file_names) } else { None },
             )?;

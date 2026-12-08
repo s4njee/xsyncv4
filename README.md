@@ -123,6 +123,9 @@ Every [release](https://github.com/s4njee/xsyncv4/releases/latest) has static bi
 sha256sum -c SHA256SUMS --ignore-missing
 ```
 
+Windows (x86-64) is not in the releases yet: its `xs-rs.exe` comes from the `xs-rs-windows` CI
+job, and it has not been run on a Windows PC yet. See [docs/windows.md](docs/windows.md).
+
 ### Build from source
 
 You need a stable Rust toolchain and the zstd and xxHash C libraries.
@@ -257,6 +260,8 @@ yet have:
   `--max-size`/`--min-size` and `--exclude-from` are refused.
 - **Some attributes.** `--usermap`/`--groupmap`, `--super`/`--fake-super` and `-N` (creation times)
   are refused.
+- **Everything on Windows.** Owners, permission bits other than read-only, ACLs and xattrs are
+  not kept there, and `--watch` is not available; see [docs/windows.md](docs/windows.md).
 - **Other C++-only features:** `--link-dest`, copy-on-write clones, disk-image
   writing, HTTP downloads and archive packing.
 
@@ -358,6 +363,7 @@ docs/               C++ reference manual, GUI protocol, weekly writeups
 
 ## Documentation
 
+- **[Windows](docs/windows.md)**: xs-rs on Windows, what it keeps and how names are mapped
 - **[rs/README.md](rs/README.md)**: xs-rs development notes and the order the port was built in
 - **[Changelog](docs/reference.md#changelog)**: recent xs-rs and engine changes
 - **[C++ reference](docs/reference.md)**: the deprecated C++ engine's full behaviour reference

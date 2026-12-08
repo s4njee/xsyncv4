@@ -1,6 +1,7 @@
 //! `PF_IO_CONTROL` end to end: C++ clients and servers, the Rust pair, rate pacing,
 //! idle deadlines and the keep-alives each side sends. Tests that need the C++
 //! binary return early when XS_BIN is unset, as the other interop tests do.
+#![cfg(unix)]
 
 use std::fs;
 use std::io::Write;

@@ -1,10 +1,10 @@
 //! PF_DELTA: destination signatures, streaming block matching, and the LITERAL,
 //! COPY and DELTA_END records, as src/delta.cpp and src/remote.cpp write them.
 
+use crate::os::{FileExt, MetadataExt, OpenOptionsExt};
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io;
-use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use xs_wire::{Decoder, Encoder};

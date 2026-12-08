@@ -11,7 +11,6 @@
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, Read, Write};
-use std::os::unix::ffi::OsStringExt;
 use std::sync::atomic::Ordering;
 
 use xs_wire::output::{OutputEvent, ProgressAck};
@@ -62,8 +61,8 @@ pub(crate) fn run(cli: &mut cli::Cli, specs: &[cli::RemoteSpec], files_content: 
         | if direct { feature::DIRECT_RELAY } else { 0 };
     let sending =
         crate::client_advertised(&cli.options, cli.verbose, b'S') & !NOT_RELAYED | if direct { feature::DIRECT_TCP } else { 0 };
-    let dest_paths = [OsString::from_vec(dest.path.clone())];
-    let source_paths: Vec<OsString> = sources.iter().map(|spec| OsString::from_vec(spec.path.clone())).collect();
+    let dest_paths = [crate::os::os_string(dest.path.clone())];
+    let source_paths: Vec<OsString> = sources.iter().map(|spec| crate::os::os_string(spec.path.clone())).collect();
 
     // The receiver first: the sender then asks only for what it can keep, so the two agree
     // unless the sender has less. Then the receiver is asked again, for what the sender has.

@@ -1,5 +1,6 @@
 //! `--chmod`, `-E` and `-U`: each side applies its own `--chmod`, so a push, a pull and a
 //! local copy all end with the modes rsync gives, whichever engine is at the other end.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};

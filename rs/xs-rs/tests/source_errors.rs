@@ -1,6 +1,7 @@
 //! A source that cannot be read is reported, and the transfer ends with rsync's code 23,
 //! rather than being skipped with exit 0. Root reads through mode 000, so these tests do
 //! nothing when run as root.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};

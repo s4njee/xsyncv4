@@ -13,10 +13,10 @@
 //! else (another tool, a failed or partial run) has no mark, and its next journal run
 //! lists everything.
 
+use crate::os::MetadataExt;
+use crate::os::OsStrExt;
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -99,7 +99,7 @@ fn find_dataset(source: &Path) -> Result<(Dataset, Vec<String>), String> {
             continue;
         }
         let name = String::from_utf8_lossy(fields[0]).into_owned();
-        let mountpoint = PathBuf::from(OsStr::from_bytes(fields[1]));
+        let mountpoint = PathBuf::from(crate::os::text(fields[1]).into_owned());
         if mountpoint != source && mountpoint.starts_with(source) {
             inside.push(name);
             continue;
@@ -574,7 +574,7 @@ impl Run {
             }
         };
         for rel in &changes.files {
-            let path = source.join(OsStr::from_bytes(rel));
+            let path = source.join(crate::os::rel(rel));
             if std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && meta.nlink() > 1) {
                 note(&format!(
                     "{} changed and has other hard links, which zfs diff does not name; listing everything",
@@ -627,12 +627,12 @@ pub fn destination_key(host: &[u8], path: &[u8]) -> Vec<u8> {
     if host.is_empty() {
         // A destination made by its first run must have the same key on its second: its
         // nearest existing directory canonical, and the rest as given.
-        let mut existing = PathBuf::from(OsStr::from_bytes(path));
+        let mut existing = PathBuf::from(crate::os::text(path).into_owned());
         let mut rest = Vec::new();
         loop {
             if let Ok(mut canonical) = std::fs::canonicalize(&existing) {
                 canonical.extend(rest.iter().rev());
-                return canonical.into_os_string().into_vec();
+                return crate::os::into_bytes(canonical.into_os_string());
             }
             let Some(name) = existing.file_name().map(OsStr::to_os_string) else { break };
             rest.push(name);

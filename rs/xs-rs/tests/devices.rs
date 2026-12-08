@@ -2,6 +2,7 @@
 //! makes what `-l`, `--specials` and `--devices` allow, says rsync's `skipping non-regular
 //! file "NAME"` for the rest, and keeps those names from `--delete`. `--copy-devices`
 //! and `--write-devices` read and write device contents.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::FileTypeExt;

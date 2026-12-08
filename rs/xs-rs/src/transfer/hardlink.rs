@@ -1,10 +1,10 @@
 //! Receiver-side hard links: group source inodes, elect an anchor that holds the
 //! data, publish aliases as links, and itemize them as `src/hardlink.cpp` does.
 
+use crate::os::MetadataExt;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -164,7 +164,8 @@ fn preview_event(member: &HLinkMember) -> OutputEvent {
 
 pub(super) fn same_inode(left: &Path, right: &Path) -> bool {
     match (fs::symlink_metadata(left), fs::symlink_metadata(right)) {
-        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        // Windows reports no inode numbers (0): there, two paths are never known to be one file.
+        (Ok(a), Ok(b)) => a.ino() != 0 && a.dev() == b.dev() && a.ino() == b.ino(),
         _ => false,
     }
 }
@@ -179,7 +180,7 @@ pub(super) fn publish_hardlink(source: &Path, target: &Path) -> io::Result<()> {
         let temp = parent.join(format!(".xsync-hardlink-{}-{}", std::process::id(), ATTEMPT.fetch_add(1, Ordering::Relaxed)));
         match fs::hard_link(source, &temp) {
             Ok(()) => {
-                let result = fs::rename(&temp, target);
+                let result = crate::os::rename(&temp, target);
                 if result.is_err() {
                     let _ = fs::remove_file(&temp);
                 }

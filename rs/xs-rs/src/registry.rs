@@ -13,10 +13,9 @@
 //! receiver runs as, one file per destination, named by a hash of its canonical path. Each
 //! starts with the destination's path, so a run can find the ones around its own.
 
-use std::ffi::OsStr;
+use crate::os::OsStrExt;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use xs_wire::{Decoder, Encoder};
@@ -73,7 +72,7 @@ fn header(file: &Path) -> Option<(Kind, PathBuf)> {
         INDEX_MAGIC => Kind::Index,
         _ => return None,
     };
-    Some((kind, PathBuf::from(OsStr::from_bytes(d.str().ok()?))))
+    Some((kind, PathBuf::from(crate::os::text(d.str().ok()?).into_owned())))
 }
 
 /// The records about `dest`, about directories inside it, and about directories it is in:

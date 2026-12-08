@@ -1,6 +1,7 @@
 //! `-n`/`--dry-run`: the receiver reports what it would do and writes nothing, and the
 //! client ends with the C++ summary line. Tests that need the C++ binary return early
 //! when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt};

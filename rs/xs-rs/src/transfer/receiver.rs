@@ -2,11 +2,9 @@
 //! write DATA records, then apply deferred directory metadata and send DONE.
 
 use std::collections::{HashMap, VecDeque};
-use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::ffi::OsStringExt;
-use std::os::unix::fs::PermissionsExt;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -278,7 +276,7 @@ pub enum DataIn {
 /// stream's do, with the same limit on what may wait. It ends at the stream's end, or when the
 /// transfer stops for a failure (polled every 100 ms, as the control stream's reader is).
 fn data_reader(r: &Receiving, input: DataIn, keepalive: bool) {
-    use std::os::unix::io::AsRawFd;
+    use crate::os::AsRawFd;
     struct Stoppable<'a> {
         input: DataIn,
         control: &'a IoControl,
@@ -394,7 +392,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
-    let dest_path = PathBuf::from(OsString::from_vec(dest.to_vec()));
+    let dest_path = PathBuf::from(crate::os::local_argument(crate::os::os_string(dest.to_vec())));
     // Before anything is written: this run changes the destination, so whatever was
     // recorded about it no longer holds (registry.rs). A journal run gets the mark to
     // compare, and an indexed one its index.
@@ -682,7 +680,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
         let mode = final_dir.attrs.mode & 0o7777;
         // `attrs.mode` is the directory's final mode, with or without -p.
         if !final_dir.mode_ok || (!final_dir.owner_ok && mode & 0o6000 != 0) {
-            let _ = fs::set_permissions(&final_dir.path, fs::Permissions::from_mode(mode));
+            let _ = crate::os::set_mode(&final_dir.path, mode);
         }
         if opts.times && !final_dir.time_ok {
             let _ = ffi::set_mtime(&final_dir.path, final_dir.attrs.mtime, final_dir.attrs.mtime_ns as i64, false);

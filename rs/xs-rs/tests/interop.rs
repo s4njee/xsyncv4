@@ -1,6 +1,7 @@
 //! Interop against the parent's C++ xs. Run with
 //! `XS_BIN=.../parent/build/xs cargo test --manifest-path rs/Cargo.toml`; every test
 //! that needs the C++ binary returns early when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::ffi::{OsStr, OsString};
 use std::fs;

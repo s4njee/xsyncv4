@@ -1,6 +1,7 @@
 //! PF_RESUME against the parent's C++ xs: a destination prefix is reused only
 //! when its hash still matches, and the transfer carries just the suffix.
 //! Tests that need the C++ binary skip when XS_BIN is unset.
+#![cfg(unix)]
 
 use std::fs;
 use std::path::{Path, PathBuf};
