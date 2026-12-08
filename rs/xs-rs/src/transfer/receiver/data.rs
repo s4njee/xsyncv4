@@ -489,11 +489,17 @@ pub(super) fn process_data(
 }
 
 pub(super) fn apply_write(done: WriteDone, infiles: &mut HashMap<(u32, u32, u32), InFile>) -> io::Result<Option<(u32, u32, u32)>> {
-    done.result?;
     let Some(infile) = infiles.get_mut(&done.key) else {
-        return Ok(None);
+        return done.result.map(|()| None);
     };
+    // A failed write has returned too: counted before its error goes up, or `settle` would
+    // wait for it forever (a full disk hung the transfer instead of ending it).
     infile.pending = infile.pending.saturating_sub(1);
+    if let Err(error) = done.result {
+        // rsync's wording, and its exit code (11) through `Receiving::fail`.
+        let text = format!("{}\"{}\": {}", super::WRITE_FAILED, infile.final_path.display(), crate::errors::describe(&error));
+        return Err(io::Error::new(error.kind(), text));
+    }
     add_range(&mut infile.ranges, done.start, done.end);
     infile.note_kept();
     Ok(Some(done.key))

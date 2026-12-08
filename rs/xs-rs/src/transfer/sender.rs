@@ -27,7 +27,7 @@ use crate::scan::{self, SourceEntry};
 use crate::xattr;
 
 use super::msg_code;
-use super::outbox::{FrameOut, FrameTx};
+use super::outbox::{stopped_writer, FrameOut, FrameTx};
 
 /// Where one data stream's DATA frames go: a pipe a transport handed over (`DATA_STREAMS`),
 /// or a sealed TCP connection of `--direct`.
@@ -126,6 +126,9 @@ struct Sending<'a> {
     /// Workers waiting for a delta signature, by (directory, index).
     replies: Mutex<HashMap<(u32, u32), SignatureReply>>,
     failed: Mutex<bool>,
+    /// A send that failed only because the writer thread had stopped: the receiver went
+    /// away, usually after a fatal message of its own that says why. Said only if none came.
+    held: Mutex<Option<String>>,
     control: Arc<IoControl>,
     /// `--relative` and `--files-from`: the directories and entries chosen up front.
     selection: Option<&'a scan::Selection>,
@@ -232,14 +235,17 @@ impl Sending<'_> {
 
     /// The first error ends the transfer with a fatal message to the receiver.
     fn fail(&self, error: &io::Error) {
-        let mut failed = self.failed.lock().unwrap();
-        if !*failed {
-            *failed = true;
-            eprintln!("xs-rs: {error}");
-            let message = xs_wire::Message { kind: msg_kind::FATAL, code: 2, text: error.to_string() };
-            let _ = self.tx.send(frame_type::MSG, message.encode());
+        if stopped_writer(error) {
+            self.held.lock().unwrap().get_or_insert_with(|| error.to_string());
+        } else {
+            let mut failed = self.failed.lock().unwrap();
+            if !*failed {
+                *failed = true;
+                eprintln!("xs-rs: {error}");
+                let message = xs_wire::Message { kind: msg_kind::FATAL, code: 2, text: error.to_string() };
+                let _ = self.tx.send(frame_type::MSG, message.encode());
+            }
         }
-        drop(failed);
         self.abort();
         self.control.request_stop();
     }
@@ -262,6 +268,13 @@ impl Sending<'_> {
 
     fn has_failed(&self) -> bool {
         *self.failed.lock().unwrap()
+    }
+
+    /// The connection ended with no word from the receiver: say what stopped this side.
+    fn report_held(&self) {
+        if let Some(text) = self.held.lock().unwrap().take() {
+            eprintln!("xs-rs: {text}");
+        }
     }
 }
 
@@ -1104,6 +1117,7 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         work_changed: Condvar::new(),
         replies: Mutex::new(HashMap::new()),
         failed: Mutex::new(false),
+        held: Mutex::new(None),
         control,
         selection: root.selection.as_ref(),
         next_dir: AtomicU32::new(0),
@@ -1142,7 +1156,12 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
         }
         code
     });
-    output.finish()?;
+    let finished = output.finish();
+    // A receiver that stopped the transfer has said why and gone; the pipe it broke on its
+    // way out is not news.
+    if !matches!(code, Ok(code) if code != 0) {
+        finished?;
+    }
     if let Some(journal) = journal {
         journal.finish(*code.as_ref().unwrap_or(&12));
     }
@@ -1156,7 +1175,11 @@ fn read_replies<R: Read>(s: &Sending, input: &mut R, keepalive: bool, mut local_
     loop {
         let frame = match protocol::read_checked(input, keepalive, features) {
             Ok(Some(frame)) => frame,
-            Ok(None) => return Ok(if s.has_failed() { 2 } else { 12 }),
+            Ok(None) if s.has_failed() => return Ok(2),
+            Ok(None) => {
+                s.report_held();
+                return Ok(12);
+            }
             // A worker's failure has been sent already; this read only stopped for it.
             Err(_) if s.has_failed() => return Ok(2),
             Err(error) => return Err(error),

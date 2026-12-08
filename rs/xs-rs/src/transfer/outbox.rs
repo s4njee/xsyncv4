@@ -86,6 +86,25 @@ struct Outbox {
     room: Condvar,
 }
 
+/// The error a send gets once the writer thread has stopped: the stream's other end went
+/// away, or this side closed it. Never the first cause, so it is not worth reporting when
+/// the peer said why it ended (`stopped_writer`).
+#[derive(Debug)]
+struct WriterStopped;
+
+impl std::fmt::Display for WriterStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the writer thread stopped")
+    }
+}
+
+impl std::error::Error for WriterStopped {}
+
+/// Whether `error` only says the writer thread had stopped.
+pub(super) fn stopped_writer(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| inner.is::<WriterStopped>())
+}
+
 /// `Conn::MAX_Q` (`remote.cpp:254`): a sender's listings and data wait while this much is queued.
 const MAX_QUEUED: usize = 48 << 20;
 impl Outbox {
@@ -95,7 +114,7 @@ impl Outbox {
             queue = self.room.wait(queue).unwrap();
         }
         if queue.closed {
-            return Err(io::Error::new(io::ErrorKind::BrokenPipe, "the writer thread stopped"));
+            return Err(io::Error::new(io::ErrorKind::BrokenPipe, WriterStopped));
         }
         queue.bytes += payload.len();
         queue.frames.push_back((kind, payload, activity));

@@ -65,6 +65,8 @@ impl WholeJob {
 
 /// The receiver holds at most this much queued for its workers (`remote.cpp:2705`).
 const QUEUE_MAX: usize = 16 << 20;
+/// How a failed write to a file being received begins, as rsync's does.
+const WRITE_FAILED: &str = "write failed on ";
 /// Past this much queued data, even the workers that prefer listings write files first
 /// (`q1_soft_limit`, `remote.cpp:2707`).
 const WRITES_FIRST: usize = 4 << 20;
@@ -228,7 +230,14 @@ impl Receiving<'_> {
     /// The first failure ends the transfer with a fatal message to the sender.
     fn fail(&self, error: &io::Error) {
         let text = error.to_string();
-        let code = if text.starts_with("rejecting ") { 4 } else { 2 };
+        let code = if text.starts_with("rejecting ") {
+            4
+        } else if text.starts_with(WRITE_FAILED) {
+            // rsync's "error in file IO"
+            11
+        } else {
+            2
+        };
         {
             let mut failed = self.failed.lock().unwrap();
             if failed.is_none() {
@@ -452,6 +461,14 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         r.close();
         received
     });
+    if !matches!(received, Ok((_, true))) {
+        // The workers are joined now. One that was busy with a frame when the transfer
+        // stopped may have opened a file after the reader's cleanup: settle and clean again.
+        let mut data = r.data.lock().unwrap();
+        let data = &mut *data;
+        settle(&mut data.infiles, &data.pool);
+        cleanup_partial(&mut data.infiles, opts);
+    }
     match received {
         Ok((code, true)) => {
             output.finish()?;
