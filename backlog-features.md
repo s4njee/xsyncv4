@@ -60,6 +60,19 @@ The receiver must trust that its copy still matches the marker. So the marker is
 
 **Size.** L.
 
+**Status (2026-12-08): partly done. ZFS works; btrfs, APFS and NTFS are not started.** Branch `features/f1-zfs-journal`, merged into `main`.
+
+- **Built:** `--journal`. Each run takes a ZFS snapshot of the source and asks `zfs diff` what changed since the last clean run's snapshot. It then lists only the changed directories in full, and walks new trees.
+- **The trust model:** the destination keeps the snapshot it matches in an extended attribute (`user.xs.journal`). A run that can't trust it lists everything: the mark is missing or different, the destination changed, or there is no ZFS permission. The old snapshot is destroyed while the files copy.
+- **Measured:** a snapshot and a destroy each cost 2–6 s on the raidz2 with a scrub running; `zfs diff` took 15 ms to 1.5 s. So a run costs a few seconds whatever changed. That's slower than a plain check on a small tree (20,000 files: 2.7 s plain, 7–9 s with `--journal`), and pays off on trees whose full check takes minutes.
+- **Limits:**
+  - Local copies and pushes only, not pulls.
+  - One source directory, recursive, and no `-R`, `--files-from` or `-L`.
+  - A source that spans datasets needs `-x`.
+- **Not done:** btrfs `find-new`, APFS FSEvents history and the NTFS USN journal.
+- **Docs:** [docs/zfs.md](docs/zfs.md) has setup (`zfs allow`), costs, the safety rule, and every message that forces a full run.
+- **Commits:** 16e25508, 18d7412a, d32ecc2e.
+
 ### F2. A persistent index of the destination
 
 **For.** No-ops and small updates into a slow or cold destination: a Pi's SD card, a NAS of spinning disks.
@@ -73,6 +86,17 @@ This is the receiving-side half of F1, and it works on any filesystem. It can li
 - An index as an opt-in mode with that rule stated is honest. A silent default is not.
 
 **Size.** M.
+
+**Status (2026-12-08): done.** Branch `features/f1-zfs-journal`, merged into `main`.
+
+- **Built:** `--dest-index`. The receiver keeps each directory's listing between runs, under the cache directory, keyed by the destination's real path. A directory whose device, inode and change time still match is answered from the index, with one stat instead of one per entry.
+- **Opt-in, as the sketch asked:** it is safe only when nothing but xs-rs writes into the destination. [docs/zfs.md](docs/zfs.md#dest-index) states that rule.
+  - Every run that writes to the destination drops the index first, with or without `--dest-index`.
+  - It is written back only after a run that ended with code 0.
+  - It refuses `-U`, because reading a file changes its access time without touching its directory.
+- **Measured:** a no-op of 100,000 files with a warm cache took the same time with and without it. `strace` showed the receiver's stats fall from about 101,000 to about 2,000, and its directory reads from about 2,000 to none. So the gain shows where a stat is expensive: cold hard disks, network mounts.
+- **Works with** `--journal` (F1) for a no-op that costs what changed on both ends, and with `--watch` (F3).
+- **Commits:** 163e9c84, 0b4607de.
 
 ### F3. Watch mode: continuous one-way sync
 
@@ -92,6 +116,23 @@ This is the receiving-side half of F1, and it works on any filesystem. It can li
 - Files still being written: wait until they are closed or stable.
 
 **Size.** L.
+
+**Status (2026-12-08): done for Linux.** Branch `features/f1-zfs-journal`, merged into `main`.
+
+- **Built:** `--watch` and `--watch-delay=SECONDS`. It copies once in full, then watches the source with inotify. After the source has been quiet for the delay (1 s by default), it runs a transfer that lists only the directories that changed.
+- **Different from the sketch:** each run is a fresh child transfer (`--watch-child`), not one long session. A dropped connection or a failed run simply makes the next run a full one. Over ssh, `ControlMaster` keeps each run's start cheap; [docs/watch.md](docs/watch.md) explains it.
+- **Handled:**
+  - **Rename storms and bursts:** one debounced run each.
+  - **Files still being written:** held back until they are stable, up to a limit.
+  - **The kernel's queue overflowing:** one full run, then watching again.
+  - **Too few inotify watches:** it keeps the watches it has and also checks everything once a minute.
+  - **Signals:** SIGTERM or SIGINT stop it cleanly. A run cut short leaves no temp files and exits 20.
+- **Limits:**
+  - Local copies and pushes only.
+  - One source directory, and no `-L`.
+  - Changes made by another machine on a network filesystem are not seen.
+- **Not done:** FSEvents on macOS (it falls back to a full check every minute there), and fanotify for million-directory trees.
+- **Commits:** ce3f9017, a80eaec7.
 
 ---
 
@@ -171,6 +212,22 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** L.
 
+**Status (2026-12-08): done for transfers.** The media source in `mc.md` is not started. The `iroh` branch was merged into `features/f1-zfs-journal` (64973d65), then into `main`.
+
+- **Built:** `xs-rs src/ iroh:ID/dst/` (and `iroh:ID:PATH`). It reaches a machine by its public key, through NAT or n0's relay, over QUIC with TLS 1.3, with no sshd.
+  - `xs-helper listen --allow ID` on the far side runs only its own `--program`.
+  - `xs-helper id` prints this machine's ID.
+  - `XS_DATA_STREAMS=N` carries each sending worker's file data on its own stream.
+- **Post-quantum:** the helper uses rustls on aws-lc-rs and agrees on X25519MLKEM768 with another current helper. `--require-pq` (or `xs-helper listen --require-pq`) refuses a classical exchange. Checked between freya and neo over a real network. IDs and signatures stay ed25519. (ce8e9c1b)
+- **Measured (Mac to Linux, direct cable):** QUIC reached 32–97 MB/s against ssh's 365–374 MB/s on a push. It is CPU-bound in iroh's UDP path (about 33 µs per packet on macOS). The helper's parallel TCP streams (`XS_HELPER_TCP`) matched ssh on push and beat it on pull. Over the internet, a 94 MB tree copied in 4 s through the relay, then on a direct path.
+- **Limits:**
+  - `xs-helper` is not in the release builds (`cargo build -p xs-helper`).
+  - There is no read-only mode.
+  - n0's relays are used, with no switch yet for your own.
+  - `--install` works over ssh only.
+- **Not done:** connection migration for phones. It's untested here; iroh provides it, but nothing exercises it yet.
+- **Docs:** [docs/transports.md](docs/transports.md).
+
 ### F9. Direct TCP with TLS, and several streams
 
 **For.**
@@ -187,6 +244,20 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 - Making it safe by default: never send in clear text, and never trust a connection that has not proved the key.
 
 **Size.** M for one stream. L with several.
+
+**Status (2026-12-08): done, with several streams.** Branch `features/f1-zfs-journal`, merged into `main`.
+
+- **Built:** `--direct` and `--direct-port=N`. ssh starts the server and carries everything except file data, as before. The server listens at the address ssh reached it on (`SSH_CONNECTION`) and sends the port and a fresh 256-bit key inside ssh. The client opens one TCP connection per sending worker (up to 16).
+- **The lighter AEAD option from the sketch:** each record is sealed with AES-256-GCM (ring); there is no TLS. Each connection proves the key with a sealed hello and ack before it is used, and ends with a sealed end mark, so a cut connection is an error.
+- **Safe by default, as asked:** nothing goes in clear text. If any connection fails (a firewall, NAT, a jump host, an older server), both ends drop them all, say so in one line, and the data stays on ssh. `--stats` counts the bytes on the connections.
+- **Post-quantum:** the key travels inside ssh, so `--direct` is as safe as ssh's key exchange. With `--require-pq`, xs-rs passes ssh only its post-quantum `KexAlgorithms`; neo's OpenSSH 10.0 agreed on mlkem768x25519-sha256.
+- **Measured:** freya to neo over 1 Gb/s, ssh and `--direct` both ran at line rate (about 113 MB/s), push and pull.
+- **Not measured yet:**
+  - 10 Gb/s, where the gain is expected.
+  - The Pi's sshd cost (PI-4).
+- **Found along the way:** a receiver whose file write failed (a full disk) hung the transfer, with or without `--direct`. It is fixed: the run now ends with exit 11 and `write failed on "PATH"` (63441b32).
+- **Docs:** [docs/transports.md](docs/transports.md#direct-tcp-beside-ssh).
+- **Commits:** b28d8070, 4cfdadc5.
 
 ### F10. A long-running xs server with keys and exports
 
