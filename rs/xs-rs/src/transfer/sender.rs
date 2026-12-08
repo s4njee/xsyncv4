@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -33,11 +33,19 @@ const AUTO_LISTING_MIN: usize = 16 << 10;
 /// A worker carries a partial DATA block across NEEDs up to this size, then sends it:
 /// four workers can pack many one-file directories without a tiny frame each.
 const DATA_BATCH: usize = 256 << 10;
+/// The walk lists no further while the listings sent and not yet finished hold this many
+/// entries. A listing is finished once its NEED has come back and every file it asked for
+/// has been read, which is when both ends free it: without a bound the walk runs a whole
+/// tree ahead of a slow link or disk, and both ends hold every listing at once. With
+/// nothing listed, one listing goes out whatever its size.
+const WALK_WINDOW: usize = 32 << 10;
 
 struct SentDir {
     dest_entries: Vec<SourceEntry>,
     /// Its path in the transfer, for progress rows.
     rel: Vec<u8>,
+    /// Read tasks of its NEED not yet done; the last one finishes the listing.
+    reading: AtomicUsize,
 }
 
 /// xattr value streams, shared by the walk and the readers. A value's frames are queued
@@ -73,6 +81,8 @@ struct WorkState {
     walks: Vec<WalkTask>,
     walking: usize,
     tasks: VecDeque<ReadTask>,
+    /// Entries in the listings sent and not yet finished (`WALK_WINDOW`).
+    listed: usize,
     /// Tasks a worker has taken and not finished.
     active: usize,
     needs: u32,
@@ -87,6 +97,11 @@ struct WorkState {
 }
 
 impl WorkState {
+    /// Whether the walk may send another listing.
+    fn walk_open(&self) -> bool {
+        self.listed < WALK_WINDOW || self.listed == 0
+    }
+
     /// DATA_END is due once the walk is over, every listing has had its NEED, and every read is done.
     fn data_end_due(&mut self) -> bool {
         if !self.ended && !self.aborted && self.dirs == Some(self.needs) && self.tasks.is_empty() && self.active == 0 {
@@ -147,15 +162,17 @@ struct WalkTask {
 
 impl Sending<'_> {
     /// Change the work state, then wake one worker per task it added, or every worker
-    /// once DATA_END is due and they can leave.
+    /// once DATA_END is due and they can leave or the walk may go on.
     fn update_work(&self, change: impl FnOnce(&mut WorkState)) -> io::Result<()> {
-        let (due, added) = {
+        let (due, added, opened) = {
             let mut state = self.work.lock().unwrap();
             let queued = state.tasks.len();
+            let was_open = state.walk_open();
             change(&mut state);
-            (state.data_end_due(), state.tasks.len().saturating_sub(queued))
+            let opened = !was_open && state.walk_open() && !state.walks.is_empty();
+            (state.data_end_due(), state.tasks.len().saturating_sub(queued), opened)
         };
-        if due {
+        if due || opened {
             self.work_changed.notify_all();
         } else {
             for _ in 0..added.min(crate::parallel::MAX_WORKERS) {
@@ -394,7 +411,8 @@ fn walk_dir(s: &Sending, task: WalkTask) -> io::Result<()> {
         }
     }
     // Known before it is sent: its NEED may come back at once.
-    let sent = Arc::new(SentDir { dest_entries: entries, rel: rel.to_vec() });
+    let sent = Arc::new(SentDir { dest_entries: entries, rel: rel.to_vec(), reading: AtomicUsize::new(0) });
+    s.work.lock().unwrap().listed += sent.dest_entries.len();
     {
         let mut dirs = s.dirs.lock().unwrap();
         if dirs.len() <= id as usize {
@@ -794,10 +812,11 @@ fn send_worker(s: &Sending, prefers_walk: bool) {
                     return;
                 }
                 let walk_first = prefers_walk && state.tasks.len() < 64;
+                let walk = |state: &mut WorkState| if state.walk_open() { state.walks.pop() } else { None };
                 let job = if walk_first {
-                    state.walks.pop().map(SendJob::Walk).or_else(|| state.tasks.pop_front().map(SendJob::Read))
+                    walk(&mut state).map(SendJob::Walk).or_else(|| state.tasks.pop_front().map(SendJob::Read))
                 } else {
-                    state.tasks.pop_front().map(SendJob::Read).or_else(|| state.walks.pop().map(SendJob::Walk))
+                    state.tasks.pop_front().map(SendJob::Read).or_else(|| walk(&mut state).map(SendJob::Walk))
                 };
                 if let Some(job) = job {
                     if matches!(job, SendJob::Read(_)) {
@@ -850,8 +869,16 @@ fn send_worker(s: &Sending, prefers_walk: bool) {
             SendJob::Walk(task) => walk_dir(s, task).and_then(|()| s.walked()),
             SendJob::Read(task) => {
                 let result = send_task(s, &task, &mut block, &mut contents);
+                // The listing's last task finishes it, and dropping the task frees it.
+                let finished =
+                    if task.dir.reading.fetch_sub(1, Ordering::Relaxed) == 1 { task.dir.dest_entries.len() } else { 0 };
                 drop(task);
-                result.and_then(|()| s.update_work(|state| state.active -= 1))
+                result.and_then(|()| {
+                    s.update_work(|state| {
+                        state.active -= 1;
+                        state.listed -= finished;
+                    })
+                })
             }
         };
         if let Err(error) = result {
@@ -945,9 +972,14 @@ fn queue_need(s: &Sending, payload: &[u8]) -> io::Result<()> {
             (start, bytes) = (i + 1, 0);
         }
     }
+    // A NEED that asks for nothing finishes its listing now.
+    dir.reading.store(tasks.len(), Ordering::Relaxed);
+    let finished = if tasks.is_empty() { dir.dest_entries.len() } else { 0 };
+    drop(dir);
     s.update_work(|state| {
         state.tasks.extend(tasks);
         state.needs += 1;
+        state.listed -= finished;
     })
 }
 

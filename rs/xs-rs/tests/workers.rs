@@ -170,27 +170,64 @@ fn a_listing_that_comes_after_its_parent_has_finished_is_still_compared() {
     }
     for round in 0..5 {
         let dest = root.join(format!("dest{round}"));
-        let mut child = Command::new(xs_rs())
-            .env("XSYNC_CONFIG", "")
-            .env("XSYNC_FALLBACK", "0")
-            .arg("-a")
-            .arg(format!("{}/", source.display()))
-            .arg(format!("{}/", dest.display()))
-            .spawn()
-            .unwrap();
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() > Duration::from_secs(30) {
-                let _ = child.kill();
-                panic!("round {round}: the copy did not finish");
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        };
-        assert!(status.success(), "round {round}: {status}");
+        copy_within(&[], &source, &dest, Duration::from_secs(30));
         compare(&source, &dest);
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Run `xs-rs -a`, failing the test if it has not finished within `limit`.
+fn copy_within(args: &[&str], source: &Path, dest: &Path, limit: Duration) {
+    let mut child = Command::new(xs_rs())
+        .env("XSYNC_CONFIG", "")
+        .env("XSYNC_FALLBACK", "0")
+        .arg("-a")
+        .args(args)
+        .arg(format!("{}/", source.display()))
+        .arg(format!("{}/", dest.display()))
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if started.elapsed() > limit {
+            let _ = child.kill();
+            panic!("{args:?}: the copy did not finish");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(status.success(), "{args:?}: {status}");
+}
+
+#[test]
+fn a_tree_larger_than_the_walk_window_is_copied_whole() {
+    let root = temp_root("window");
+    let source = root.join("source");
+    // The sender lists no further while 32k listed entries wait for their files. One
+    // directory is larger than that and must go out alone; the rest fill the window
+    // several times over, with one worker and with several.
+    let big = source.join("big");
+    fs::create_dir_all(&big).unwrap();
+    for file in 0..33_000 {
+        fs::write(big.join(format!("f{file}")), b"").unwrap();
+    }
+    for dir in 0..40 {
+        let dir = source.join(format!("d{dir:02}")).join("sub");
+        fs::create_dir_all(&dir).unwrap();
+        for file in 0..500 {
+            fs::write(dir.join(format!("f{file}")), [b'x'; 10]).unwrap();
+        }
+    }
+    for jobs in ["-j1", "-j4"] {
+        let dest = root.join(format!("dest{jobs}"));
+        copy_within(&[jobs], &source, &dest, Duration::from_secs(120));
+        compare(&source, &dest);
+        // A no-op: every NEED asks for nothing.
+        copy_within(&[jobs], &source, &dest, Duration::from_secs(120));
+        compare(&source, &dest);
+        let _ = fs::remove_dir_all(dest);
     }
     let _ = fs::remove_dir_all(root);
 }
