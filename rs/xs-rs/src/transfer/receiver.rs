@@ -257,13 +257,21 @@ impl Receiving<'_> {
     }
 }
 
-/// One extra data stream (`DATA_STREAMS`): its DATA frames join the workers' queue as the control
+/// Where one data stream's DATA frames come from: a pipe a transport handed over
+/// (`DATA_STREAMS`), or a sealed TCP connection of `--direct`.
+pub enum DataIn {
+    Pipe(fs::File),
+    /// Counted toward `Total bytes received`, as the ssh pipe is.
+    Sealed(crate::progress::Counted<crate::direct::SealedReader>),
+}
+
+/// One extra data stream (`DATA_STREAMS`, `DIRECT_TCP`): its DATA frames join the workers' queue as the control
 /// stream's do, with the same limit on what may wait. It ends at the stream's end, or when the
 /// transfer stops for a failure (polled every 100 ms, as the control stream's reader is).
-fn data_reader(r: &Receiving, file: fs::File, keepalive: bool) {
+fn data_reader(r: &Receiving, input: DataIn, keepalive: bool) {
     use std::os::unix::io::AsRawFd;
     struct Stoppable<'a> {
-        file: fs::File,
+        input: DataIn,
         control: &'a IoControl,
     }
     impl Read for Stoppable<'_> {
@@ -272,13 +280,22 @@ fn data_reader(r: &Receiving, file: fs::File, keepalive: bool) {
                 if self.control.stop_requested() {
                     return Err(io::Error::other("stopped after a failure"));
                 }
-                if ffi::readable_within(self.file.as_raw_fd(), 100)? {
-                    return self.file.read(buffer);
+                match &mut self.input {
+                    DataIn::Pipe(file) => {
+                        if ffi::readable_within(file.as_raw_fd(), 100)? {
+                            return file.read(buffer);
+                        }
+                    }
+                    // Its socket times out every 100 ms, mid-record or not, to come back here.
+                    DataIn::Sealed(reader) => match reader.read(buffer) {
+                        Err(error) if matches!(error.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => {}
+                        result => return result,
+                    },
                 }
             }
         }
     }
-    let mut input = io::BufReader::with_capacity(256 << 10, Stoppable { file, control: &r.control });
+    let mut input = io::BufReader::with_capacity(256 << 10, Stoppable { input, control: &r.control });
     loop {
         let result = match protocol::read_checked(&mut input, keepalive, r.features) {
             Ok(None) => return,
@@ -360,9 +377,9 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     dest: &[u8],
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
-    data_in: Vec<fs::File>,
+    data_in: Vec<DataIn>,
 ) -> io::Result<i32> {
-    let data_in = if features & feature::DATA_STREAMS != 0 { data_in } else { Vec::new() };
+    let data_in = if features & (feature::DATA_STREAMS | feature::DIRECT_TCP) != 0 { data_in } else { Vec::new() };
     crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;

@@ -7,6 +7,7 @@ mod cli;
 mod compression;
 mod config;
 mod delta;
+mod direct;
 mod errors;
 mod fallback;
 mod ffi;
@@ -42,7 +43,7 @@ use xs_wire::{Decoder, Encoder, Frame};
 
 use crate::config::read_configuration;
 use crate::protocol::{feature, frame_type, msg_kind, Options};
-use crate::transfer::{run_receiver, run_sender};
+use crate::transfer::{run_receiver, run_sender, DataIn, DataOut};
 
 /// Data streams (`feature::DATA_STREAMS`) beside the protocol stream, for a transport that carries
 /// several (xs-helper over iroh). A server gets them from the transport that started it:
@@ -184,6 +185,9 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     let mut features = SUPPORTED;
     if DataStreams::available() {
         features |= feature::DATA_STREAMS;
+    }
+    if options.direct {
+        features |= feature::DIRECT_TCP;
     }
     if !options.compress {
         features &= !feature::COMPRESS_POLICY;
@@ -516,7 +520,11 @@ fn server<R: Read, W: Write + Send + 'static>(
         writer.flush()?;
         return Ok(4);
     }
-    let supported = if DataStreams::available() { SUPPORTED | feature::DATA_STREAMS } else { SUPPORTED };
+    let mut supported = if DataStreams::available() { SUPPORTED | feature::DATA_STREAMS } else { SUPPORTED };
+    if direct::server_address().is_some() {
+        // `--direct` (F9) needs the address the client reached this server at.
+        supported |= feature::DIRECT_TCP;
+    }
     let features = hello.features & supported;
     if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
         write_message(&mut writer, msg_kind::FATAL, 2, "protocol error: xattr streaming requires xattr metadata")?;
@@ -605,6 +613,10 @@ fn server<R: Read, W: Write + Send + 'static>(
             return Ok(1);
         }
     }
+    let mut direct_streams = direct::Streams::default();
+    if !list_only && features & feature::DIRECT_TCP != 0 {
+        direct_streams = serve_direct(&mut input, &mut writer, features, control.keepalive_enabled(), hello.role == b'S')?;
+    }
 
     if list_only {
         let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
@@ -612,10 +624,134 @@ fn server<R: Read, W: Write + Send + 'static>(
     } else if hello.role == b'R' {
         let dest = hello.paths.first().cloned().unwrap_or_else(|| b".".to_vec());
         let dest = cli::expand_home(&dest);
-        run_receiver(&mut input, writer, &hello.options, features, &dest, control, None, DataStreams::take().input)
+        run_receiver(&mut input, writer, &hello.options, features, &dest, control, None, data_streams(direct_streams, features).1)
     } else {
         let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
-        run_sender(&mut input, writer, &hello.options, features, &sources, control, None, DataStreams::take().out)
+        run_sender(
+            &mut input,
+            writer,
+            &hello.options,
+            features,
+            &sources,
+            control,
+            None,
+            data_streams(direct_streams, features).0,
+        )
+    }
+}
+
+/// What this end's transfer carries file data on besides the control stream: `--direct`'s
+/// connections when they came up, else a transport's pipes (`DATA_STREAMS`), else nothing.
+fn data_streams(direct: direct::Streams, features: u64) -> (Vec<DataOut>, Vec<DataIn>) {
+    if !direct.writers.is_empty() || !direct.readers.is_empty() {
+        // Counted as the ssh pipe is, so --stats and the rate cover the file data too.
+        let out = direct.writers.into_iter().map(|writer| Box::new(progress::Counted(writer)) as DataOut).collect();
+        return (out, direct.readers.into_iter().map(|reader| DataIn::Sealed(progress::Counted(reader))).collect());
+    }
+    if features & feature::DATA_STREAMS == 0 {
+        return (Vec::new(), Vec::new());
+    }
+    let pipes = DataStreams::take();
+    (pipes.out.into_iter().map(|file| Box::new(file) as DataOut).collect(), pipes.input.into_iter().map(DataIn::Pipe).collect())
+}
+
+/// `--direct` (F9) on the server, after the configuration frames: listen where the client
+/// reached this host, offer that and a fresh key inside ssh, then learn from the client
+/// whether every connection came up. Declining (no address, the port taken) is an offer
+/// with port 0; either way the transfer goes on.
+fn serve_direct<R: Read, W: Write>(
+    input: &mut R,
+    writer: &mut W,
+    features: u64,
+    keepalive: bool,
+    sending: bool,
+) -> io::Result<direct::Streams> {
+    let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
+        return protocol::bad("connection closed before the direct request");
+    };
+    if frame.kind != frame_type::DIRECT_REQUEST {
+        return protocol::bad("protocol error: expected a direct request");
+    }
+    let (streams, port) = direct::decode_request(&frame.payload)?;
+    let listening = match direct::server_address() {
+        Some(address) => match direct::listen(address, port, streams) {
+            Ok(listening) => Some(listening),
+            Err(error) => {
+                eprintln!(
+                    "xs-rs: --direct: cannot listen on {}: {}",
+                    std::net::SocketAddr::new(address, port),
+                    errors::describe(&error)
+                );
+                None
+            }
+        },
+        None => None,
+    };
+    let offer = listening.as_ref().map_or_else(|| direct::Offer::declined().encode(), |listening| listening.offer.encode());
+    xs_wire::write_frame(writer, frame_type::DIRECT_OFFER, &offer)?;
+    writer.flush()?;
+    let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
+        return protocol::bad("connection closed before the direct connections were settled");
+    };
+    if frame.kind != frame_type::DIRECT_DONE || frame.payload.len() != 1 || frame.payload[0] > 1 {
+        return protocol::bad("protocol error: malformed direct result");
+    }
+    let client_ok = frame.payload[0] == 1;
+    match listening {
+        Some(listening) => listening.finish(client_ok, sending),
+        None if client_ok => protocol::bad("protocol error: the client accepted a declined direct offer"),
+        None => Ok(direct::Streams::default()),
+    }
+}
+
+/// `--direct` (F9) on the client: ask for the streams, connect to what the server offers,
+/// and tell it whether every one came up. Any failure keeps the file data on ssh, said once;
+/// `Err` is the server's message when it stopped the transfer instead.
+fn request_direct<R: Read, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    cli: &cli::Cli,
+    features: u64,
+    keepalive: bool,
+    sending: bool,
+) -> io::Result<Result<direct::Streams, xs_wire::Message>> {
+    let streams = (parallel::sender_jobs(cli.options.jobs) as u32).min(direct::MAX_STREAMS);
+    xs_wire::write_frame(output, frame_type::DIRECT_REQUEST, &direct::encode_request(streams, cli.options.direct_port))?;
+    output.flush()?;
+    let Some(frame) = protocol::read_checked(input, keepalive, features)? else {
+        return protocol::bad("connection closed before the direct offer");
+    };
+    if frame.kind == frame_type::MSG {
+        return Ok(Err(xs_wire::Message::decode(&frame.payload).map_err(protocol::decode_err)?));
+    }
+    if frame.kind != frame_type::DIRECT_OFFER {
+        return protocol::bad("protocol error: expected a direct offer");
+    }
+    let offer = direct::Offer::decode(&frame.payload)?;
+    let result = match offer.address {
+        Some(address) if offer.port != 0 => direct::connect(&offer, streams, sending).map_err(|error| {
+            format!("no connection to {}: {}", std::net::SocketAddr::new(address, offer.port), errors::describe(&error))
+        }),
+        _ => Err("the server cannot listen for it".to_string()),
+    };
+    xs_wire::write_frame(output, frame_type::DIRECT_DONE, &[u8::from(result.is_ok())])?;
+    output.flush()?;
+    match result {
+        Ok(direct_streams) => {
+            if cli.verbose > 1 {
+                eprintln!(
+                    "xs-rs: --direct: file data on {streams} TCP connections to {}",
+                    offer.address.map_or_else(String::new, |a| a.to_string())
+                );
+            }
+            Ok(Ok(direct_streams))
+        }
+        Err(text) => {
+            if cli.verbose >= 0 {
+                eprintln!("xs-rs: --direct: {text}; file data stays on ssh");
+            }
+            Ok(Ok(direct::Streams::default()))
+        }
     }
 }
 
@@ -838,6 +974,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
         cli.fallback = Some(false);
     }
+    if cli.options.direct && (local || iroh || list_only) {
+        if !list_only && cli.verbose >= 0 {
+            let reason = if local { "a local copy" } else { "an iroh: address, which has its own connections" };
+            eprintln!("xs-rs: --direct is for a remote host over ssh; ignored for {reason}");
+        }
+        cli.options.direct = false;
+    }
     logfile::line(if push { "building file list" } else { "receiving file list" });
     let (host, remote_paths, local_sources, local_dest): (Vec<u8>, Vec<Vec<u8>>, Vec<OsString>, Vec<u8>) = if local {
         let dest = cli.paths.last().unwrap().as_bytes().to_vec();
@@ -961,6 +1104,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
+    }
+    if cli.options.direct && features & feature::DIRECT_TCP == 0 && cli.verbose >= 0 {
+        eprintln!("xs-rs: --direct: the server cannot offer it (it needs xs-rs with --direct support, reached over ssh); file data stays on ssh");
     }
     if cli.options.dest_index && push && !list_only && features & feature::DEST_INDEX == 0 {
         eprintln!("xs-rs: the receiving side keeps no index (it needs xs-rs with --dest-index support); listing everything");
@@ -1173,6 +1319,21 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         output.flush()?;
         control.note_write(true);
     }
+    let mut direct_streams = direct::Streams::default();
+    if !list_only && features & feature::DIRECT_TCP != 0 {
+        match request_direct(&mut input, &mut output, cli, features, control.keepalive_enabled(), push)? {
+            Ok(streams) => direct_streams = streams,
+            Err(message) => {
+                if !message.text.is_empty() {
+                    eprintln!("xs-rs: {}", message.text);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(message.code as i32);
+            }
+        }
+        control.note_write(true);
+    }
     if list_only {
         let code = listing::receive(&mut input, &cli.options, features, &listing_printer(cli));
         drop(output);
@@ -1224,28 +1385,11 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         });
     }
     cli.options.all_types = features & feature::ALL_TYPES != 0;
+    let (data_out, data_in) = data_streams(direct_streams, features);
     let result = if push {
-        run_sender(
-            &mut input,
-            output,
-            &cli.options,
-            features,
-            &local_sources,
-            control,
-            Some(&mut events),
-            DataStreams::take().out,
-        )
+        run_sender(&mut input, output, &cli.options, features, &local_sources, control, Some(&mut events), data_out)
     } else {
-        run_receiver(
-            &mut input,
-            output,
-            &cli.options,
-            features,
-            &local_dest,
-            control,
-            Some(&mut events),
-            DataStreams::take().input,
-        )
+        run_receiver(&mut input, output, &cli.options, features, &local_dest, control, Some(&mut events), data_in)
     };
     events.flush();
     drop(input);

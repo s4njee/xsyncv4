@@ -509,6 +509,10 @@ pub struct Options {
     /// `--dest-index`: the receiver lists unchanged directories from its index of the
     /// destination. A client's option; a receiving server learns it from `DEST_INDEX`.
     pub dest_index: bool,
+    /// `--direct` and `--direct-port=N`: file data on direct TCP connections (direct.rs).
+    /// The client's alone; the server learns of it from the feature bit.
+    pub direct: bool,
+    pub direct_port: u16,
 }
 
 impl Default for Options {
@@ -590,6 +594,8 @@ impl Default for Options {
             journal_dest: Vec::new(),
             watch_changes: None,
             dest_index: false,
+            direct: false,
+            direct_port: 0,
         }
     }
 }

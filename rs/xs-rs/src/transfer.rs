@@ -49,6 +49,6 @@ mod outbox;
 mod receiver;
 mod sender;
 
-pub use receiver::run_receiver;
-pub use sender::run_sender;
+pub use receiver::{run_receiver, DataIn};
+pub use sender::{run_sender, DataOut};
 pub(crate) use file::abandon_temps;

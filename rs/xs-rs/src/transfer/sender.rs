@@ -5,7 +5,6 @@
 use std::cell::Cell;
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
@@ -29,6 +28,10 @@ use crate::xattr;
 
 use super::msg_code;
 use super::outbox::{FrameOut, FrameTx};
+
+/// Where one data stream's DATA frames go: a pipe a transport handed over (`DATA_STREAMS`),
+/// or a sealed TCP connection of `--direct`.
+pub type DataOut = Box<dyn Write + Send>;
 
 /// Automatic compression skips listings smaller than this (explicit `-z` does not).
 const AUTO_LISTING_MIN: usize = 16 << 10;
@@ -133,7 +136,7 @@ struct Sending<'a> {
     /// With `DATA_STREAMS`: one data stream per worker (`data_tx`), and their writers, which the
     /// last worker finishes before DATA_END so the receiver sees every stream end.
     data: Vec<FrameTx>,
-    data_outs: Mutex<Vec<FrameOut<File>>>,
+    data_outs: Mutex<Vec<FrameOut<DataOut>>>,
 }
 
 impl Sending<'_> {
@@ -1013,14 +1016,14 @@ pub fn run_sender<R: Read, W: Write + Send + 'static>(
     sources: &[OsString],
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
-    data_out: Vec<File>,
+    data_out: Vec<DataOut>,
 ) -> io::Result<i32> {
     crate::scan::OPEN_NOATIME.store(opts.open_noatime, std::sync::atomic::Ordering::Relaxed);
     let link = Arc::new(CompressionLink::new());
     let output = FrameOut::new(output, Some(link.clone()), control.clone());
     // Each data stream has its own writer thread, and its own I/O control: keep-alives and the
     // writer-active flag belong to the control stream.
-    let data_outs: Vec<FrameOut<File>> = if features & feature::DATA_STREAMS != 0 {
+    let data_outs: Vec<FrameOut<DataOut>> = if features & (feature::DATA_STREAMS | feature::DIRECT_TCP) != 0 {
         data_out.into_iter().map(|file| FrameOut::new(file, Some(link.clone()), Arc::new(IoControl::new()))).collect()
     } else {
         Vec::new()

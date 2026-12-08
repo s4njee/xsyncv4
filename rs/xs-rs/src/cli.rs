@@ -170,6 +170,7 @@ impl Cli {
             "journal" => self.options.journal = on,
             "dest-index" => self.options.dest_index = on,
             "watch" => self.watch = on,
+            "direct" => self.options.direct = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -497,6 +498,15 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 cli.watch_delay = Some(std::time::Duration::from_secs_f64(seconds));
                 continue;
             }
+            if name == "direct-port" {
+                let value = match inline {
+                    Some(value) => value,
+                    None => iter.next().ok_or_else(|| "--direct-port needs a value".to_string())?,
+                };
+                cli.options.direct_port = text(&value).parse().map_err(|_| "--direct-port needs a port number".to_string())?;
+                cli.options.direct = true;
+                continue;
+            }
             if name == "watch-child" {
                 // Only ever written by `--watch` itself, as `--watch-child` or `--watch-child=FILE`.
                 cli.watch_child = true;
@@ -623,6 +633,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "journal"
                 | "dest-index"
                 | "watch"
+                | "direct"
                 | "executability"
                 | "atimes"
                 | "U"

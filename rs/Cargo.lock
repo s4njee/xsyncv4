@@ -3674,6 +3674,7 @@ dependencies = [
 name = "xs-rs"
 version = "0.1.0"
 dependencies = [
+ "ring",
  "xs-wire",
 ]
 

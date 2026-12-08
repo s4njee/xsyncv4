@@ -60,6 +60,15 @@ pub mod frame_type {
     /// xs-rs only (`feature::JOURNAL`): the mark the receiver stores once the run ends
     /// cleanly, sent by the sender before its first DIR.
     pub const JOURNAL_BEGIN: u8 = 65;
+    /// xs-rs only (`feature::DIRECT_TCP`): the client asks for direct data connections
+    /// (how many, and a port or 0), after the configuration frames.
+    pub const DIRECT_REQUEST: u8 = 66;
+    /// xs-rs only (`feature::DIRECT_TCP`): the server's answer, inside ssh: its address, the
+    /// port it listens on (0 when it declines) and the transfer's 256-bit key.
+    pub const DIRECT_OFFER: u8 = 67;
+    /// xs-rs only (`feature::DIRECT_TCP`): the client's verdict, one byte: 1 when every
+    /// connection proved the key, 0 when the data stays on ssh.
+    pub const DIRECT_DONE: u8 = 68;
 }
 
 /// Directory frame flags (`DF_*`).
@@ -160,6 +169,10 @@ pub mod feature {
     /// over ssh; the C++ xs does not have it, so negotiation leaves it off against a C++ peer.
     /// (Bit 40 on the iroh branch, where it was written; moved here when DRY_RUN took 40.)
     pub const DATA_STREAMS: u64 = 1 << 48;
+    /// xs-rs only: file data on direct TCP connections beside the ssh session, sealed with
+    /// AES-256-GCM under a key agreed inside ssh (`--direct`, direct.rs). Offered by a client
+    /// that asks for it and by a server that sshd started, so it knows where it was reached.
+    pub const DIRECT_TCP: u64 = 1 << 49;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

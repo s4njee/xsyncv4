@@ -35,10 +35,11 @@ const LONG_WITH_VALUE: &[&str] = &[
     "jobs",
     "chmod",
     "info",
+    "direct-port",
 ];
 
 /// Long options rsync does not have: dropped, with their value.
-const XS_ONLY: &[&str] = &["jobs", "atomic", "clone", "fallback", "auto-compress", "local-peer"];
+const XS_ONLY: &[&str] = &["jobs", "atomic", "clone", "fallback", "auto-compress", "local-peer", "direct", "direct-port"];
 
 /// The arguments to give rsync: `args` without xs-rs's own options, `--progress=json` as
 /// plain `--progress` (refused separately), and `-j` taken out of short-option bundles.
@@ -200,6 +201,7 @@ mod tests {
         assert_eq!(strip(&["--no-fallback", "--fallback", "--no-atomic", "--clone", "--no-auto-compress", "x"]), ["x"]);
         assert_eq!(strip(&["--exclude", "--jobs", "--rsh=ssh", "x"]), ["--exclude", "--jobs", "--rsh=ssh", "x"]);
         assert_eq!(strip(&["--progress=json", "-P"]), ["--progress", "-P"]);
+        assert_eq!(strip(&["--direct", "--direct-port", "7400", "--direct-port=7401", "x"]), ["x"]);
         assert_eq!(strip(&["-a", "--", "-j", "--jobs"]), ["-a", "--", "-j", "--jobs"]);
         assert_eq!(strip(&["-f", "- *.o", "-j2"]), ["-f", "- *.o"]);
     }
