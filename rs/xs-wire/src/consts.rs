@@ -152,6 +152,9 @@ pub mod feature {
     /// xs-rs only: the receiver keeps a journal mark on the destination root and trades it
     /// with the sender (`--journal`), so the sender can list only what changed since then.
     pub const JOURNAL: u64 = 1 << 46;
+    /// xs-rs only: the receiver keeps an index of the destination between runs and lists a
+    /// directory from it while the directory is unchanged (`--dest-index`).
+    pub const DEST_INDEX: u64 = 1 << 47;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

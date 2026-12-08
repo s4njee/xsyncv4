@@ -403,7 +403,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     let (opts, features, dest_arg) = (r.opts, r.features, r.dest);
     let ParsedDir { id, parent_plus1, pidx, flags, rel, attrs, attr_source, entries } = dir;
     let mut working_changed = false;
-    let (dir_path, rename_to, apply_attrs, before, created) = if parent_plus1 == 0 {
+    let (dir_path, rename_to, apply_attrs, before, created, metadata) = if parent_plus1 == 0 {
         if !rel.is_empty() || id != 0 {
             return bad("protocol error: nonempty root path");
         }
@@ -416,7 +416,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
             if name.is_empty() {
                 return bad("protocol error: bad single-file destination");
             }
-            (parent.to_path_buf(), Some(name), false, None, false)
+            (parent.to_path_buf(), Some(name), false, None, false, None)
         } else {
             let created = if let Some(metadata) = &exists {
                 if !metadata.is_dir() {
@@ -436,7 +436,8 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 }
                 true
             };
-            (dest_arg.to_path_buf(), None, flags & protocol::DF_ATTRS != 0, exists.as_ref().map(Stat::from), created)
+            let before = exists.as_ref().map(Stat::from);
+            (dest_arg.to_path_buf(), None, flags & protocol::DF_ATTRS != 0, before, created, exists)
         }
     } else {
         let (path, created, before, mode, skipped) = {
@@ -472,6 +473,15 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         if skipped {
             return skip_listing(r, id, rel, path, entries);
         }
+        // --dest-index: the parent's listing may be the index's, from before this
+        // directory's own contents last changed. Its identity decides whether its index holds.
+        let (before, metadata) = match &r.index {
+            Some(_) if !created => {
+                let metadata = fs::symlink_metadata(&path).ok().filter(|m| m.is_dir());
+                (metadata.as_ref().map(Stat::from), metadata)
+            }
+            _ => (before, None),
+        };
         let mut created = created;
         if let Some(metadata) = &before {
             if !opts.dry_run {
@@ -486,7 +496,7 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
                 r.created_dirs.fetch_add(1, Ordering::Relaxed);
             }
         }
-        (path, None, true, before, created)
+        (path, None, true, before, created, metadata)
     };
     let mut before = before;
     if let (0, Some(stat)) = (parent_plus1, before.as_mut()) {
@@ -503,7 +513,11 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
     }
 
     // A directory made just now is empty: nothing to list (`if (!w.created)`, fs.cpp).
-    let listing = if created { Default::default() } else { destination_listing(&dir_path) };
+    let (listing, listed_key) = match (&r.index, created) {
+        (_, true) => (Default::default(), None),
+        (Some(index), false) if rename_to.is_none() => index.listing(&rel, &dir_path, metadata.as_ref()),
+        _ => (destination_listing(&dir_path), None),
+    };
     let mut need = Vec::new();
     let mut existing_entries = Vec::with_capacity(entries.len());
     let mut dir_created = vec![false; entries.len()];
@@ -795,6 +809,16 @@ pub(super) fn generate(r: &Receiving, dir: ParsedDir) -> io::Result<()> {
         if super::delete::note_extras(r, &dir_path, &rel, &names, listed, &filters) {
             dir_modified = true;
         }
+    }
+    // --dest-index: a directory this pass wrote nothing in still has the listing it had.
+    if let (Some(index), None, false) = (&r.index, &rename_to, opts.dry_run) {
+        let untouched = !created
+            && !dir_modified
+            && !working_changed
+            && need.is_empty()
+            && entries.iter().zip(&existing_entries).all(|(entry, before)| super::index::untouched(opts, before.as_ref(), entry));
+        let unchanged = listed_key.filter(|_| untouched).map(|key| (key, listing.clone()));
+        index.visited(rel.clone(), dir_path.clone(), unchanged);
     }
     let apply_attrs = !opts.dry_run
         && apply_attrs

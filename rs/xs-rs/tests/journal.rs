@@ -91,6 +91,7 @@ impl Lab {
             .env("XSYNC_FALLBACK", "0")
             .env("XS_RS_ZFS", fake_zfs())
             .env("FAKE_ZFS_STATE", &self.state)
+            .env("XDG_CACHE_HOME", self.root.join("cache"))
             .output()
             .unwrap()
     }
@@ -270,10 +271,24 @@ fn any_other_run_removes_the_mark() {
         .args(["-a", &format!("{}/", other.display()), &format!("{}/keep/", lab.dst.display())])
         .env("XSYNC_CONFIG", "")
         .env("XSYNC_FALLBACK", "0")
+        .env("XDG_CACHE_HOME", lab.root.join("cache"))
         .output()
         .unwrap();
     ok(&output);
     assert!(lab.mark().is_none());
+    // So does a run into a directory above it, which finds the mark through the record the
+    // receiver keeps of it.
+    ok(&lab.run(&["-a", "--delete", "--journal"]));
+    assert!(lab.mark().is_some());
+    let output = Command::new(xs_rs())
+        .args(["-a", &format!("{}/", other.display()), &format!("{}/", lab.root.display())])
+        .env("XSYNC_CONFIG", "")
+        .env("XSYNC_FALLBACK", "0")
+        .env("XDG_CACHE_HOME", lab.root.join("cache"))
+        .output()
+        .unwrap();
+    ok(&output);
+    assert!(lab.mark().is_none(), "a run into the destination's parent takes its mark away");
 }
 
 #[test]

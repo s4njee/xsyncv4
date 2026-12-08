@@ -33,6 +33,7 @@ use super::outbox::{send_fatal, FrameOut, FrameTx};
 mod data;
 mod delete;
 mod dir;
+mod index;
 
 use data::{
     apply_write, cleanup_partial, data_charge, data_job, drain_writes, finish_ready, process_delta_request, settle,
@@ -130,6 +131,8 @@ struct Receiving<'a> {
     progress_bytes: AtomicU64,
     /// `--journal`: the mark to keep on the destination if this run ends cleanly.
     journal: Mutex<Option<Vec<u8>>>,
+    /// `--dest-index`: the last clean run's index, and what this run learns for the next.
+    index: Option<index::DestIndex>,
 }
 
 
@@ -320,12 +323,16 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
     let dest_path = PathBuf::from(OsString::from_vec(dest.to_vec()));
-    // Before anything is written: this run changes the destination, so whatever mark it
-    // had no longer holds (journal.rs). A journal run gets it to compare.
-    let (mark, journal_notes) = crate::journal::receiver_start(&dest_path, opts);
+    // Before anything is written: this run changes the destination, so whatever was
+    // recorded about it no longer holds (registry.rs). A journal run gets the mark to
+    // compare, and an indexed one its index.
+    let want_index = !opts.list_only && ((opts.dest_index && !opts.am_server) || features & feature::DEST_INDEX != 0);
+    let begin = crate::registry::begin(&dest_path, opts, want_index);
     if features & feature::JOURNAL != 0 {
-        output.send(frame_type::JOURNAL, &mark.unwrap_or_default())?;
+        output.send(frame_type::JOURNAL, &begin.mark.clone().unwrap_or_default())?;
     }
+    let journal_notes = begin.notes;
+    let index = want_index.then(|| index::DestIndex::load(begin.index.as_deref()));
     let mut identity = Encoder::new();
     identity.str(b"").str(b"").var(0).var(0);
     output.send(frame_type::DEST, &identity.bytes)?;
@@ -366,6 +373,7 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
         }),
         progress_bytes: AtomicU64::new(0),
         journal: Mutex::new(None),
+        index,
     };
     for text in journal_notes {
         r.notice(format!("journal: {text}"));
@@ -619,8 +627,17 @@ fn receive<R: Read, W: Write + Send + 'static>(
     // Last of all, once everything this run changes is in place: only a clean run's
     // destination matches the snapshot its sender took.
     if let Some(mark) = r.journal.lock().unwrap().take().filter(|_| code == 0) {
-        if let Err(text) = crate::journal::receiver_store(r.dest, &mark) {
+        if let Err(text) = crate::registry::store_mark(r.dest, &mark) {
             r.notice(format!("journal: {text}"));
+        }
+    }
+    if let (Some(index), 0, false) = (&r.index, code, opts.dry_run) {
+        let body = index.finish();
+        let stored = fs::canonicalize(r.dest)
+            .map_err(|error| crate::errors::describe(&error))
+            .and_then(|dest| crate::registry::store_index(&dest, &body));
+        if let Err(text) = stored {
+            r.notice(format!("dest-index: {text}"));
         }
     }
     let mut done = Encoder::new();

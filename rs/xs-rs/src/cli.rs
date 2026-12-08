@@ -160,6 +160,7 @@ impl Cli {
             "fsync" => self.options.fsync = on,
             "preallocate" => self.options.preallocate = on,
             "journal" => self.options.journal = on,
+            "dest-index" => self.options.dest_index = on,
             "executability" => self.options.executability = on,
             "atimes" | "U" => {
                 if !on {
@@ -593,6 +594,7 @@ pub fn parse(args: Vec<OsString>) -> Result<Cli, String> {
                 | "fsync"
                 | "preallocate"
                 | "journal"
+                | "dest-index"
                 | "executability"
                 | "atimes"
                 | "U"

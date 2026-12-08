@@ -109,6 +109,29 @@ impl Stat {
     pub(super) fn atime(&self) -> i64 {
         self.atime
     }
+
+    /// `--dest-index`'s copy (receiver/index.rs). `differs` is the source's, not kept.
+    pub(super) fn put(&self, e: &mut xs_wire::Encoder) {
+        e.var(u64::from(self.mode)).var(self.size).svar(self.mtime).svar(self.mtime_nsec);
+        e.var(u64::from(self.uid)).var(u64::from(self.gid)).var(self.dev).var(self.ino).svar(self.atime);
+    }
+
+    pub(super) fn get(d: &mut xs_wire::Decoder<'_>) -> Result<Self, xs_wire::DecodeError> {
+        let narrow =
+            |value: u64| u32::try_from(value).map_err(|_| xs_wire::DecodeError::Invalid("stat field out of range".into()));
+        Ok(Self {
+            mode: narrow(d.var()?)?,
+            size: d.var()?,
+            mtime: d.svar()?,
+            mtime_nsec: d.svar()?,
+            uid: narrow(d.var()?)?,
+            gid: narrow(d.var()?)?,
+            dev: d.var()?,
+            ino: d.var()?,
+            atime: d.svar()?,
+            differs: MetadataDiffers::default(),
+        })
+    }
 }
 
 impl From<&fs::Metadata> for Stat {

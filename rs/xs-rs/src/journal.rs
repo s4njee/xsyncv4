@@ -621,66 +621,6 @@ impl Run {
     }
 }
 
-/// The receiver's side, before anything is written: take the marks off the destination and
-/// off every directory above it (whose contents this run changes too), and return the
-/// destination's own. A dry run only reads it, and a listing touches nothing.
-pub fn receiver_start(dest: &Path, opts: &Options) -> (Option<Vec<u8>>, Vec<String>) {
-    let mut notes = Vec::new();
-    if opts.list_only {
-        return (None, notes);
-    }
-    // The destination's nearest existing directory: a new destination has no mark, but
-    // the directories it is created in may.
-    let mut at = dest.to_path_buf();
-    let mut is_dest = true;
-    let canonical = loop {
-        match std::fs::canonicalize(&at) {
-            Ok(path) => break Some(path),
-            Err(_) => {
-                is_dest = false;
-                if !at.pop() || at.as_os_str().is_empty() {
-                    break std::fs::canonicalize(".").ok();
-                }
-            }
-        }
-    };
-    let Some(canonical) = canonical else {
-        return (None, notes);
-    };
-    let is_dest = is_dest && canonical.is_dir();
-    if opts.dry_run {
-        let mark = if is_dest { crate::xattr::peek_journal_mark(&canonical) } else { None };
-        return (mark, notes);
-    }
-    let mut mark = None;
-    for dir in canonical.ancestors() {
-        match crate::xattr::take_journal_mark(dir) {
-            Ok(found) if is_dest && dir == canonical => mark = found,
-            Ok(_) => {}
-            // A mark this run cannot remove would outlive what it describes.
-            Err(error) => notes.push(format!(
-                "cannot remove the journal mark on {}: {}; its next --journal run may miss this run's changes, \
-                 so run that one once without --journal",
-                dir.display(),
-                crate::errors::describe(&error)
-            )),
-        }
-    }
-    (mark, notes)
-}
-
-/// The receiver's side, after a run that ended with code 0: keep `mark` on the destination.
-pub fn receiver_store(dest: &Path, mark: &[u8]) -> Result<(), String> {
-    let path = std::fs::canonicalize(dest).map_err(|error| crate::errors::describe(&error))?;
-    crate::xattr::put_journal_mark(&path, mark).map_err(|error| {
-        format!(
-            "cannot keep the journal mark on {}: {}; the next --journal run lists everything",
-            path.display(),
-            crate::errors::describe(&error)
-        )
-    })
-}
-
 /// The destination as snapshot names should know it: canonical when it is local and
 /// already there, as given otherwise.
 pub fn destination_key(host: &[u8], path: &[u8]) -> Vec<u8> {

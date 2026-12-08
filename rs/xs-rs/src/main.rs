@@ -20,6 +20,7 @@ mod parallel;
 mod perms;
 mod progress;
 mod protocol;
+mod registry;
 mod resume;
 mod scan;
 mod remote;
@@ -77,7 +78,8 @@ const SUPPORTED: u64 = feature::CORE
     | feature::ALL_TYPES
     | feature::COPY_DEVICES
     | feature::WRITE_DEVICES
-    | feature::JOURNAL;
+    | feature::JOURNAL
+    | feature::DEST_INDEX;
 
 /// What a client advertises: the compression policy frame exists only with `-z`,
 /// the ownership override only with `--chown`, output only when the caller asked
@@ -160,6 +162,10 @@ fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     // The journal is the sender's question to a receiving peer: a local copy or a push.
     if !options.journal || role != b'R' {
         features &= !feature::JOURNAL;
+    }
+    // A pulling client keeps its own index; a receiving peer is asked to keep one.
+    if !options.dest_index || role != b'R' {
+        features &= !feature::DEST_INDEX;
     }
     // A listing asks for nothing that writes or describes metadata beyond the listing.
     if options.list_only {
@@ -703,6 +709,11 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
         (specs[remote_indices[0]].host.clone(), remote, sources, dest)
     };
+    if cli.options.dest_index && cli.options.atimes > 0 && !list_only {
+        // Access times change whenever a file is read: an index cannot keep them.
+        eprintln!("xs-rs: --dest-index does not work with -U (--atimes)");
+        return Ok(1);
+    }
     if cli.options.journal && !list_only {
         if let Err(text) = journal_usage(cli, push) {
             eprintln!("xs-rs: {text}");
@@ -792,6 +803,9 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         let _ = child.kill();
         let _ = child.wait();
         return Ok(4);
+    }
+    if cli.options.dest_index && push && !list_only && features & feature::DEST_INDEX == 0 {
+        eprintln!("xs-rs: the receiving side keeps no index (it needs xs-rs with --dest-index support); listing everything");
     }
     if let Some(option) = missing_attribute_feature(&cli.options, features, role).filter(|_| !list_only) {
         eprintln!("xs-rs: peer does not support {option}");

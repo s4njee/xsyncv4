@@ -503,6 +503,9 @@ pub struct Options {
     pub journal: bool,
     /// The destination as the client named it, for the journal's snapshot names.
     pub journal_dest: Vec<u8>,
+    /// `--dest-index`: the receiver lists unchanged directories from its index of the
+    /// destination. A client's option; a receiving server learns it from `DEST_INDEX`.
+    pub dest_index: bool,
 }
 
 impl Default for Options {
@@ -582,6 +585,7 @@ impl Default for Options {
             ignore_errors: false,
             journal: false,
             journal_dest: Vec::new(),
+            dest_index: false,
         }
     }
 }
