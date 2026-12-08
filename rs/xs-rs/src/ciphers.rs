@@ -18,7 +18,6 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
 
 use xs_wire::feature;
 
@@ -123,23 +122,13 @@ pub fn is_ssh(words: &[OsString]) -> bool {
 /// The arguments to add before the host: `-c AES_FIRST` when ssh carries the transfer,
 /// both ends were seen to have AES instructions, and neither `-e` nor the user's ssh
 /// config chooses a cipher. Otherwise none, and ssh chooses as it always has.
-pub fn choose(words: &[OsString], host: &[u8]) -> Vec<OsString> {
+pub fn choose(words: &[OsString], host: &[u8], config: Option<&[u8]>) -> Vec<OsString> {
     if !is_ssh(words) || names_cipher(words) || !local_has_aes() || remembered(host) != Some(true) {
         return Vec::new();
     }
-    // The user's ~/.ssh/config (and -e's options) as ssh resolves them for this host; no
-    // connection is made.
-    let resolved = Command::new(&words[0])
-        .args(&words[1..])
-        .arg("-G")
-        .arg(OsStr::from_bytes(host))
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output();
-    let default = resolved.is_ok_and(|output| {
-        output.status.success()
-            && output.stdout.split(|&byte| byte == b'\n').any(|line| line == [b"ciphers ", OPENSSH_DEFAULT.as_bytes()].concat())
-    });
+    // The user's ~/.ssh/config (and -e's options) as ssh resolves them for this host.
+    let default =
+        config.and_then(|config| crate::transport::config_value(config, b"ciphers")) == Some(OPENSSH_DEFAULT.as_bytes());
     if !default {
         return Vec::new();
     }
@@ -171,13 +160,13 @@ mod tests {
         assert!(names_cipher(&words("ssh -o Ciphers=aes256-gcm@openssh.com")));
         assert!(names_cipher(&words("ssh -oCiphers=+aes128-cbc")));
         assert!(!names_cipher(&words("ssh -p 2222 -i key")));
-        assert!(choose(&words("ssh -c aes128-ctr"), b"host").is_empty());
+        assert!(choose(&words("ssh -c aes128-ctr"), b"host", None).is_empty());
     }
 
     #[test]
     fn only_ssh_gets_a_cipher() {
-        assert!(choose(&words("/usr/local/bin/fakessh.sh"), b"host").is_empty());
-        assert!(choose(&words("rsh"), b"host").is_empty());
+        assert!(choose(&words("/usr/local/bin/fakessh.sh"), b"host", None).is_empty());
+        assert!(choose(&words("rsh"), b"host", None).is_empty());
     }
 
     #[test]

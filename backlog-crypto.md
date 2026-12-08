@@ -80,6 +80,14 @@ ssh carries every remote transfer today, and the key exchange is already post-qu
   - Get it from ssh itself: run it with `-o LogLevel=VERBOSE` (or `-v`) and filter the `kex: algorithm` and `cipher:` lines from its stderr, passing everything else through as today.
 - **Why.** Nobody can see today whether a transfer was post-quantum, or which cipher bounded it. The lab needs it in every sample too, so a run on an older host is not compared with one on a newer host by accident.
 - **Size.** S to M: stderr is already relayed, and the filter must not hide prompts.
+- **Status.** Done on branch `rs/ssh-transport` (2026-12-08), for `-v`, `--stats` and `--progress=json`.
+  - xs-rs reads ssh's log through `-E` and a FIFO in a private directory, not through stderr. The remote program's stderr and ssh's prompts are untouched, and a late remote message on a successful run is not lost. ssh closes inherited descriptors, so a plain pipe cannot be passed.
+  - At ssh's default level, xs-rs asks for `LogLevel=DEBUG1` and drops what that adds. If the user already asked for debug output, every line is shown. With `-q`, `LogLevel QUIET` or `-E` in `-e`, nothing is watched.
+  - A connection over an existing ControlMaster says so, since it has no key exchange of its own.
+  - **Not done:**
+    - the app protocol's connection events (the app protocol is not in xs-rs);
+    - the lab recording it in every sample;
+    - the classical-exchange warning, left to K4.
 
 ### K4. `--require-pq`
 

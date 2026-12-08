@@ -192,7 +192,7 @@ The release build pins the zstd and xxHash archives by SHA-256 (rs/backlog.md, R
 | A source file built to collide with XXH3 | `-c`, delta and resume trust XXH3 | backlog-crypto K6, K7 |
 | A malicious peer sending crafted frames | Decoders check lengths and ids, and payloads are capped at 1 GiB. No fuzzing yet. | backlog-crypto K27–K29 |
 | A tampered release | HTTPS plus same-origin sums | backlog-crypto K20–K23 |
-| A quantum adversary recording traffic now | Hybrid ML-KEM on every measured ssh pair. OpenSSH before 9.0 would fall back to X25519. | Covered for ssh on these hosts. backlog-crypto K3 shows it per run. |
+| A quantum adversary recording traffic now | Hybrid ML-KEM on every measured ssh pair. OpenSSH before 9.0 would fall back to X25519. | Covered for ssh on these hosts. Each run shows it (K3, branch `rs/ssh-transport`). |
 | The same, over iroh (branch) | X25519 only: rustls with `ring` | backlog-crypto K12, assigned to the session working on `features/f1-zfs-journal` |
 | File data in clear (branch) | `XS_HELPER_TCP=plain` sends data unencrypted by design, for trusted networks | backlog-crypto K39 |
 | A quantum adversary forging host keys later | Ed25519 host and user keys | backlog-crypto K31 |
@@ -357,7 +357,12 @@ The guarantee holds only as far as two conditions:
 
 ## 9. Checking a host
 
-Which key exchange and cipher a connection uses:
+Which key exchange and cipher a transfer used (branch `rs/ssh-transport`, backlog-crypto K3):
+
+- `-v` and `--stats` end with a line such as `transport is ssh mlkem768x25519-sha256 (post-quantum), cipher aes128-gcm`.
+- `--progress=json`'s `complete` record carries a `transport` object: `{"kind":"ssh","kex":…,"cipher":…,"post_quantum":…,"shared":…}`, or `null` when the transport is not ssh or ssh's log was not watched.
+
+For any ssh connection:
 
 ```bash
 ssh -v HOST true 2>&1 | grep -E 'kex: algorithm|cipher:'

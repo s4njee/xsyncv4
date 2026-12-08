@@ -27,6 +27,7 @@ mod remote;
 mod signals;
 mod sparse;
 mod transfer;
+mod transport;
 mod xattr;
 
 use std::ffi::{OsStr, OsString};
@@ -566,7 +567,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let mut command = remote::shell_command(cli, host, true)?;
+    let (mut command, watch) = remote::transfer_command(cli, host)?;
     match &cli.rsync_path {
         Some(program) => {
             command.arg(program);
@@ -577,7 +578,11 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
     }
     command.arg("--server");
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()?;
+    if let Some(watch) = watch {
+        watch.start();
+    }
+    Ok(child)
 }
 
 fn load_files_from(cli: &mut cli::Cli) -> io::Result<Vec<u8>> {
@@ -1119,6 +1124,10 @@ fn main() {
     } else {
         run_client(&mut cli)
     };
+    if !matches!(result, Ok(0)) {
+        // ssh's own last words (why it could not connect) before the client's.
+        transport::finish();
+    }
     match result {
         Ok(code) => std::process::exit(code),
         Err(error) => {

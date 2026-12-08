@@ -46,24 +46,36 @@ pub fn shell_words(cli: &Cli) -> Vec<OsString> {
     cli::split_words(&rsh)
 }
 
-/// The remote shell's words, then the host. The command that carries a `transfer` may get
-/// a cipher list first (`ciphers::choose`).
-pub fn shell_command(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<Command> {
+/// The remote shell's words, then the host.
+pub fn shell_command(cli: &Cli, host: &[u8]) -> io::Result<Command> {
+    Ok(shell(cli, host, false)?.0)
+}
+
+/// The command that carries a transfer: over ssh it may also get a cipher list
+/// (`ciphers::choose`) and have its log watched for what it negotiated (`transport`).
+pub fn transfer_command(cli: &Cli, host: &[u8]) -> io::Result<(Command, Option<crate::transport::Watch>)> {
+    shell(cli, host, true)
+}
+
+fn shell(cli: &Cli, host: &[u8], transfer: bool) -> io::Result<(Command, Option<crate::transport::Watch>)> {
     let words = shell_words(cli);
     if words.is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty remote shell command"));
     }
     let mut command = Command::new(&words[0]);
     command.args(&words[1..]);
-    if transfer {
-        let cipher = crate::ciphers::choose(&words, host);
+    let mut watch = None;
+    if transfer && crate::ciphers::is_ssh(&words) {
+        let config = crate::transport::ssh_config(&words, host);
+        let cipher = crate::ciphers::choose(&words, host, config.as_deref());
         if cli.verbose >= 2 && !cipher.is_empty() {
             eprintln!("xs-rs: both ends have AES instructions; asking ssh for aes128-gcm first");
         }
         command.args(cipher);
+        watch = crate::transport::watch(&mut command, &words, config.as_deref());
     }
     command.arg(OsStr::from_bytes(host));
-    Ok(command)
+    Ok((command, watch))
 }
 
 /// The remote command that starts the server when no `--rsync-path` names one: `xs-rs` on
@@ -154,7 +166,7 @@ fn elf_is_static(path: &Path) -> bool {
 /// Run a remote shell command, feeding it `input`, and keep what it prints (at most 64 KiB:
 /// more means shell startup output is in the way).
 fn remote(cli: &Cli, host: &[u8], script: &[u8], input: Option<File>) -> io::Result<(i32, String)> {
-    let mut command = shell_command(cli, host, false)?;
+    let mut command = shell_command(cli, host)?;
     let mut remote_command = b"sh -c ".to_vec();
     remote_command.extend_from_slice(&shell_quote(script));
     command.arg(OsStr::from_bytes(&remote_command));
