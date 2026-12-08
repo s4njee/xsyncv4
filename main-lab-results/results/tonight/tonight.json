@@ -1,12 +1,12 @@
 {
  "page": {
-  "generatedUtc": 1796605238.368,
+  "generatedUtc": 1796691648.672,
   "model": null,
   "headline": "What the runners have queued",
   "intro": "Nothing is queued on any runner this morning.",
   "runners": [],
   "branches": []
  },
- "boundary": 1796605200,
- "lastAttempt": 1796605238.368
+ "boundary": 1796691600,
+ "lastAttempt": 1796691648.672
 }
