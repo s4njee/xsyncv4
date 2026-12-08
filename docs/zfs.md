@@ -1,8 +1,9 @@
 # xsync and ZFS
 
 Everything in this project that has to do with ZFS, in one place. Most of it is about
-`--journal`, which makes repeat copies of a large ZFS dataset fast. The rest covers what the
-benchmarks learned about ZFS and what is planned next.
+`--journal`, which makes repeat copies of a large ZFS dataset fast, and `--dest-index`, its
+partner on the destination side. The rest covers what the benchmarks learned about ZFS and
+what is planned next.
 
 You need to know the basics of ZFS for this page: pools, datasets, snapshots, and running
 `zfs` as root. You do not need to know how xsync works inside.
@@ -15,6 +16,7 @@ You need to know the basics of ZFS for this page: pools, datasets, snapshots, an
 | What the snapshots are and when they go away | [The snapshots it keeps](#the-snapshots-it-keeps) |
 | Why a run listed everything | [When a run lists everything](#when-a-run-lists-everything) |
 | How it stays safe | [Why it is safe, and the one rule you must follow](#why-it-is-safe-and-the-one-rule-you-must-follow) |
+| Skipping the destination's listing too (`--dest-index`, any filesystem) | [Fast destinations with --dest-index](#dest-index) |
 | ZFS as a destination, and in the benchmarks | [ZFS in the benchmarks](#zfs-in-the-benchmarks) |
 | What is planned | [Planned](#planned) |
 | Code and tests | [For developers](#for-developers) |
@@ -25,7 +27,8 @@ You need to know the basics of ZFS for this page: pools, datasets, snapshots, an
 > and on a real pool. The real-pool test used OpenZFS 2.4.4 and a raidz2 of hard disks, with a
 > user given `zfs allow`. It made a full run, then partial runs after edits, new files,
 > deletions, renamed directories and a new tree. Each partial run left the destination
-> identical to the source.
+> identical to the source. `--dest-index` is on the same branch and is tested on local
+> disks; see [its section](#dest-index).
 
 ---
 
@@ -221,7 +224,10 @@ snapshot in the mark. xs-rs keeps that true like this:
 
 - **The mark is removed at the start of every xs-rs run** that writes to the destination,
   with or without `--journal`, before anything is written. This also happens for runs into
-  any directory *inside* the destination.
+  any directory *inside* the destination, and for runs into a directory *above* it (a run
+  into `/media/backup` removes the mark on `/media/backup/roms`). To find marks below the
+  directory it writes to, xs-rs keeps a note of each mark in `~/.cache/xs-rs/dest` (see
+  [Where it keeps its records](#where-it-keeps-its-records)).
 - **The mark is written back only at the end of a `--journal` run that exited with code
   0.** An interrupted run, a run with errors (exit code 23 or 24), or a run stopped by
   `--max-delete` leaves no mark.
@@ -269,6 +275,86 @@ Two more things to know:
 
 ---
 
+<a id="dest-index"></a>
+
+## Fast destinations with --dest-index
+
+### What it does
+
+`--journal` stops the *sender* from looking at directories that did not change. The
+*receiver* still looks at its side of every directory the sender lists: it reads the
+directory and stats every file in it, to compare them with the source. On a destination
+that is slow to stat (a disk that has to seek, a network filesystem, a cold cache) that is
+most of a run.
+
+`--dest-index` keeps what the receiver saw at the end of each clean run: every directory's
+listing, and the directory's own inode and change time (ctime). On the next run, for each
+directory it would read, the receiver stats the directory once. If the inode and ctime are
+the ones it kept, it takes the listing from the index instead of reading the directory and
+stating every file in it.
+
+It works on any filesystem, and on its own as well as with `--journal`. Together they make
+a run with nothing to copy cost a few stats on each side, plus the cost of the snapshot.
+
+```bash
+xs-rs -a --journal --dest-index /tank/roms/ /media/backup/roms/
+```
+
+It works for local copies, pushes and pulls. On a push, the remote xs-rs keeps the index
+and needs to be built from the same branch. If it is not, the client warns and the run
+goes on without an index.
+
+### The rule
+
+A directory's ctime changes when a file is added, removed or renamed in it, so the receiver
+notices those whoever made them. It does **not** change when a file inside is rewritten in
+place, or has its mode or owner changed. The receiver would not see that, so it would not
+fix the file. So:
+
+**Use `--dest-index` only for a destination nothing but xs-rs writes into.** That is the
+same rule as for `--journal`'s mark, and the same fix applies: after anything else changes
+the destination, run once without `--dest-index`. A run without `--dest-index` into the
+destination, or into any directory above or below it, throws the index away. The next run
+with it reads everything and builds a new one.
+
+### When the index is kept
+
+- It is written at the end of a run that exited with code 0. A failed or interrupted run
+  leaves no index, so the next run reads everything.
+- It is thrown away at the start of every run that writes to the destination, with or
+  without `--dest-index`, before anything is written.
+- A dry run (`-n`) uses it and leaves it as it was.
+- A directory where nothing was written keeps its listing in the index. Any other is read
+  again at the end of the run, so the index matches what is on disk.
+
+It cannot be used with `-U` (`--atimes`): reading a file changes its access time without
+changing its directory's ctime, so the index could not keep access times right.
+
+### What it saves
+
+On a tree of 100,000 files whose metadata was already in memory, a run with nothing to copy
+took the same time with and without the index. `strace` showed where the work went: the
+receiver went from about 101,000 stats to about 2,000, and from about 2,000 directory reads
+to none. The gain is in those stats, so it shows on a destination where each one costs
+something: a pool of hard disks after the cache has gone cold, or a network mount.
+
+### Where it keeps its records
+
+Both features keep small files in `$XDG_CACHE_HOME/xs-rs/dest`, or `~/.cache/xs-rs/dest` if
+`XDG_CACHE_HOME` is not set, under the user that runs the receiver (on a push, the user on
+the remote machine):
+
+| File | What it is |
+|---|---|
+| `<hash>.index` | A destination's index (`--dest-index`) |
+| `<hash>.mark` | A note that a destination has a `--journal` mark, so a run into a directory above it can find and remove it |
+
+The hash is of the destination's full path. Deleting the directory is always safe. It
+costs one full read of each destination, and the marks lose only the cleanup by runs into a
+directory above them.
+
+---
+
 ## ZFS in the benchmarks
 
 These are findings from benchmarking xs and rsync on hosts with ZFS. They matter if you
@@ -306,7 +392,6 @@ measure copy speed on ZFS yourself.
 | Snapshot the destination after a run | `--snapshot-dest=NAME`: a ZFS or btrfs snapshot of the destination after each clean run, for versioned backups without hard-link farms | F4 in [backlog-features.md](../backlog-features.md) |
 | Copy from a snapshot | `--snapshot-source`: take a snapshot of the source first and copy from it, for a copy frozen at one point in time | F4 |
 | Journals on other filesystems | btrfs (`find-new`), APFS (FSEvents) and NTFS (USN journal) behind the same `--journal` | F1 |
-| An index of the destination | Skip unchanged destination directories on any filesystem | F2 |
 
 `--snapshot-source` and `--journal` fit together: a journal run already takes the
 snapshot it would copy from.
@@ -321,6 +406,8 @@ snapshot it would copy from.
 | Building a listing of only some directories | `scan::build_partial` in `rs/xs-rs/src/scan.rs` |
 | Walking new trees inside such a listing | `walk_dir` in `rs/xs-rs/src/transfer/sender.rs` (`WalkTask::walking`) |
 | Removing, sending and storing the mark | `run_receiver` and `receive` in `rs/xs-rs/src/transfer/receiver.rs` |
+| The records in `~/.cache/xs-rs/dest`: taking marks and the index at the start of a run, storing them at the end | `rs/xs-rs/src/registry.rs` |
+| The destination index: listings from it, what a run left untouched, writing it | `rs/xs-rs/src/transfer/receiver/index.rs`, used by `generate` in `receiver/dir.rs` |
 | The mark's xattr, kept out of `-X` copies | `JOURNAL_MARK` in `rs/xs-rs/src/xattr.rs` |
 | Command-line checks | `journal_usage` in `rs/xs-rs/src/main.rs` |
 
@@ -331,6 +418,12 @@ receiver sends frame `JOURNAL` (64) with its mark (empty if none) just before `D
 sender answers with `JOURNAL_BEGIN` (65), carrying the new mark, before its first `DIR`. A
 receiver without the bit never sees either frame. It still removes marks at the start of
 every run it writes to.
+
+`--dest-index` has the feature bit `DEST_INDEX` (`1 << 47`), offered only by a client that
+asks for it, and only to a receiving peer. It adds no frames: it only tells the receiver to
+use and keep its index. The index file is a version, then per directory its path, its key
+(device, inode, ctime) and its entries' stats, then an xxh3 checksum of the whole. A file
+that fails the checksum or has another version is ignored.
 
 **The mark** is text:
 
@@ -365,6 +458,12 @@ The tests cover a full run then a partial one (local and push), removal of the m
 other runs, changed options, a lost snapshot, refused permissions, dry runs, failed runs,
 hard links, a source off ZFS, filters, and the command-line checks. The unit tests in
 `journal.rs` cover reading `zfs diff` output and the mark.
+
+`rs/xs-rs/tests/dest_index.rs` covers `--dest-index`: it proves the index is used (a file
+changed in place behind xs-rs's back stays unfixed with the index and is fixed without
+it), that what a run changes is in the next index, that runs above or below take the index
+away, that failed and dry runs write none, and that `-U` is refused. Both test files point
+`XDG_CACHE_HOME` at a scratch directory.
 
 To try it on a real pool without root, give your user the permissions from
 [One-time setup](#one-time-setup) on a scratch dataset. Then copy it twice with `-v` and

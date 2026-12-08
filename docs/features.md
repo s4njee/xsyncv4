@@ -94,7 +94,7 @@ the wire-protocol reference and interop peer; its own features are in [reference
 | Ignore times | `-I` | Available | |
 | Whole files, no delta | `-W` | Available | |
 | Change journals as the source of the walk | | Planned (F1) | ZFS, btrfs, FSEvents, NTFS USN |
-| A persistent index of the destination | | Planned (F2) | |
+| A persistent index of the destination | `--dest-index` | Branch (`features/f1-zfs-journal`) | See section 13 |
 
 ## 4. Deleting
 
@@ -250,7 +250,7 @@ stats the destination in full.
 | Feature | Use | Status | Notes |
 |---|---|---|---|
 | Change journals as the source of the walk | `--journal` | Branch (`features/f1-zfs-journal`) for ZFS; Planned (F1) for the rest | Lists only the directories `zfs diff` names since the last clean run. See [zfs.md](zfs.md) |
-| A persistent index of the destination | | Planned (F2) | |
+| A persistent index of the destination | `--dest-index` | Branch (`features/f1-zfs-journal`) | The receiver keeps each directory's listing between runs and stats a directory once instead of every entry in it. Works on any filesystem. Needs that nothing but xs-rs changes files in place in the destination. See [zfs.md](zfs.md#dest-index) |
 | Watch mode: continuous one-way sync | `--watch` | Planned (F3) | |
 
 ## 14. Backup, history and verification
@@ -293,6 +293,7 @@ and what to do when it falls back.
 | Feature | Use | Status | Notes |
 |---|---|---|---|
 | ZFS: list only what changed since the last run | `--journal` | Branch (`features/f1-zfs-journal`) | Snapshots the source's dataset and asks `zfs diff`. Needs `zfs allow ... snapshot,destroy,mount,diff`. See [zfs.md](zfs.md) |
+| ZFS: skip the destination's listing on an unchanged run | `--journal --dest-index` | Branch (`features/f1-zfs-journal`) | Together they turn a no-change run into a few stats on each side. `--dest-index` itself works on any filesystem. See [zfs.md](zfs.md#dest-index) |
 | ZFS: snapshot the destination after a run, or copy from a snapshot of the source | `--snapshot-dest`, `--snapshot-source` | Planned (F4) | See [zfs.md](zfs.md#planned) |
 | btrfs: list only what changed | `--journal` | Planned (F1) | `btrfs subvolume find-new` |
 | APFS: list only what changed | `--journal` | Planned (F1) | FSEvents history |
