@@ -300,6 +300,9 @@ a run with nothing to copy cost a few stats on each side, plus the cost of the s
 xs-rs -a --journal --dest-index /tank/roms/ /media/backup/roms/
 ```
 
+It also pairs with `--watch` ([watch.md](watch.md)), which copies changes as they happen: each
+of its runs lists only a few directories, and the index spares the receiver the rest.
+
 It works for local copies, pushes and pulls. On a push, the remote xs-rs keeps the index
 and needs to be built from the same branch. If it is not, the client warns and the run
 goes on without an index.

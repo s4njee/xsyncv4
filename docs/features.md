@@ -251,7 +251,7 @@ stats the destination in full.
 |---|---|---|---|
 | Change journals as the source of the walk | `--journal` | Branch (`features/f1-zfs-journal`) for ZFS; Planned (F1) for the rest | Lists only the directories `zfs diff` names since the last clean run. See [zfs.md](zfs.md) |
 | A persistent index of the destination | `--dest-index` | Branch (`features/f1-zfs-journal`) | The receiver keeps each directory's listing between runs and stats a directory once instead of every entry in it. Works on any filesystem. Needs that nothing but xs-rs changes files in place in the destination. See [zfs.md](zfs.md#dest-index) |
-| Watch mode: continuous one-way sync | `--watch` | Planned (F3) | |
+| Watch mode: continuous one-way sync | `--watch`, `--watch-delay=SECONDS` | Branch (`features/f1-zfs-journal`) | Copies once, then copies what inotify sees change, a second after the source goes quiet. Linux; elsewhere a full check every minute. Local copies and pushes. Pairs with `--dest-index`. See [watch.md](watch.md) |
 
 ## 14. Backup, history and verification
 
@@ -283,6 +283,7 @@ stats the destination in full.
 | Pause, resume, restart after a crash | | Planned (F19) | |
 | Live dashboard and runtime controls | | Planned (F20) | |
 | Background mode | low CPU and IO priority | Planned (D2) | |
+| Keep a copy in step all the time, as a service | `--watch` under systemd | Branch (`features/f1-zfs-journal`) | A user unit, retries after failures, exit 0 when stopped. See [watch.md](watch.md#as-a-service) |
 
 ## 17. Filesystem-specific features
 

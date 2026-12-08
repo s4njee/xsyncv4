@@ -219,6 +219,7 @@ xs-rs -r host:/srv/www/                      # one path and no destination lists
 | `-u`, `-c`, `--size-only`, `--existing`, `--ignore-existing`, `--modify-window=N`, `-x`/`-xx` | what to compare and where to stop |
 | `--journal` | on a ZFS source, list only what `zfs diff` says changed since the last clean run; see [docs/zfs.md](docs/zfs.md) |
 | `--dest-index` | keep the destination's directory listings between runs, so an unchanged directory costs one stat; only for destinations nothing else writes into; see [docs/zfs.md](docs/zfs.md#dest-index) |
+| `--watch`, `--watch-delay=SECONDS` | copy once, then keep copying what changes in the source until stopped (Linux, inotify); see [docs/watch.md](docs/watch.md) |
 | `--progress`, `--info=progress2`, `--progress=json`, `--no-progress`, `--stats`, `-h`/`-hh` | progress (on by default when stderr is a terminal: pip-style bars in Evangelion NERV colors, per file and for the whole transfer; `NO_COLOR` turns color off), statistics, size units |
 | `--exclude`, `--include`, `--filter`/`-f`, `-C`, `--files-from`, `-0`, `-R` | selection |
 | `--chown`, `--numeric-ids` | ownership mapping |
