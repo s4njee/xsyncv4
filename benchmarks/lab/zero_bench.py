@@ -13,7 +13,7 @@ Each condition sets the stand-in up once:
         throttled disk: the card's ceiling (tool `local-tar` only)
 
 Every run starts with an empty destination, dropped caches and a fresh run cgroup, and
-appends one JSON line: wall time, exit status, this host's CPU (ssh included), and on the
+appends one JSON line: wall time, time until the destination is flushed, exit status, this host's CPU (ssh included), and on the
 Pi the run cgroup's counters (sshd included) and the process tree's peak RSS. Tools run
 in a shuffled order within each repetition.
 """
@@ -81,6 +81,10 @@ def run_one(args, condition, corpus, src, tool, rep):
     result = subprocess.run(command(tool, args.xs, src, args.host, dst_abs), capture_output=True, text=True)
     wall = time.monotonic() - start
     after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    # No tool here syncs, so data can still be in the page cache when it exits; the card
+    # has to take it all the same. settle_s is the flush that follows.
+    remote(args.host, f'sync -f {dst}')
+    settled = time.monotonic() - start
     # The sshd session leaves the run cgroup only when the connection closes.
     for _ in range(50):
         stats = keyvalues(remote(args.host, f'/usr/local/sbin/xsbench-helper zero stats'))
@@ -91,6 +95,7 @@ def run_one(args, condition, corpus, src, tool, rep):
     tree = remote(args.host, f'find {dst} -type f | wc -l; du -sb {dst} | cut -f1').split()
     record = {
         'condition': condition, 'corpus': corpus, 'tool': tool, 'rep': rep, 'wall_s': round(wall, 3),
+        'settled_s': round(settled, 3),
         'exit': result.returncode, 'local_cpu_s': round((after.ru_utime - before.ru_utime) + (after.ru_stime - before.ru_stime), 3),
         'pi_cpu_s': round(stats.get('cpu_usage_usec', 0) / 1e6, 3),
         'pi_user_s': round(stats.get('cpu_user_usec', 0) / 1e6, 3),
@@ -104,7 +109,7 @@ def run_one(args, condition, corpus, src, tool, rep):
     }
     with open(args.out, 'a') as out:
         out.write(json.dumps(record) + '\n')
-    print(f"{condition:5} {corpus:8} {tool:9} rep{rep} {wall:7.1f}s exit={result.returncode} "
+    print(f"{condition:5} {corpus:8} {tool:9} rep{rep} {wall:7.1f}s settled={settled:.1f}s exit={result.returncode} "
           f"pi_cpu={record['pi_cpu_s']:.1f}s rss={record['pi_tree_maxrss_mib']}MiB cg={record['pi_cgroup_peak_mib']}MiB "
           f"files={record['dst_files']}", flush=True)
 
