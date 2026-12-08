@@ -95,7 +95,7 @@ pub(super) fn decode_data(payload: Vec<u8>, features: u64) -> io::Result<(Arc<Ve
 /// Write one small file and report it.
 pub(super) fn write_job(r: &Receiving, job: WholeJob) -> io::Result<()> {
     let bytes = &job.records[job.bytes.clone()];
-    write_whole(&job.dir, &job.name, &job.final_path, &job.attrs, bytes, r.opts)?;
+    write_whole(&job.dir, &job.name, &job.final_path, &job.attrs, bytes, r.opts, job.fresh)?;
     r.created_files.fetch_add(1, Ordering::Relaxed);
     crate::progress::STATS.done_files.fetch_add(1, Ordering::Relaxed);
     crate::progress::small_file_done();
@@ -293,6 +293,7 @@ pub(super) fn process_data(
                 let event = taken_event(&code, &event_path, &event_source, T_REG, bytes.len() as i64, bytes.len() as i64);
                 r.queue_write(WholeJob {
                     dir: target,
+                    fresh: before.is_none(),
                     name,
                     final_path,
                     attrs,

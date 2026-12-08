@@ -43,6 +43,8 @@ use dir::{generate, parse_dir, DirTable, FinalDir, ParsedDir};
 /// One small file (a WHOLE record) for a worker to write and publish.
 struct WholeJob {
     dir: Arc<DestDir>,
+    /// The destination had nothing by this name when its listing was read.
+    fresh: bool,
     name: Vec<u8>,
     final_path: PathBuf,
     attrs: Attrs,
@@ -60,6 +62,33 @@ impl WholeJob {
     fn charge(&self) -> usize {
         self.bytes.len() + 4096
     }
+
+    fn same_dir(&self, other: &WholeJob) -> bool {
+        Arc::ptr_eq(&self.dir, &other.dir) || self.dir.path == other.dir.path
+    }
+}
+
+/// Small files one worker takes from a directory at once.
+const DIR_BATCH: usize = 64;
+/// How far down the queue a worker looks for more of its directory's files.
+const DIR_LOOKAHEAD: usize = 512;
+
+/// The next small file and those queued for its directory, so that one worker fills a
+/// directory while the others fill other ones: creating files in one directory from several
+/// threads contends for that directory (APFS serializes them), and many trees, this one
+/// included, hold a few files to a directory.
+fn take_writes(writes: &mut VecDeque<WholeJob>) -> Option<Vec<WholeJob>> {
+    let first = writes.pop_front()?;
+    let mut batch = vec![first];
+    let mut at = 0;
+    while at < writes.len().min(DIR_LOOKAHEAD) && batch.len() < DIR_BATCH {
+        if writes[at].same_dir(&batch[0]) {
+            batch.push(writes.remove(at).unwrap());
+        } else {
+            at += 1;
+        }
+    }
+    Some(batch)
 }
 
 /// The receiver holds at most this much queued for its workers (`remote.cpp:2705`).
@@ -73,7 +102,7 @@ const WRITES_FIRST: usize = 4 << 20;
 enum Job {
     Generate(ParsedDir),
     Data(Vec<u8>, usize),
-    Write(WholeJob),
+    Writes(Vec<WholeJob>),
 }
 
 /// The workers' two queues, as the C++ pool's: listings to compare (newest first, so the walk
@@ -266,10 +295,10 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
                         .pop_back()
                         .map(Job::Generate)
                         .or_else(|| frame(&mut lanes))
-                        .or_else(|| lanes.writes.pop_front().map(Job::Write))
+                        .or_else(|| take_writes(&mut lanes.writes).map(Job::Writes))
                 } else {
                     frame(&mut lanes)
-                        .or_else(|| lanes.writes.pop_front().map(Job::Write))
+                        .or_else(|| take_writes(&mut lanes.writes).map(Job::Writes))
                         .or_else(|| lanes.dirs.pop_back().map(Job::Generate))
                 };
                 if let Some(job) = job {
@@ -285,9 +314,16 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
         let (result, charge) = match job {
             Job::Generate(dir) => (generate(r, dir), 0),
             Job::Data(payload, charge) => (data_job(r, payload), charge),
-            Job::Write(job) => {
-                let charge = job.charge();
-                (write_job(r, job), charge)
+            Job::Writes(jobs) => {
+                let charge = jobs.iter().map(WholeJob::charge).sum();
+                let mut result = Ok(());
+                for job in jobs {
+                    result = write_job(r, job);
+                    if result.is_err() {
+                        break;
+                    }
+                }
+                (result, charge)
             }
         };
         {
