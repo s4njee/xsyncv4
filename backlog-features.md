@@ -310,7 +310,7 @@ The same transport would serve plain transfers: `xs-rs src/ iroh:KEY/dst/` from 
 
 **Size.** L.
 
-**Status (2026-12-08): done, both directions.** Branch `features/f1-zfs-journal`.
+**Status (2026-12-08): done, both directions.** Branch `features/f1-zfs-journal`, merged into `main`.
 
 - **Built:** `xs-rs SRC/ s3://BUCKET/PREFIX/` and `xs-rs s3://BUCKET/PREFIX/ DST/`.
   - The client starts `xs-rs --server --object-store` beside itself and speaks the ordinary protocol to it. As receiver it compares each listing with the bucket and uploads what differs (multipart above 8 MiB, on 8 workers); as sender it lists the bucket and answers NEEDs with ranged GETs. The walk, filters, `--delete`, `-n`, `-c`, progress and `--stats` are the existing ones.
