@@ -588,7 +588,7 @@ Each is the best of three runs, with data flushed to the card inside the timing.
 | **Binding ceiling** | **card, 88.8 s** | **link, 42.4 s** |
 
 The card binds small files, and the link binds large ones. CPU binds neither: with four
-slow cores, the Pi has 7–8× headroom on small files and 8× on large.
+slow cores, the Pi has about 7× headroom on small files and 8× on large.
 
 ### Fresh copies over the shaped link
 
@@ -618,8 +618,8 @@ and 7 MiB.
 ### What it says
 
 1. **Large files are done.** Every tool reaches 95% of the link. The Pi spends about 12
-   A76-seconds per GB, about 40 Zero-seconds, which is most of one core. Nearly all of it
-   goes to sshd's chacha20 and the copy. PI-4 matters only when the link is faster than
+   A76-seconds per GB, about 40 Zero-seconds. At 4.5 MB/s that is about a fifth of one
+   Zero core, nearly all of it sshd's chacha20 and the copy. PI-4 matters only when the link is faster than
    the Pi's per-byte path, and with a 38 Mbit/s link it is not.
 2. **Small files are bound by the card, and xs-rs loses a third of it to its own write
    order.** xs-rs and rsync both reach 67–70% of the card ceiling, and tar reaches 100%.
