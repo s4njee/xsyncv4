@@ -155,6 +155,11 @@ pub mod feature {
     /// xs-rs only: the receiver keeps an index of the destination between runs and lists a
     /// directory from it while the directory is unchanged (`--dest-index`).
     pub const DEST_INDEX: u64 = 1 << 47;
+    /// xs-rs only: DATA travels on extra one-way streams beside the control stream, one per
+    /// sending worker, when the transport offers them (xs-helper over iroh). Never advertised
+    /// over ssh; the C++ xs does not have it, so negotiation leaves it off against a C++ peer.
+    /// (Bit 40 on the iroh branch, where it was written; moved here when DRY_RUN took 40.)
+    pub const DATA_STREAMS: u64 = 1 << 48;
 }
 
 /// The boolean options of HELLO, one byte each, in `WIRE_V3_BOOL_OPTS` order.

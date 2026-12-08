@@ -257,6 +257,47 @@ impl Receiving<'_> {
     }
 }
 
+/// One extra data stream (`DATA_STREAMS`): its DATA frames join the workers' queue as the control
+/// stream's do, with the same limit on what may wait. It ends at the stream's end, or when the
+/// transfer stops for a failure (polled every 100 ms, as the control stream's reader is).
+fn data_reader(r: &Receiving, file: fs::File, keepalive: bool) {
+    use std::os::unix::io::AsRawFd;
+    struct Stoppable<'a> {
+        file: fs::File,
+        control: &'a IoControl,
+    }
+    impl Read for Stoppable<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            loop {
+                if self.control.stop_requested() {
+                    return Err(io::Error::other("stopped after a failure"));
+                }
+                if ffi::readable_within(self.file.as_raw_fd(), 100)? {
+                    return self.file.read(buffer);
+                }
+            }
+        }
+    }
+    let mut input = io::BufReader::with_capacity(256 << 10, Stoppable { file, control: &r.control });
+    loop {
+        let result = match protocol::read_checked(&mut input, keepalive, r.features) {
+            Ok(None) => return,
+            Ok(Some(mut frame)) if frame.kind == frame_type::DATA => {
+                r.queue_frame(std::mem::take(&mut frame.payload));
+                r.wait_lanes(|lanes| lanes.write_bytes <= QUEUE_MAX);
+                Ok(())
+            }
+            Ok(Some(frame)) => bad(format!("protocol error: frame {} on a data stream", frame.kind)),
+            Err(_) if r.failure().is_some() || r.control.stop_requested() => return,
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            r.fail(&error);
+            return;
+        }
+    }
+}
+
 /// A receiving worker: half of them prefer listings, the rest files (`scan_workers`).
 fn receive_worker(r: &Receiving, prefers_dirs: bool) {
     loop {
@@ -310,6 +351,7 @@ fn receive_worker(r: &Receiving, prefers_dirs: bool) {
 /// Receiver: send F_DEST; the reader decodes the sender's frames while `-j` workers compare
 /// listings (answering each with a NEED) and write small files, as `Receiver::run` does;
 /// then apply deferred directory metadata and send DONE.
+#[allow(clippy::too_many_arguments)]
 pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     input: &mut R,
     output: W,
@@ -318,7 +360,9 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
     dest: &[u8],
     control: Arc<IoControl>,
     local_output: Option<&mut Output>,
+    data_in: Vec<fs::File>,
 ) -> io::Result<i32> {
+    let data_in = if features & feature::DATA_STREAMS != 0 { data_in } else { Vec::new() };
     crate::sparse::set_enabled(opts.sparse);
     let mut output = FrameOut::new(output, None, control.clone());
     let keepalive = features & feature::IO_CONTROL != 0;
@@ -386,7 +430,8 @@ pub fn run_receiver<R: Read, W: Write + Send + 'static>(
             let prefers_dirs = worker < (jobs / 2).max(1);
             scope.spawn(move || receive_worker(r, prefers_dirs));
         }
-        let received = receive(r, &mut output, input, keepalive);
+        let readers: Vec<_> = data_in.into_iter().map(|file| scope.spawn(move || data_reader(r, file, keepalive))).collect();
+        let received = receive(r, &mut output, input, keepalive, readers);
         r.close();
         received
     });
@@ -407,7 +452,10 @@ fn receive<R: Read, W: Write + Send + 'static>(
     output: &mut FrameOut<W>,
     input: &mut R,
     keepalive: bool,
+    readers: Vec<std::thread::ScopedJoinHandle<'_, ()>>,
 ) -> io::Result<(i32, bool)> {
+    // Any way out but the clean one stops the data streams' readers too.
+    let stop_readers = || r.control.request_stop();
     let (opts, features) = (r.opts, r.features);
     let mut seen_dirs: Vec<bool> = Vec::new();
     // On every way out but the clean one, let large files' writes settle and keep or
@@ -427,6 +475,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
             Ok(Some(frame)) => frame,
             Ok(None) => {
                 r.close();
+                stop_readers();
                 abandon();
                 return Ok((r.failure().unwrap_or(12), false));
             }
@@ -437,6 +486,7 @@ fn receive<R: Read, W: Write + Send + 'static>(
                     2
                 });
                 r.close();
+                stop_readers();
                 abandon();
                 return Ok((code, false));
             }
@@ -498,7 +548,10 @@ fn receive<R: Read, W: Write + Send + 'static>(
             }
             frame_type::CHOWN_CONFIG => bad("protocol error: unnegotiated ownership configuration"),
             frame_type::MSG => match msg_code(&frame) {
-                Ok(Some(code)) => return Ok((code, false)),
+                Ok(Some(code)) => {
+                    stop_readers();
+                    return Ok((code, false));
+                }
                 Ok(None) => Ok(()),
                 Err(error) => Err(error),
             },
@@ -518,9 +571,15 @@ fn receive<R: Read, W: Write + Send + 'static>(
         }
         if let Some(code) = r.failure() {
             r.close();
+            stop_readers();
             abandon();
             return Ok((code, false));
         }
+    }
+    // DATA_END comes after the sender closed its data streams, but they may still be arriving:
+    // every stream must end before the workers can be idle for good.
+    for reader in readers {
+        let _ = reader.join();
     }
     // Every listing has been compared and every frame applied once the workers are idle.
     r.wait_lanes(Receiving::idle);

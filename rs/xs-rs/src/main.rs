@@ -44,6 +44,100 @@ use crate::config::read_configuration;
 use crate::protocol::{feature, frame_type, msg_kind, Options};
 use crate::transfer::{run_receiver, run_sender};
 
+/// Data streams (`feature::DATA_STREAMS`) beside the protocol stream, for a transport that carries
+/// several (xs-helper over iroh). A server gets them from the transport that started it:
+/// XS_DATA_OUT_FDS lists descriptors to send DATA on, XS_DATA_IN_FDS ones to receive it from. A client
+/// asks for N of each with XS_DATA_STREAMS=N; it makes the pipes and hands its remote shell the far
+/// ends as XS_HELPER_SEND_FDS (what the shell reads and sends) and XS_HELPER_RECV_FDS (what it fills).
+#[derive(Default)]
+struct DataStreams {
+    out: Vec<std::fs::File>,
+    input: Vec<std::fs::File>,
+    /// A client's far ends, for its remote shell; closed here once the shell has them.
+    peer_send: Vec<std::fs::File>,
+    peer_recv: Vec<std::fs::File>,
+}
+
+static DATA_STREAMS: std::sync::Mutex<Option<DataStreams>> = std::sync::Mutex::new(None);
+
+impl DataStreams {
+    fn available() -> bool {
+        DATA_STREAMS.lock().unwrap().as_ref().is_some_and(|d| !d.out.is_empty() && d.out.len() == d.input.len())
+    }
+
+    /// What this end uses, taken once: the sender's data outputs and the receiver's data inputs.
+    fn take() -> DataStreams {
+        DATA_STREAMS.lock().unwrap().take().unwrap_or_default()
+    }
+
+    fn inherited() {
+        use std::os::unix::io::FromRawFd;
+        let list = |name: &str| -> Vec<std::fs::File> {
+            std::env::var(name)
+                .ok()
+                .map(|value| {
+                    value
+                        .split(',')
+                        .filter_map(|fd| fd.trim().parse::<i32>().ok())
+                        // SAFETY: the transport that started this process opened these for it alone.
+                        .map(|fd| unsafe { std::fs::File::from_raw_fd(fd) })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let streams = DataStreams { out: list("XS_DATA_OUT_FDS"), input: list("XS_DATA_IN_FDS"), ..Default::default() };
+        if !streams.out.is_empty() || !streams.input.is_empty() {
+            *DATA_STREAMS.lock().unwrap() = Some(streams);
+        }
+    }
+
+    /// A client's pipes for XS_DATA_STREAMS=N, made before its hello advertises them.
+    fn for_client() -> io::Result<()> {
+        let Some(count) = std::env::var("XS_DATA_STREAMS").ok().and_then(|n| n.parse::<usize>().ok()).filter(|&n| n > 0) else {
+            return Ok(());
+        };
+        let mut streams = DataStreams::default();
+        for _ in 0..count.min(64) {
+            let (read, write) = ffi::make_pipe()?;
+            streams.out.push(write);
+            streams.peer_send.push(read);
+            let (read, write) = ffi::make_pipe()?;
+            streams.input.push(read);
+            streams.peer_recv.push(write);
+        }
+        *DATA_STREAMS.lock().unwrap() = Some(streams);
+        Ok(())
+    }
+
+    /// The remote shell's environment and inherited descriptors, set on its command before spawn.
+    fn hand_to(command: &mut Command) -> io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let guard = DATA_STREAMS.lock().unwrap();
+        let Some(streams) = guard.as_ref() else {
+            return Ok(());
+        };
+        let join = |files: &[std::fs::File]| -> io::Result<String> {
+            let mut fds = Vec::new();
+            for file in files {
+                ffi::inheritable(file.as_raw_fd(), true)?;
+                fds.push(file.as_raw_fd().to_string());
+            }
+            Ok(fds.join(","))
+        };
+        command.env("XS_HELPER_SEND_FDS", join(&streams.peer_send)?);
+        command.env("XS_HELPER_RECV_FDS", join(&streams.peer_recv)?);
+        Ok(())
+    }
+
+    /// After the shell started: its ends are its own now.
+    fn close_peer_ends() {
+        if let Some(streams) = DATA_STREAMS.lock().unwrap().as_mut() {
+            streams.peer_send.clear();
+            streams.peer_recv.clear();
+        }
+    }
+}
+
 const VERSION: u64 = 4;
 const MAGIC: &[u8; 6] = b"XSYNC\x01";
 const SUPPORTED: u64 = feature::CORE
@@ -88,6 +182,9 @@ const SUPPORTED: u64 = feature::CORE
 /// pushing dry run whose summary needs the receiver's totals (`remote.cpp:2987`).
 fn client_advertised(options: &Options, verbose: i64, role: u8) -> u64 {
     let mut features = SUPPORTED;
+    if DataStreams::available() {
+        features |= feature::DATA_STREAMS;
+    }
     if !options.compress {
         features &= !feature::COMPRESS_POLICY;
     }
@@ -419,7 +516,8 @@ fn server<R: Read, W: Write + Send + 'static>(
         writer.flush()?;
         return Ok(4);
     }
-    let features = hello.features & SUPPORTED;
+    let supported = if DataStreams::available() { SUPPORTED | feature::DATA_STREAMS } else { SUPPORTED };
+    let features = hello.features & supported;
     if features & feature::XATTR_STREAM != 0 && features & feature::XATTRS == 0 {
         write_message(&mut writer, msg_kind::FATAL, 2, "protocol error: xattr streaming requires xattr metadata")?;
         writer.flush()?;
@@ -514,10 +612,10 @@ fn server<R: Read, W: Write + Send + 'static>(
     } else if hello.role == b'R' {
         let dest = hello.paths.first().cloned().unwrap_or_else(|| b".".to_vec());
         let dest = cli::expand_home(&dest);
-        run_receiver(&mut input, writer, &hello.options, features, &dest, control, None)
+        run_receiver(&mut input, writer, &hello.options, features, &dest, control, None, DataStreams::take().input)
     } else {
         let sources: Vec<OsString> = hello.paths.iter().map(|path| OsString::from_vec(cli::expand_home(path))).collect();
-        run_sender(&mut input, writer, &hello.options, features, &sources, control, None)
+        run_sender(&mut input, writer, &hello.options, features, &sources, control, None, DataStreams::take().out)
     }
 }
 
@@ -580,7 +678,22 @@ fn client_hello(cli: &cli::Cli, role: u8, paths: &[OsString]) -> Vec<u8> {
     e.into_bytes()
 }
 
-fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
+/// `iroh:` addresses: xs-helper as the remote shell, from `$XS_HELPER`, beside this program,
+/// or on PATH.
+fn helper_command(host: &[u8]) -> Command {
+    let beside =
+        std::env::current_exe().ok().and_then(|exe| exe.parent().map(|dir| dir.join("xs-helper"))).filter(|path| path.is_file());
+    let program = std::env::var_os("XS_HELPER")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .or(beside)
+        .unwrap_or_else(|| std::path::PathBuf::from("xs-helper"));
+    let mut command = Command::new(program);
+    command.arg("connect").arg(OsStr::from_bytes(host));
+    command
+}
+
+fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool, iroh: bool) -> io::Result<Child> {
     if local {
         let mut command = Command::new(std::env::current_exe()?);
         command.arg("--server").arg("--local-peer");
@@ -596,7 +709,7 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
         return command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
     }
-    let mut command = remote::shell_command(cli, host)?;
+    let mut command = if iroh { helper_command(host) } else { remote::shell_command(cli, host)? };
     match &cli.rsync_path {
         Some(program) => {
             command.arg(program);
@@ -607,7 +720,16 @@ fn spawn_peer(cli: &cli::Cli, host: &[u8], local: bool) -> io::Result<Child> {
         }
     }
     command.arg("--server");
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn()
+    DataStreams::hand_to(&mut command)?;
+    let child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit()).spawn();
+    DataStreams::close_peer_ends();
+    match child {
+        Err(error) if iroh && error.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
+            error.kind(),
+            "iroh: addresses need xs-helper: build it (cargo build --release -p xs-helper) and put it beside xs-rs or on PATH, or name it in XS_HELPER",
+        )),
+        child => child,
+    }
 }
 
 fn load_files_from(cli: &mut cli::Cli) -> io::Result<Vec<u8>> {
@@ -702,6 +824,20 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
         }
     }
     let push = !list_only && (local || remote_indices.iter().all(|&i| i + 1 == cli.paths.len()));
+    // `iroh:ID/PATH` (F8): xs-helper carries the session, so there is no remote shell to name
+    // and no rsync to fall back to.
+    let iroh = remote_indices.iter().any(|&i| specs[i].iroh);
+    if iroh {
+        if remote_indices.iter().any(|&i| !specs[i].iroh || specs[i].host.is_empty()) {
+            eprintln!("xs-rs: an iroh: address needs the peer's ID (iroh:ID/PATH), and cannot be mixed with other hosts");
+            return Ok(1);
+        }
+        if cli.rsh.is_some() {
+            eprintln!("xs-rs: iroh: addresses use xs-helper as their transport; leave out -e");
+            return Ok(1);
+        }
+        cli.fallback = Some(false);
+    }
     logfile::line(if push { "building file list" } else { "receiving file list" });
     let (host, remote_paths, local_sources, local_dest): (Vec<u8>, Vec<Vec<u8>>, Vec<OsString>, Vec<u8>) = if local {
         let dest = cli.paths.last().unwrap().as_bytes().to_vec();
@@ -743,10 +879,13 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     let role = if push { b'R' } else { b'S' };
     cli.options.pushing = push;
+    if !local {
+        DataStreams::for_client()?;
+    }
     let hello_paths: Vec<OsString> = remote_paths.iter().map(|p| OsString::from_vec(p.clone())).collect();
     let hello = client_hello(cli, role, &hello_paths);
 
-    let mut child = spawn_peer(cli, &host, local)?;
+    let mut child = spawn_peer(cli, &host, local, iroh)?;
     let control = Arc::new(IoControl::new());
     control.configure(0, cli.options.timeout, false);
     let _watchdog = Watchdog::spawn(control.clone());
@@ -1086,9 +1225,27 @@ fn run_client(cli: &mut cli::Cli) -> io::Result<i32> {
     }
     cli.options.all_types = features & feature::ALL_TYPES != 0;
     let result = if push {
-        run_sender(&mut input, output, &cli.options, features, &local_sources, control, Some(&mut events))
+        run_sender(
+            &mut input,
+            output,
+            &cli.options,
+            features,
+            &local_sources,
+            control,
+            Some(&mut events),
+            DataStreams::take().out,
+        )
     } else {
-        run_receiver(&mut input, output, &cli.options, features, &local_dest, control, Some(&mut events))
+        run_receiver(
+            &mut input,
+            output,
+            &cli.options,
+            features,
+            &local_dest,
+            control,
+            Some(&mut events),
+            DataStreams::take().input,
+        )
     };
     events.flush();
     drop(input);
@@ -1167,6 +1324,7 @@ fn main() {
         std::process::exit(code);
     }
     let result = if cli.server {
+        DataStreams::inherited();
         match protocol_stdio() {
             Ok((input, output)) => {
                 let control = Arc::new(IoControl::new());

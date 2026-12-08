@@ -844,12 +844,27 @@ pub struct RemoteSpec {
     pub remote: bool,
     pub host: Vec<u8>,
     pub path: Vec<u8>,
+    /// `iroh:ID/PATH` or `iroh:ID:PATH`: `host` is the peer's xs-helper ID, reached over iroh
+    /// with `xs-helper connect` as the remote shell (F8).
+    pub iroh: bool,
+}
+
+/// `iroh:` then the peer's ID, then `/PATH` (from the peer's home directory) or `:PATH` (as
+/// ssh's `host:PATH`, so it may be absolute). Nothing after the ID is the home directory.
+fn parse_iroh(rest: &[u8]) -> RemoteSpec {
+    let split = rest.iter().position(|&b| b == b'/' || b == b':');
+    let (id, path) = match split {
+        Some(at) => (&rest[..at], &rest[at + 1..]),
+        None => (rest, &[][..]),
+    };
+    let path = if path.is_empty() { b".".to_vec() } else { path.to_vec() };
+    RemoteSpec { remote: true, host: id.to_vec(), path, iroh: true }
 }
 
 pub fn parse_remote(arg: &OsStr) -> RemoteSpec {
     let bytes = arg.as_bytes();
     if bytes.starts_with(b"rsync://") {
-        return RemoteSpec { remote: true, host: Vec::new(), path: Vec::new() };
+        return RemoteSpec { remote: true, host: Vec::new(), path: Vec::new(), iroh: false };
     }
     for (i, &ch) in bytes.iter().enumerate() {
         if ch == b'/' {
@@ -857,16 +872,19 @@ pub fn parse_remote(arg: &OsStr) -> RemoteSpec {
         }
         if ch == b':' {
             if i + 1 < bytes.len() && bytes[i + 1] == b':' {
-                return RemoteSpec { remote: true, host: bytes[..i].to_vec(), path: bytes[i + 2..].to_vec() };
+                return RemoteSpec { remote: true, host: bytes[..i].to_vec(), path: bytes[i + 2..].to_vec(), iroh: false };
+            }
+            if &bytes[..i] == b"iroh" {
+                return parse_iroh(&bytes[i + 1..]);
             }
             let mut path = bytes[i + 1..].to_vec();
             if path.is_empty() {
                 path.push(b'.');
             }
-            return RemoteSpec { remote: true, host: bytes[..i].to_vec(), path };
+            return RemoteSpec { remote: true, host: bytes[..i].to_vec(), path, iroh: false };
         }
     }
-    RemoteSpec { remote: false, host: bytes.to_vec(), path: bytes.to_vec() }
+    RemoteSpec { remote: false, host: bytes.to_vec(), path: bytes.to_vec(), iroh: false }
 }
 
 pub fn split_words(command: &OsStr) -> Vec<OsString> {
@@ -939,6 +957,24 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn iroh_addresses_name_the_peer_and_a_path() {
+        let spec = |text: &str| {
+            let spec = parse_remote(OsStr::new(text));
+            (spec.remote, spec.iroh, String::from_utf8(spec.host).unwrap(), String::from_utf8(spec.path).unwrap())
+        };
+        let r = |host: &str, path: &str| (true, true, host.to_string(), path.to_string());
+        assert_eq!(spec("iroh:abc123/dst/"), r("abc123", "dst/"), "from the peer's home");
+        assert_eq!(spec("iroh:abc123:/mnt/dst/"), r("abc123", "/mnt/dst/"), "as ssh's host:PATH");
+        assert_eq!(spec("iroh:abc123:dst"), r("abc123", "dst"));
+        assert_eq!(spec("iroh:abc123"), r("abc123", "."));
+        assert_eq!(spec("iroh:abc123/"), r("abc123", "."));
+        assert_eq!(spec("iroh:"), r("", "."), "no ID: refused when the run starts");
+        // Anything else is as before.
+        assert_eq!(spec("host:dst"), (true, false, "host".to_string(), "dst".to_string()));
+        assert_eq!(spec("./iroh:x"), (false, false, "./iroh:x".to_string(), "./iroh:x".to_string()));
     }
 
     #[test]
