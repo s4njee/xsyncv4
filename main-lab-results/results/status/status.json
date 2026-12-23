@@ -1,10 +1,10 @@
 {
- "generatedUtc": 1797937204.094,
- "nextUtc": 1797940800,
+ "generatedUtc": 1798023613.305,
+ "nextUtc": 1798027200,
  "runners": [
   {
    "id": "mac",
-   "state": "idle",
+   "state": "stopped",
    "reachable": true,
    "current": null,
    "next": [],
@@ -13,7 +13,7 @@
  ],
  "loop": null,
  "cases": {
-  "generatedUtc": 1797937204.094,
+  "generatedUtc": 1798023613.305,
   "slot": "2026-10-22T0650",
   "nextUtc": 1792691416,
   "weekUsd": 83,
