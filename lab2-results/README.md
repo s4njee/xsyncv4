@@ -6,4 +6,4 @@ samples, blocks and analysis (runs/), the scoreboard of rsync, xs-c++ and xs-rs 
 and the engineer's case records and DevLog. Host names, addresses and home directories are scrubbed, and no logs or
 agent transcripts are included.
 
-Last published 2026-12-25T20:17:52+00:00.
+Last published 2026-12-25T21:17:16+00:00.
