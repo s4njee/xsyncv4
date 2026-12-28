@@ -1,6 +1,27 @@
 {
  "reports": [
   {
+   "id": "2026-12-28T01:00:00.000Z",
+   "start": 1798333200,
+   "end": 1798419600,
+   "generatedAt": 1798419653.389,
+   "model": null,
+   "samples": 0,
+   "invalid": 0,
+   "runCount": 0,
+   "runKeys": [],
+   "evidenceRuns": [],
+   "commentary": null,
+   "overview": "These experiments did not yet provide useful tuning insights. No new measurements were recorded in the last 24 hours, so the tuning questions remain open.",
+   "insights": [],
+   "limitations": [
+    "No measurements to analyse."
+   ],
+   "nextSteps": [],
+   "tuningImplications": [],
+   "charts": []
+  },
+  {
    "id": "2026-12-27T01:00:00.000Z",
    "start": 1798246800,
    "end": 1798333200,
@@ -40897,5 +40918,5 @@
   }
  ],
  "error": null,
- "lastAttempt": 1798333221.444
+ "lastAttempt": 1798419635.592
 }
